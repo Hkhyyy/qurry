@@ -290,8 +290,9 @@ impl Backend for MySqlPool {
         MySqlPool::close(self).await
     }
 
-    async fn ping(&self) {
-        let _ = sqlx::query("select 1").execute(self).await;
+    async fn ping(&self) -> AppResult<()> {
+        sqlx::query("select 1").execute(self).await.map(|_| ())?;
+        Ok(())
     }
 
     /// A source without SSL set connected in plaintext (reconnected in plaintext because TLS failed — also what happens when someone deliberately strips TLS)
@@ -343,6 +344,23 @@ impl Backend for MySqlPool {
     async fn cancel(&self, id: i64) -> AppResult<bool> {
         sqlx::query(&format!("KILL QUERY {id}")).execute(self).await?;
         Ok(true)
+    }
+
+    /// One statement (the prepared protocol). A USE, or a user variable a table filter sets (`@x := 1`), stays on the connection, so
+    /// it is closed rather than given back to the pool. `started` right before the count: KILL QUERY during the setup would reach
+    /// an idle connection and be lost
+    async fn count_rows(&self, sql: &str, schema: Option<&str>, started: impl Fn(i64) -> AppResult<()> + Send) -> AppResult<i64> {
+        let mut conn = self.acquire().await?;
+        conn.close_on_drop();
+        let id: u64 = sqlx::query_scalar("select connection_id()").fetch_one(&mut *conn).await?;
+        if let Some(db) = schema.filter(|d| !d.is_empty()) {
+            conn.execute(format!("USE {}", qurry_shared::sql::quote_ident(DbKind::Mysql, db)).as_str()).await?;
+        }
+        conn.execute("START TRANSACTION READ ONLY").await?;
+        started(id as i64)?;
+        let n = sqlx::query_scalar(sql).persistent(false).fetch_one(&mut *conn).await;
+        let _ = conn.execute("ROLLBACK").await;
+        Ok(n?)
     }
 
     /// One transaction. prepared: the prepared-statement protocol, which takes exactly one statement (MCP)
@@ -498,7 +516,7 @@ pub(crate) async fn connect(cfg: &ConnectionConfig, password: Option<&str>, host
         MySqlPoolOptions::new()
         // Each console·table tab gets its own dedicated connection. Connections open only when needed, so just keep the cap generous
         .max_connections(crate::db::POOL_MAX)
-        .idle_timeout(crate::db::POOL_IDLE)
+        .idle_timeout(crate::db::pool_idle(cfg))
         .acquire_timeout(Duration::from_secs(10))
         .after_connect(move |conn, _| {
             let init = init.clone();

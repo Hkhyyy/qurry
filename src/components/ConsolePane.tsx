@@ -125,6 +125,10 @@ interface Props {
   onPin: (id: string, pinned: boolean) => void;
   onCloseResult: (id: string) => void;
   onFetchMore: (entryId: string) => void;
+  /** The result tab whose rows can be counted (the one with the open cursor, on a kind that counts), its count and ■ */
+  countEntry?: string;
+  onCountRows?: () => void;
+  onStopCount?: () => void;
   /** The whole values of a result tab's cut cells (useConsole fetchFull) */
   onFetchFull?: (entryId: string, cells: [number, number][]) => Promise<QueryResult | undefined>;
   /** Save a result's grid edits (the table tab's path), then run its statement again */
@@ -548,6 +552,8 @@ export function ConsolePane(p: Props) {
                     loadingMore={p.loadingMore}
                     query={active.sql}
                     onFetchMore={() => p.onFetchMore(active.id)}
+                    onCountRows={active.id === p.countEntry ? p.onCountRows : undefined}
+                    onStopCount={p.onStopCount}
                     onFetchFull={p.onFetchFull && ((cells) => p.onFetchFull!(active.id, cells))}
                     onSubmit={(st) => p.onSubmit(active.id, st)}
                     onReload={() => execute([{ sql: active.sql, stmt: active.stmt, into: active.id }])}

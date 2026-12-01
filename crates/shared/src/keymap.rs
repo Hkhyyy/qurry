@@ -437,6 +437,7 @@ mod tests {
             ("grid.revert", "Revert"),
             ("grid.export", "ExportCsv"),
             ("grid.copyInList", "CopyInList"),
+            ("grid.countRows", "CountRows"),
             ("grid.valueEditor", "ValueEditor"),
             ("grid.submit", "Submit"),
             ("grid.colNarrow", "ColumnNarrower"),

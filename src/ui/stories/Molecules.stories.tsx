@@ -1,6 +1,6 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { useState } from "react";
-import { Badge, Checkbox, ColorPicker, DetailRow, EmptyState, Field, FixSql, FormGrid, FormSection, HighlightInput, Hint, InfoTip, Kbd, KeyHints, ListItem, MenuItem, MenuLabel, MenuSeparator, Named, Notice, RadioGroup, RailItem, SearchField, SectionTitle, Select, StatusItem, TabItem, Tabs, Text, TextInput, TlsOptIn, TreeRow, TxPending } from "..";
+import { Badge, Checkbox, ColorPicker, DetailRow, EmptyState, Field, FixSql, FormGrid, FormSection, HighlightInput, Hint, InfoTip, Kbd, KeyHints, ListItem, MenuItem, MenuLabel, MenuSeparator, Named, Notice, RadioGroup, RailItem, RowCount, SearchField, SectionTitle, Select, StatusItem, TabItem, Tabs, Text, TextInput, TlsOptIn, Toolbar, TreeRow, TxPending } from "..";
 import { shared } from "../../lib/shared";
 import { connTabVars } from "../../lib/theme";
 import { ConsoleIcon, DatabaseIcon, FolderIcon, PgIcon, ReportIcon, SchemaIcon, TabIcon, TableIcon } from "../icons";
@@ -477,3 +477,24 @@ const fallbackStory = (scope: Scope, name: string, again?: boolean): S => ({
 });
 export const ErrorFallbackTab = fallbackStory("tab", "tab");
 export const ErrorFallbackWindow = fallbackStory("window", "window, Recover failed again (Reload Window asks first)", true);
+
+/** A result's row count on its toolbar (#233): all loaded; more to load, the + counts them all (DataGrip's Count rows; Tab reaches
+ *  it, ↩ / Space press it); counting, ■ stops it (the status bar shows the time); counted, until the result runs again. A failed
+ *  count says why in the status bar and leaves the + as it was */
+export const RowCounts: S = {
+  name: "RowCount — all loaded · + · counting · counted",
+  render: () => (
+    <Frame width={420}>
+      {[
+        <RowCount rows={3} more={false} />,
+        <RowCount rows={500} more onCount={() => {}} />,
+        <RowCount rows={500} more count={{ since: Date.now() }} onCount={() => {}} onStop={() => {}} />,
+        <RowCount rows={1500} more count={{ total: 1234567 }} onCount={() => {}} />,
+      ].map((c, i) => (
+        <Toolbar key={i}>
+          <span className="tb-info">{c}</span>
+        </Toolbar>
+      ))}
+    </Frame>
+  ),
+};

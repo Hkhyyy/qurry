@@ -294,6 +294,7 @@ impl AppState {
         self.tab_manual.lock().unwrap().remove(&tab_id);
         self.lost_tx.lock().unwrap().remove(&tab_id);
         self.more.lock().unwrap().remove(&tab_id);
+        let _ = self.cancel_count(tab_id.clone()).await;
         // Cancel a running query first (otherwise the connection and cleanup stay tied up until it ends)
         let busy = self.sessions.read().await.get(&tab_id).is_some_and(|e| e.session.try_lock().is_err());
         if busy {

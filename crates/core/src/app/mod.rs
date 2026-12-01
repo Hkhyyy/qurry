@@ -20,6 +20,8 @@ mod run;
 pub use run::*;
 mod tx;
 pub use tx::*;
+mod count;
+pub use count::*;
 
 pub struct SessionEntry {
     pub conn_id: String,
@@ -82,6 +84,8 @@ pub struct AppState {
     pub tab_manual: std::sync::Mutex<HashMap<String, bool>>,
     /// Tab id → its result with more rows to load: outlives the tab session, so loading more can reopen it on a new one
     more: std::sync::Mutex<HashMap<String, Kept>>,
+    /// Tab id → its count of all rows under way (AppState::count_rows), for cancel_count
+    counting: std::sync::Mutex<HashMap<String, Counting>>,
     /// Counts the console runs (Kept::run)
     runs: std::sync::atomic::AtomicU64,
     /// Query history and snippets (shared by GUI and TUI)
@@ -137,7 +141,7 @@ impl AppState {
     pub fn new(store: Store, secret_file: crate::secrets::SecretFile) -> Self {
         let history = crate::history::History::new(&store.dir());
         let audit = crate::audit::Audit::new(&store.dir());
-        Self { history, audit, store, pools: RwLock::new(HashMap::new()), sessions: RwLock::new(HashMap::new()), tunnels: RwLock::new(HashMap::new()), connecting: Default::default(), secret_file, last_used: Default::default(), last_ping: Default::default(), lost_tx: Default::default(), running: Default::default(), tab_manual: Default::default(), more: Default::default(), runs: Default::default(), jobs: Default::default(), mcp: false, cut_grids: false, temporary: Default::default(), command_passwords: Default::default(), reminded: Default::default(), clock: Default::default(), housekept: Default::default(), reconnecting: Default::default() }
+        Self { history, audit, store, pools: RwLock::new(HashMap::new()), sessions: RwLock::new(HashMap::new()), tunnels: RwLock::new(HashMap::new()), connecting: Default::default(), secret_file, last_used: Default::default(), last_ping: Default::default(), lost_tx: Default::default(), running: Default::default(), tab_manual: Default::default(), more: Default::default(), counting: Default::default(), runs: Default::default(), jobs: Default::default(), mcp: false, cut_grids: false, temporary: Default::default(), command_passwords: Default::default(), reminded: Default::default(), clock: Default::default(), housekept: Default::default(), reconnecting: Default::default() }
     }
 }
 
@@ -163,7 +167,7 @@ pub fn is_conn_lost(e: &AppError) -> bool {
             matches!(d.code().as_deref(), Some("57P01" | "57P02" | "57P05" | "25P03")) || matches!(crate::mysql::error_number(e), Some(4031 | 1927 | 1053 | 2006 | 2013))
         }
         AppError::Io(_) => true,
-        AppError::Msg(m) => {
+        AppError::Msg(m) | AppError::Quoted { text: m, .. } => {
             let m = m.to_lowercase();
             ["connection reset", "connection refused", "connection closed", "broken pipe", "timed out", "unexpected end of file", "not connected"].iter().any(|k| m.contains(k))
         }
@@ -249,6 +253,10 @@ pub async fn housekeeping(state: &AppState) -> Vec<(String, String)> {
                 continue;
             }
         }
+        if let Some(why) = keep_ssm_open(state, &base, &cfg).await {
+            dropped.push((base, why));
+            continue;
+        }
         if let Some(secs) = cfg.options.keep_alive_secs.filter(|s| *s > 0) {
             let due = {
                 let mut m = state.last_ping.lock().unwrap();
@@ -303,6 +311,61 @@ pub async fn housekeeping(state: &AppState) -> Vec<(String, String)> {
     }
     dropped
 }
+
+/// How long an AWS SSM data source's pools may sit unused before housekeeping sends one statement through its tunnel
+/// (keep_ssm_open). Session Manager ends a session that gets no input from this side for its idle timeout (20 minutes unless
+/// the account sets 1 to 60); data sent into the forwarded port is such input, data coming back isn't
+pub(crate) const SSM_KEEP_OPEN: std::time::Duration = std::time::Duration::from_secs(4 * 60);
+
+/// An AWS SSM data source unused for SSM_KEEP_OPEN: `select 1` (Redis: PING) on one of its pools, so Session Manager's idle
+/// timeout doesn't end the session while the source is connected. Its consoles' sessions aren't pinged (the server's own idle
+/// limits on them stay as they are), and it isn't a use for Auto-disconnect. When the ping gets no answer and the tunnel carries
+/// nothing either, it is closed as the keep-alive does (drop_dead_tunnel). → why the source was disconnected, if it was
+async fn keep_ssm_open(state: &AppState, base: &str, cfg: &ConnectionConfig) -> Option<String> {
+    cfg.active_ssm()?;
+    let c = state.connecting(base);
+    if !c.used.lock().unwrap().is_some_and(|(at, _)| idle_for(at, SSM_KEEP_OPEN)) {
+        return None;
+    }
+    let g = c.generation.load(SeqCst);
+    let pools: Vec<(String, Pool)> = state.pools.read().await.iter().filter(|(k, _)| belongs(k, base)).map(|(k, p)| (k.clone(), p.clone())).collect();
+    // On a connection a pool holds idle (SSM_POOL_IDLE keeps one), so the ping logs in to nothing. Only when none is idle does it
+    // log in once, with a password command's output taken first (an RDS IAM token the pool opened with may have expired)
+    let mut answered = None;
+    for (_, p) in &pools {
+        answered = p.ping_idle().await;
+        if answered.is_some() {
+            break;
+        }
+    }
+    let answered = match (answered, pools.first()) {
+        (Some(ok), _) => ok,
+        (None, None) => return None,
+        (None, Some((id, p))) => {
+            crate::log!("[qurry] the AWS SSM tunnel of {base} sat unused with no idle connection; pinging through a new one");
+            match command_password_to_pool(state, id, false).await {
+                Ok(_) => p.ping().await,
+                Err(e) => {
+                    crate::log!("[qurry] the password command of {id} failed: {}", crate::logfile::error_kind(&e));
+                    return None;
+                }
+            }
+        }
+    };
+    // Not held while the tunnel is closed: closing a pool waits for its connections to come back
+    drop(pools);
+    if answered {
+        if c.generation.load(SeqCst) == g {
+            c.pinged();
+        }
+        return None;
+    }
+    crate::log!("[qurry] the AWS SSM tunnel of {base} sat unused and its ping didn't answer");
+    let asked = std::time::Instant::now();
+    let _connecting = c.failed.lock().await;
+    (c.generation.load(SeqCst) == g && drop_dead_tunnel(state, &c, base, cfg, g, asked).await.is_ok()).then(|| disconnected(cfg, qurry_shared::errors::Disconnected::TunnelSilent))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

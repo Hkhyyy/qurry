@@ -6,7 +6,7 @@ import { forwardRef, HTMLAttributes, InputHTMLAttributes, KeyboardEvent, MouseEv
 import { createPortal } from "react-dom";
 import { Avatar, Badge, Button, hlNodes, HlSpan, IconButton, Kbd, Radio, Swatch, Text, TextInput } from "./atoms";
 import { cx } from "./cx";
-import { Chevron, IcInfo } from "./icons";
+import { Chevron, IcInfo, IcStop } from "./icons";
 import { placePopup } from "./popup";
 
 // ───────── About (ⓘ) ─────────
@@ -569,6 +569,48 @@ export function StatusItem({ children, title, onClick, accent }: { children: Rea
   ) : (
     <span className={cx("ui-status-item", accent && "accent")} title={title}>
       {children}
+    </span>
+  );
+}
+
+// ───────── Row count (result toolbar) ─────────
+/**
+ * A result's row count on its toolbar: `500 rows`. With more rows to load, `500+ rows`, where the + is a button that counts them
+ * all (DataGrip's Count rows; without onCount it is text). While that runs, `Counting…` and ■ (onStop); once counted,
+ * `500 of 1,234,567 rows` until the result runs again
+ */
+export function RowCount({ rows, more, count, onCount, onStop }: { rows: number; more: boolean; count?: { since: number } | { total: number }; onCount?: () => void; onStop?: () => void }) {
+  const n = (x: number) => x.toLocaleString("en-US");
+  // One line that ends in … when the toolbar is narrow (the whole text in its title); the + and ■ stay whole
+  const text = (t: string) => (
+    <span className="ui-rowcount-text" title={t}>
+      {t}
+    </span>
+  );
+  if (!more) return <span className="ui-rowcount">{text(`${n(rows)} ${rows === 1 ? "row" : "rows"}`)}</span>;
+  if (count && "total" in count) return <span className="ui-rowcount">{text(`${n(rows)} of ${n(count.total)} rows`)}</span>;
+  if (count)
+    return (
+      <span className="ui-rowcount" role="status">
+        {text(`${n(rows)}+ rows · Counting…`)}
+        {onStop && (
+          <IconButton size="sm" tone="danger" title="Stop Counting" onClick={onStop}>
+            <IcStop />
+          </IconButton>
+        )}
+      </span>
+    );
+  return (
+    <span className="ui-rowcount">
+      {n(rows)}
+      {onCount ? (
+        <button type="button" className="ui-rowcount-more" title="Count Rows" aria-label="Count rows" onClick={onCount}>
+          +
+        </button>
+      ) : (
+        "+"
+      )}
+      {" rows"}
     </span>
   );
 }

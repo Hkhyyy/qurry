@@ -95,6 +95,15 @@ pub fn plaintext_allowed(cfg: &ConnectionConfig, connect_host: &str) -> bool {
 /// Close idle connections after 1 minute (so connections opened in bulk while reading the tree or search index do not linger on production servers). Connections held by tabs are not idle and stay
 pub const POOL_IDLE: Duration = Duration::from_secs(60);
 
+/// An AWS SSM data source's idle connections last longer than SSM_KEEP_OPEN (app::keep_ssm_open), so its ping finds one
+/// open and never logs in again (a new login runs the startup script, and a password command's token may have expired)
+pub const SSM_POOL_IDLE: Duration = Duration::from_secs(5 * 60);
+
+/// How long the pool of `cfg` keeps an idle connection: POOL_IDLE, or SSM_POOL_IDLE through AWS SSM
+pub fn pool_idle(cfg: &ConnectionConfig) -> Duration {
+    if cfg.active_ssm().is_some() { SSM_POOL_IDLE } else { POOL_IDLE }
+}
+
 /// Bytes of values a console page reads at most (#194): a page of wide rows stops early, with more to load, and the rest comes
 /// with the next page. #183 measured 500 rows × 28 KB = 14 MB per page, 48 s through a 280 KB/s tunnel
 pub const PAGE_BYTES: usize = 4 << 20;
@@ -261,9 +270,38 @@ impl Pool {
         dispatch!(self, b => b.run_query(sql, limit).await)
     }
 
-    /// keep-alive. Cut off at 5 seconds so one unresponsive server does not stall the cleanup routine. → whether it ended in time
+    /// keep-alive. Cut off at 5 seconds so one unresponsive server does not stall the cleanup routine. → whether it answered in
+    /// time without an error
     pub async fn ping(&self) -> bool {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async { dispatch!(self, b => b.ping().await) }).await.is_ok()
+        matches!(tokio::time::timeout(std::time::Duration::from_secs(5), async { dispatch!(self, b => b.ping().await) }).await, Ok(Ok(())))
+    }
+
+    /// `select 1` on a connection the pool holds idle, within 5 seconds, never a new login (app::keep_ssm_open). None when none
+    /// is idle (PostgreSQL, MySQL); Redis pings its one connection; driver plugins have nothing to ping
+    pub async fn ping_idle(&self) -> Option<bool> {
+        let five = std::time::Duration::from_secs(5);
+        match self {
+            Pool::Pg(p) => {
+                let mut c = p.try_acquire()?;
+                let ok = matches!(tokio::time::timeout(five, sqlx::query("select 1").execute(&mut *c)).await, Ok(Ok(_)));
+                // Not handed out again: the next use opens a new one
+                if !ok {
+                    drop(c.detach());
+                }
+                Some(ok)
+            }
+            Pool::My(p) => {
+                let mut c = p.try_acquire()?;
+                let ok = matches!(tokio::time::timeout(five, sqlx::query("select 1").execute(&mut *c)).await, Ok(Ok(_)));
+                // Not handed out again: the next use opens a new one
+                if !ok {
+                    drop(c.detach());
+                }
+                Some(ok)
+            }
+            Pool::Redis(..) => Some(self.ping().await),
+            Pool::Plugin(_) => None,
+        }
     }
 
     /// Closes its idle connections without a word to the server (app::settle): after the Mac slept they may be dead, and sqlx

@@ -138,7 +138,7 @@ pub(crate) fn cut_cells(rows: &mut [Vec<Value>], how: &[CutAs], at: usize) -> Ve
 }
 
 /// Why loading more needs a new session: saving the source's settings, Disconnect and the idle drop close the tab sessions (app::drop_pool)
-pub const RECONNECTED: &str = "The data source reconnected since this result was read (settings saved, disconnected or idle)";
+pub const RECONNECTED: &str = "The data source reconnected since this result was read (settings saved, disconnected, idle or connection lost)";
 
 /// A result with more rows to load, kept outside its session so loading more can reopen it on a new one after the session was
 /// closed (AppState::fetch_more)
@@ -656,11 +656,17 @@ impl PgSession {
         {
             self.rollback().await;
             self.idle_closed = false;
+            // Through a connection that is gone: said as such, so loading more reopens the result on a new one (fetch_more)
+            if crate::app::is_conn_lost(&e) {
+                return Err(e);
+            }
+            let log = crate::logfile::error_kind(&e);
             let e = match e {
                 AppError::Db(d) => d.to_string(),
                 e => e.to_string(),
             };
-            return Err(AppError::Msg(format!("The result was closed after {} s without use, and reopening it failed ({e}). Run the query again to load more rows.", CURSOR_IDLE.as_secs())));
+            let text = format!("The result was closed after {} s without use, and reopening it failed ({e}). Run the query again to load more rows.", CURSOR_IDLE.as_secs());
+            return Err(AppError::Quoted { text, log: format!("reopening the result closed for sitting unused failed: {log}") });
         }
         if !self.cursor_open {
             return Err(AppError::Msg("No more rows".into()));
@@ -923,7 +929,10 @@ impl Session {
             Session::My(s) => s.reopen(m, limit).await,
             Session::Redis(_) | Session::Plugin(_) => Err(AppError::Msg("No more rows".into())),
         };
-        r.map_err(|e| AppError::Msg(format!("{RECONNECTED}, and reopening the result on the new connection failed ({e}). Run the query again to load more rows.")))
+        r.map_err(|e| AppError::Quoted {
+            text: format!("{RECONNECTED}, and reopening the result on the new connection failed ({e}). Run the query again to load more rows."),
+            log: format!("reopening the result on a new connection failed: {}", crate::logfile::error_kind(&e)),
+        })
     }
     pub async fn set_manual(&mut self, manual: bool) -> AppResult<()> {
         match self {

@@ -135,10 +135,12 @@ pub(super) fn draw_status(f: &mut Frame, app: &mut App, area: Rect) {
     // failure leaves, which ends with the key that loads it again (App::retry_status)
     let retry = !app.status.is_empty() && app.status == app.retry_status;
     let cap = if reconnect.is_some() || retry { area.width * 3 / 4 } else { area.width / 2 };
+    // Read on every frame, so an idle frame ends the tab's busy time and the next run, load-more or count starts from 0
+    let elapsed = app.run_elapsed(app.active);
     let busy = match reconnect {
         Some((line, ms)) => Some(format!("▕{}▏ {line}", bounce(ms))),
         None => app.tabs.get(app.active).and_then(|t| t.busy()).map(|what| {
-            let ms = app.run_elapsed(app.active).unwrap_or_default().as_millis() as u64;
+            let ms = elapsed.unwrap_or_default().as_millis() as u64;
             format!("▕{}▏ {what}… {} · {} cancel", bounce(ms), crate::app::elapsed_text(ms), app.keys.label(crate::app::Action::Cancel))
         }),
     };

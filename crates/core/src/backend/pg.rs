@@ -678,8 +678,9 @@ impl Backend for PgPool {
         PgPool::close(self).await
     }
 
-    async fn ping(&self) {
-        let _ = sqlx::query("select 1").execute(self).await;
+    async fn ping(&self) -> AppResult<()> {
+        sqlx::query("select 1").execute(self).await.map(|_| ())?;
+        Ok(())
     }
 
     /// With no SSL setting, it falls back to plain text if the server lacks TLS (except this machine · tunnels)
@@ -723,6 +724,23 @@ impl Backend for PgPool {
     /// Cancel the backend's running query from another connection
     async fn cancel(&self, pid: i64) -> AppResult<bool> {
         Ok(sqlx::query_scalar("select pg_cancel_backend($1)").bind(pid as i32).fetch_one(self).await?)
+    }
+
+    /// One statement (the extended protocol), with search_path set for the transaction only: the connection goes back to the pool as
+    /// it was. Strings read as the guard read them (begin_read_only). `started` right before the count: a cancel during the setup
+    /// would reach an idle backend and be lost
+    async fn count_rows(&self, sql: &str, schema: Option<&str>, started: impl Fn(i64) -> AppResult<()> + Send) -> AppResult<i64> {
+        let mut tx = self.begin().await?;
+        tx.execute("SET TRANSACTION READ ONLY").await?;
+        tx.execute("SET LOCAL standard_conforming_strings = on").await?;
+        let pid: i32 = sqlx::query_scalar("select pg_backend_pid()").fetch_one(&mut *tx).await?;
+        if let Some(path) = schema {
+            sqlx::query("select pg_catalog.set_config('search_path', $1, true)").bind(path).persistent(false).execute(&mut *tx).await?;
+        }
+        started(pid as i64)?;
+        let n = sqlx::query_scalar(sql).persistent(false).fetch_one(&mut *tx).await;
+        let _ = tx.rollback().await;
+        Ok(n?)
     }
 
     /// One transaction: if any statement fails, everything rolls back
@@ -836,7 +854,7 @@ pub(crate) async fn connect(cfg: &ConnectionConfig, password: Option<&str>, host
     PgPoolOptions::new()
         // Each console/table tab uses one dedicated connection. Connections open only when needed, so just keep the cap generous
         .max_connections(crate::db::POOL_MAX)
-        .idle_timeout(crate::db::POOL_IDLE)
+        .idle_timeout(crate::db::pool_idle(cfg))
         .acquire_timeout(Duration::from_secs(10))
         .after_connect(move |conn, _meta| {
             let script = script.clone();

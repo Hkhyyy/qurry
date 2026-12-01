@@ -31,6 +31,7 @@ import { editorApis, liveSql, setActiveIds, setFocused, setPanes, setTabs, useTa
 import { Group, snapKey, Tab, TabSnapshot } from "../tabs/types";
 import type { useTabs } from "../tabs/useTabs";
 import { setHistoryFor, setHistoryTab } from "../dialogs/store";
+import { countRows, countsRows, stopCount } from "../grid/rowCount";
 import { setWorkspaces, useWorkspacesStore } from "../workspaces/store";
 import type { useWorkspaces } from "../workspaces/useWorkspaces";
 
@@ -441,6 +442,9 @@ export function useEditorGroups({
                         setTabs((ts) => ts.map((x) => (x.id === t.id ? { ...x, results: x.results.filter((r) => r.id !== id), activeResult: x.activeResult === id ? "output" : x.activeResult } : x)))
                       }
                       onFetchMore={(entryId) => fetchMoreEntry(t.id, entryId)}
+                      countEntry={countsRows(c?.kind) ? t.cursorEntry : undefined}
+                      onCountRows={() => countRows(t, setStatus)}
+                      onStopCount={() => stopCount(t)}
                       onFetchFull={(entryId, cells) => fetchFull(t.id, entryId, cells)}
                       readOnly={!!c?.readOnly}
                       onSubmit={(entryId, st) => submitEdits(t, st, () => {
@@ -593,6 +597,8 @@ export function useEditorGroups({
                     onApply={(w, o) => applyTableFilter(t, w, o)}
                     onCancel={() => cancel(t)}
                     onFetchMore={() => fetchMore(t)}
+                    onCountRows={countsRows(conns.find((x) => x.id === t.connId)?.kind) ? () => countRows(t, setStatus) : undefined}
+                    onStopCount={() => stopCount(t)}
                     onFetchFull={(cells) => fetchFull(t.id, undefined, cells)}
                     onSubmit={(st) => submitEdits(t, st)}
                     onExportCsv={() => exportCsv(t)}

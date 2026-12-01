@@ -24,6 +24,8 @@ pub struct Grid {
     pub more_error: Option<String>,
     /// Tells grids apart: a load-more answer only goes to the grid it was asked for (a run replaces the grid)
     pub id: u64,
+    /// All rows counted (App::count_rows, the GUI's + on the row count): under way, or the total; a run replaces the grid and with it this
+    pub count: Option<RowCount>,
     /// Edits: (row, col) → new value (None = NULL)
     pub edits: BTreeMap<(usize, usize), Option<String>>,
     pub deleted: BTreeSet<usize>,
@@ -175,9 +177,16 @@ fn cmp_cell(a: Option<&Value>, b: Option<&Value>, desc: bool) -> std::cmp::Order
 
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Counting all rows of a grid's result (Grid::count)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RowCount {
+    Counting,
+    Total(u64),
+}
+
 impl Grid {
     pub fn new(result: QueryResult) -> Self {
-        let mut g = Grid { result, row: 0, col: 0, row_off: 0, col_off: 0, more_session: None, loading_more: false, more_error: None, id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), edits: BTreeMap::new(), deleted: BTreeSet::new(), added: 0, widths: vec![], user_widths: ColumnWidths::new(), before_fit: ColumnWidths::new(), frac: vec![], page: 10, body: Rect::default(), col_x: vec![], hbar: Rect::default(), header: Rect::default(), max_off: usize::MAX, sort: None, anchor: None, marked: BTreeSet::new(), shown: None, orig: vec![], cut: BTreeSet::new(), reading: false, unread: None, layout: ColumnLayout::default(), layout_unsaved: false, view: ColumnView { view: vec![], pinned: 0, hidden: 0 } };
+        let mut g = Grid { result, row: 0, col: 0, row_off: 0, col_off: 0, more_session: None, loading_more: false, more_error: None, count: None, id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), edits: BTreeMap::new(), deleted: BTreeSet::new(), added: 0, widths: vec![], user_widths: ColumnWidths::new(), before_fit: ColumnWidths::new(), frac: vec![], page: 10, body: Rect::default(), col_x: vec![], hbar: Rect::default(), header: Rect::default(), max_off: usize::MAX, sort: None, anchor: None, marked: BTreeSet::new(), shown: None, orig: vec![], cut: BTreeSet::new(), reading: false, unread: None, layout: ColumnLayout::default(), layout_unsaved: false, view: ColumnView { view: vec![], pinned: 0, hidden: 0 } };
         g.set_layout(ColumnLayout::default());
         g.cut = g.result.cut.iter().map(|&[r, c]| (r, c)).collect();
         g.compute_widths();
@@ -732,6 +741,18 @@ impl Grid {
         let p = (pinned + x.saturating_sub(b.x) as usize * (n - pinned) / b.width as usize).min(self.max_off).min(n - 1);
         self.col_off = p;
         self.col = self.view.view[p];
+    }
+
+    /// The row count as the grid's title says it (the GUI's toolbar words): `500 rows`; with more to load `500+ rows`, and
+    /// `(#: count)` with the key that counts them when `key` is given; `500+ rows · counting…`; counted `500 of 1,234,567 rows`
+    pub fn rows_label(&self, key: Option<String>) -> String {
+        let (n, t) = (self.rows(), qurry_shared::format::thousands);
+        match (self.result.truncated, self.count) {
+            (false, _) => format!("{} row{}", t(n as u64), if n == 1 { "" } else { "s" }),
+            (true, Some(RowCount::Total(total))) => format!("{} of {} rows", t(n as u64), t(total)),
+            (true, Some(RowCount::Counting)) => format!("{}+ rows · counting…", t(n as u64)),
+            (true, None) => format!("{}+ rows{}", t(n as u64), key.map(|k| format!(" ({k}: count)")).unwrap_or_default()),
+        }
     }
 
     /// When near the end, time to load more (only up to MAX_ROWS: beyond that, export to CSV)

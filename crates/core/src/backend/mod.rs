@@ -104,8 +104,10 @@ pub(crate) trait Backend {
     /// Close the pool's connections (Redis and driver plugins hold nothing to close)
     async fn close(&self) {}
 
-    /// keep-alive (Pool::ping cuts it off after 5 seconds)
-    async fn ping(&self) {}
+    /// keep-alive (Pool::ping cuts it off after 5 seconds): Err when the round trip failed
+    async fn ping(&self) -> AppResult<()> {
+        Ok(())
+    }
 
     /// What to say when it connected without TLS (None: encrypted, this machine, an SSH tunnel, or a kind that doesn't tell)
     async fn plaintext_note(&self, _cfg: &ConnectionConfig) -> Option<String> {
@@ -132,6 +134,14 @@ pub(crate) trait Backend {
     /// Cancel the running query of a session (Session::backend_id). false: this kind can't
     async fn cancel(&self, _backend_id: i64) -> AppResult<bool> {
         Ok(false)
+    }
+
+    /// Count all rows of a result (AppState::count_rows): `sql` is the count, run on a pooled connection of its own in a READ ONLY
+    /// transaction, in `schema` (PostgreSQL search_path, MySQL USE) when given. `started` gets that connection's id for
+    /// AppState::cancel_count right before the count is sent (after the setup, where a cancel would be lost); its error (cancelled
+    /// meanwhile) stops it
+    async fn count_rows(&self, _sql: &str, _schema: Option<&str>, _started: impl Fn(i64) -> AppResult<()> + Send) -> AppResult<i64> {
+        unsupported("Counting rows", self)
     }
 
     /// Statements in one transaction where the kind has them (see AppState::execute_batch). exact_one: each UPDATE/DELETE hits exactly

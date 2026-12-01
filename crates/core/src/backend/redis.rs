@@ -75,8 +75,8 @@ impl Backend for Redis<'_> {
         crate::redisdb::server_version(self.conn).await
     }
 
-    async fn ping(&self) {
-        crate::redisdb::ping(self.conn).await
+    async fn ping(&self) -> AppResult<()> {
+        crate::redisdb::check(self.conn).await
     }
 
     // ───── Running: db.rs · session.rs · app.rs ─────

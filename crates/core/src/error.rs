@@ -10,6 +10,10 @@ pub enum AppError {
     Json(#[from] serde_json::Error),
     #[error("{0}")]
     Msg(String),
+    /// Text for people that quotes a server error (which may quote the rows' values: PostgreSQL's `"…"`), and what the log says
+    /// of it instead (logfile::error_kind of the server error)
+    #[error("{text}")]
+    Quoted { text: String, log: String },
 }
 
 impl Serialize for AppError {

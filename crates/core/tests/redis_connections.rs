@@ -375,6 +375,11 @@ async fn blocking_commands_run_on_their_own_connection_and_end_when_cancelled() 
         let e = st.redis_exec_line(target("bl", 10), line.clone()).await.unwrap_err().to_string();
         assert!(e.contains("waits forever"), "{line}: {e}");
     }
+    // A dropped connection reaches the proxy a moment later (a busy CI runner took longer than the last command)
+    let until = Instant::now() + Duration::from_secs(3);
+    while p.open.load(SeqCst) > 1 && Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert_eq!(p.open.load(SeqCst), 1, "the blocking connections are closed");
     clean(&addr, &[q]).await;
 }

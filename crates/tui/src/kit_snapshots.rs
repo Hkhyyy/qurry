@@ -262,7 +262,7 @@ fn screens(h: &mut Harness, scenes: &mut Vec<Value>) {
     scenes.push(app_scene(h, "Grid: loading more, NO_COLOR", "NO_COLOR=1: the same bar and words", 120, 26));
     h.app.color = crate::theme::ColorMode::TrueColor;
     // Loading more failed (#157): the reason wraps on the grid's last lines with the key that runs the result's statement again
-    let why = "Couldn't load more rows (F5 in the grid runs it again): The data source reconnected since this result was read (settings saved, disconnected or idle), and the session was changed since (SET, RESET, USE or a statement that isn't a read), so a new connection wouldn't match. Run the query again to load more rows.";
+    let why = "Couldn't load more rows (F5 in the grid runs it again): The data source reconnected since this result was read (settings saved, disconnected, idle or connection lost), and the session was changed since (SET, RESET, USE or a statement that isn't a read), so a new connection wouldn't match. Run the query again to load more rows.";
     if let Some(g) = h.app.grid_mut() {
         (g.loading_more, g.more_error) = (false, Some(why.into()));
     }
@@ -273,6 +273,27 @@ fn screens(h: &mut Harness, scenes: &mut Vec<Value>) {
     if let Some(g) = h.app.grid_mut() {
         (g.result.truncated, g.more_error) = (false, None);
     }
+    // Count all rows (#233): the grid's title says which key counts them (the GUI's + on the row count); while it counts, the status
+    // line shows it as a run (the Cancel key stops it on the server); then the total next to the loaded rows until the result runs again
+    if let Some(g) = h.app.grid_mut() {
+        (g.result.truncated, g.more_session) = (true, Some("count".into()));
+    }
+    let status = std::mem::take(&mut h.app.status);
+    h.app.focus = crate::app::Focus::Grid;
+    scenes.push(app_scene(h, "Grid: count rows", "More rows to load: the title's `4+ rows (#: count)` names the key that counts them all (⌃k › Count Rows too). A table tab counts its table with its WHERE, a console result its statement (a plain read only)", 120, 26));
+    if let Some(g) = h.app.grid_mut() {
+        g.count = Some(crate::grid::RowCount::Counting);
+    }
+    scenes.push(app_scene(h, "Grid: counting rows", "While it counts: `counting…` in the title, the status line's bar with the elapsed time and the Cancel key, which stops the count on the server", 120, 26));
+    if let Some(g) = h.app.grid_mut() {
+        g.count = Some(crate::grid::RowCount::Total(1_234_567));
+    }
+    h.app.status = "1,234,567 rows counted".into();
+    scenes.push(app_scene(h, "Grid: rows counted", "Counted: `4 of 1,234,567 rows` until the result runs again. A count that fails says why on the status line and the key stays", 120, 26));
+    if let Some(g) = h.app.grid_mut() {
+        (g.result.truncated, g.more_session, g.count) = (false, None, None);
+    }
+    (h.app.focus, h.app.status) = (crate::app::Focus::Editor, status);
     // Horizontal scrollbar on the grid's bottom border (#107): 14 columns, 3–8 shown
     let id = h.console_with("select * from payment;", 0, 22);
     let names = ["idx", "order_no", "user_idx", "payment_type", "tx_type", "sub_type", "contract_idx", "merchant_idx", "partner_idx", "sales_idx", "receiver_name", "receiver_contact", "receiver_bank", "created_at"];

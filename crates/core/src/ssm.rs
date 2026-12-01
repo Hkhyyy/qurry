@@ -1596,6 +1596,260 @@ pub(crate) mod tests {
         writes_and_disconnects_are_not_run_again(crate::store::DbKind::Mysql).await;
     }
 
+    /// A console's result whose connection went with its AWS SSM tunnel (#234) loads more by reopening its statement on a new
+    /// connection after the rows already shown, as after a Disconnect: (1) the session ended on the AWS side (Session Manager's
+    /// idle timeout) and the CLI exited, found by housekeeping; (2) the CLI exited and the load-more finds the connection closed
+    /// itself (a broken pipe after a wake); (3) the session carries nothing while the CLI runs on, found by the check of a
+    /// session left unused. A result read in a transaction still isn't reopened. PostgreSQL and MySQL, each on its own (PATH):
+    /// QURRY_TEST_PG=… cargo test -p qurry-core loads_more_after_a_lost_ssm_tunnel_pg -- --ignored
+    /// QURRY_TEST_MY=… cargo test -p qurry-core loads_more_after_a_lost_ssm_tunnel_my -- --ignored
+    async fn loads_more_after_a_lost_ssm_tunnel(kind: crate::store::DbKind) {
+        use crate::app::tests::age_session;
+        let Some(server) = crate::testenv::server(kind) else { return };
+        let fake = fake_aws_on_path();
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::open_state(Some(dir.path().to_path_buf())).unwrap();
+        let mut c = server.cfg.clone();
+        c.id = String::new();
+        c.name = "ssm-more".into();
+        c.ssm = Some(cfg());
+        let id = st.save_connection(c, server.password.clone(), None).await.unwrap().id;
+        let q = |sql: &str, tab: &str| tokio::time::timeout(Duration::from_secs(40), st.run_query(id.clone(), sql.into(), Some(500), Some(tab.into())));
+        let more = |tab: &str| tokio::time::timeout(Duration::from_secs(40), st.fetch_more(tab.into(), Some(500)));
+        q("drop table if exists qurry_t234_more", "setup").await.unwrap().unwrap();
+        q("create table qurry_t234_more (n int primary key)", "setup").await.unwrap().unwrap();
+        // No WITH RECURSIVE: MySQL 5.7
+        let digits = "(select 0 d union all select 1 union all select 2 union all select 3 union all select 4 union all select 5 union all select 6 union all select 7 union all select 8 union all select 9)";
+        q(&format!("insert into qurry_t234_more select a.d * 100 + b.d * 10 + c.d + 1 from {digits} a, {digits} b, {digits} c"), "setup").await.unwrap().unwrap();
+        st.close_session("setup".into()).await.unwrap();
+        let first = |r: &crate::db::QueryResult| r.rows[0][0].as_i64().or_else(|| r.rows[0][0].as_str().and_then(|s| s.parse().ok()));
+        let select = "select n from qurry_t234_more order by n";
+        // The session ends on the AWS side: the plugin and the CLI exit
+        let end = || async {
+            let (cli, plugin) = cli_and_plugin(fake.path());
+            signal(&plugin, "-KILL");
+            signal(&cli, "-KILL");
+            gone(fake.path()).await;
+        };
+
+        // (1) The CLI exits (the session ended on the AWS side) and housekeeping finds it
+        let r = q(select, "a").await.unwrap().unwrap();
+        assert_eq!((r.rows.len(), r.truncated), (500, true));
+        end().await;
+        let dropped = crate::app::housekeeping(&st).await;
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
+        assert!(dropped[0].1.contains("stopped"), "{dropped:?}");
+        let r = more("a").await.expect("doesn't hang").expect("reopened after the rows shown");
+        assert_eq!((r.rows.len(), first(&r)), (500, Some(501)));
+
+        // (1b) The same after housekeeping closed the result's cursor left unread for a minute
+        let r = q(select, "d").await.unwrap().unwrap();
+        assert!(r.truncated);
+        age_cursor(&st, "d").await;
+        crate::app::housekeeping(&st).await;
+        end().await;
+        assert_eq!(crate::app::housekeeping(&st).await.len(), 1);
+        let r = more("d").await.expect("doesn't hang").expect("reopened after the rows shown");
+        assert_eq!((r.rows.len(), first(&r)), (500, Some(501)));
+
+        // (2) The CLI exits and the load-more finds the connection closed itself
+        let r = q(select, "b").await.unwrap().unwrap();
+        assert!(r.truncated);
+        end().await;
+        let r = more("b").await.expect("doesn't hang").expect("reopened after the rows shown");
+        assert_eq!((r.rows.len(), first(&r)), (500, Some(501)));
+
+        // (3) The session carries nothing while the CLI runs on, and the console sat unused
+        let r = q(select, "c").await.unwrap().unwrap();
+        assert!(r.truncated);
+        stop_forwarding(fake.path());
+        age_session(&st, "c").await;
+        let r = more("c").await.expect("doesn't hang").expect("reopened after the rows shown");
+        assert_eq!((r.rows.len(), first(&r)), (500, Some(501)));
+
+        // Read in a transaction: not reopened, it says the transaction went with the connection; once found, so does the next try
+        st.set_tx_mode(id.clone(), "m".into(), true).await.unwrap();
+        assert!(q(select, "m").await.unwrap().unwrap().truncated);
+        end().await;
+        let e = more("m").await.expect("doesn't hang").expect_err("not reopened").to_string();
+        assert!(e.contains("connection lost; the open transaction was rolled back"), "{e}");
+        let e = more("m").await.expect("doesn't hang").expect_err("not reopened").to_string();
+        assert!(e.contains("read in a transaction"), "{e}");
+
+        q("drop table qurry_t234_more", "setup").await.unwrap().unwrap();
+        st.disconnect(id).await.unwrap();
+        gone(fake.path()).await;
+    }
+
+    /// Session Manager's idle timeout (#235): the fake ends a session after 3s without input from this side (FAKE: idle-timeout).
+    /// Without traffic the session ends and housekeeping says the tunnel stopped; with the source unused for SSM_KEEP_OPEN,
+    /// housekeeping's `select 1` on a pool keeps it open (no new session), and never touches the console's session. Auto-disconnect
+    /// still closes the idle source. PostgreSQL and MySQL, each on its own (PATH):
+    /// QURRY_TEST_PG=… cargo test -p qurry-core ssm_tunnel_is_kept_open_pg -- --ignored
+    /// QURRY_TEST_MY=… cargo test -p qurry-core ssm_tunnel_is_kept_open_my -- --ignored
+    async fn ssm_tunnel_is_kept_open(kind: crate::store::DbKind) {
+        use crate::app::{SSM_KEEP_OPEN, housekeeping, tests::idle_source};
+        let Some(server) = crate::testenv::server(kind) else { return };
+        let fake = fake_aws_on_path();
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::open_state(Some(dir.path().to_path_buf())).unwrap();
+        let mut c = server.cfg.clone();
+        c.id = String::new();
+        c.name = "ssm-idle".into();
+        c.ssm = Some(cfg());
+        let id = st.save_connection(c.clone(), server.password.clone(), None).await.unwrap().id;
+        let run = |sql: &str, tab: Option<&str>| tokio::time::timeout(Duration::from_secs(40), st.run_query(id.clone(), sql.into(), None, tab.map(str::to_string)));
+        let starts = || std::fs::read_to_string(fake.path().join("starts")).unwrap().lines().count();
+        std::fs::write(fake.path().join("idle-timeout"), "3").unwrap();
+        // Housekeeping every 0.5s (the apps tick every 5s) for `secs`; aged = the source as if unused for SSM_KEEP_OPEN each time
+        let tick = |secs: u64, aged: bool| {
+            let (st, id) = (&st, id.clone());
+            async move {
+                let end = Instant::now() + Duration::from_secs(secs);
+                let mut dropped = Vec::new();
+                while Instant::now() < end && dropped.is_empty() {
+                    if aged {
+                        idle_source(st, &id, SSM_KEEP_OPEN);
+                    }
+                    dropped = housekeeping(st).await;
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                dropped
+            }
+        };
+
+        // Nothing sent (as before #235): the session ends after the idle timeout
+        run("select 1", None).await.unwrap().expect("connects");
+        let t = Instant::now();
+        let dropped = tick(8, false).await;
+        println!("{kind:?}: unused, the session ended after {:?}: {dropped:?}", t.elapsed());
+        assert_eq!(dropped, vec![(id.clone(), "Disconnected: the AWS SSM tunnel of ssm-idle stopped — the next query opens a new one".to_string())]);
+        assert_eq!(starts(), 1);
+
+        // Unused for SSM_KEEP_OPEN: housekeeping's ping keeps the session open, a console's session isn't pinged
+        let r = run("select 'console' as c", Some("console")).await.unwrap().expect("a new session");
+        assert_eq!(r.rows[0][0], serde_json::json!("console"));
+        assert_eq!(starts(), 2);
+        let pid = st.sessions.read().await.get("console").unwrap().pid;
+        let last = || st.run_read_only(id.clone(), format!("select query, state_change from pg_stat_activity where pid = {pid}"), 1);
+        let pg = kind == crate::store::DbKind::Postgres;
+        let before = if pg { Some(last().await.unwrap().rows) } else { None };
+        let dropped = tick(8, true).await;
+        assert_eq!(dropped, vec![], "kept open past the 3s idle timeout");
+        assert_eq!(starts(), 2, "the same session");
+        assert!(crate::app::tunnel_port(&st, &id).await.is_some());
+        if let Some(before) = before {
+            assert_eq!(last().await.unwrap().rows, before, "the console's session got nothing");
+        }
+        run("select 2", Some("console")).await.unwrap().expect("the console goes on");
+        assert_eq!(starts(), 2);
+
+        // Auto-disconnect after 5s: the pings keep the session open past 3s but don't count as a use
+        c.id = id.clone();
+        c.options.auto_disconnect_secs = Some(5);
+        st.save_connection(c, None, None).await.unwrap();
+        run("select 1", None).await.unwrap().expect("connects");
+        let t = Instant::now();
+        let dropped = tick(12, true).await;
+        println!("{kind:?}: kept open, auto-disconnected after {:?}", t.elapsed());
+        assert_eq!(dropped, vec![(id.clone(), "Disconnected (idle): ssm-idle".to_string())]);
+        assert!(t.elapsed() >= Duration::from_secs(5), "{:?}", t.elapsed());
+        assert_eq!(crate::app::tunnel_port(&st, &id).await, None);
+        gone(fake.path()).await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn ssm_tunnel_is_kept_open_pg() {
+        ssm_tunnel_is_kept_open(crate::store::DbKind::Postgres).await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn ssm_tunnel_is_kept_open_my() {
+        ssm_tunnel_is_kept_open(crate::store::DbKind::Mysql).await;
+    }
+
+    /// The keep-open ping (#235) logs in to nothing: it runs on a connection the pool holds idle (SSM_POOL_IDLE outlasts
+    /// SSM_KEEP_OPEN), so no new backend starts, and an expired password command token (an RDS IAM token after 15 minutes) never
+    /// meets a login. With no idle connection left it logs in once, with the command's new output. Run on its own (PATH):
+    /// QURRY_TEST_PG=host:port:user:db:password cargo test -p qurry-core ssm_ping_logs_in_to_nothing -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn ssm_ping_logs_in_to_nothing() {
+        use crate::app::{SSM_KEEP_OPEN, housekeeping, tests::idle_source};
+        let Some(server) = crate::testenv::pg() else { return };
+        let fake = fake_aws_on_path();
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::open_state(Some(dir.path().join("config"))).unwrap();
+        // Straight to the server, for the role and for pg_stat_activity
+        let mut admin = server.cfg.clone();
+        (admin.id, admin.name) = (String::new(), "admin".into());
+        let admin = st.save_connection(admin, server.password.clone(), None).await.unwrap().id;
+        let sql = |s: String| st.run_query(admin.clone(), s, None, None);
+        let count = || async {
+            let r = sql("select count(*) from pg_stat_activity where usename = 'qurry_t235'".into()).await.unwrap();
+            r.rows[0][0].as_i64().unwrap()
+        };
+        sql("drop role if exists qurry_t235".into()).await.unwrap();
+        sql("create role qurry_t235 login password 'tok-1'".into()).await.unwrap();
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok-1").unwrap();
+        let mut c = server.cfg.clone();
+        (c.id, c.name, c.user) = (String::new(), "ssm-token".into(), "qurry_t235".into());
+        c.password_command = format!("/bin/cat {}", token.display());
+        c.ssm = Some(cfg());
+        let id = st.save_connection(c, None, None).await.unwrap().id;
+        st.run_read_only(id.clone(), "select 1".into(), 1).await.expect("connects with tok-1");
+        let backends = count().await;
+        assert!(backends >= 1);
+
+        // The token expires: the server takes only the new one, which the command prints from now on
+        sql("alter role qurry_t235 password 'tok-2'".into()).await.unwrap();
+        std::fs::write(&token, "tok-2").unwrap();
+        let pinged = || async {
+            for _ in 0..6 {
+                idle_source(&st, &id, SSM_KEEP_OPEN);
+                assert_eq!(housekeeping(&st).await, vec![]);
+                // The apps tick every 5s: the pinged connection is back in the pool by then (sqlx returns it in a task)
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        };
+        pinged().await;
+        assert_eq!(count().await, backends, "no new login: the idle connection answered");
+
+        // No idle connection left: one login, with tok-2, then that connection answers the next pings
+        for (_, p) in st.pools.read().await.iter().filter(|(k, _)| crate::app::belongs(k, &id)) {
+            p.drop_idle();
+        }
+        for _ in 0..50 {
+            if count().await == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(count().await, 0);
+        pinged().await;
+        assert_eq!(count().await, 1, "one new login, which the server took");
+        assert_eq!(std::fs::read_to_string(fake.path().join("starts")).unwrap().lines().count(), 1, "the same session");
+
+        st.disconnect(id).await.unwrap();
+        gone(fake.path()).await;
+        sql("drop role qurry_t235".into()).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn loads_more_after_a_lost_ssm_tunnel_pg() {
+        loads_more_after_a_lost_ssm_tunnel(crate::store::DbKind::Postgres).await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn loads_more_after_a_lost_ssm_tunnel_my() {
+        loads_more_after_a_lost_ssm_tunnel(crate::store::DbKind::Mysql).await;
+    }
+
     /// The tab's cursor as if unread for longer than CURSOR_IDLE
     async fn age_cursor(st: &crate::app::AppState, tab: &str) {
         let s = st.sessions.read().await.get(tab).expect("a console session").session.clone();
