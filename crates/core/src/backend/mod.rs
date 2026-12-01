@@ -134,6 +134,13 @@ pub(crate) trait Backend {
         Ok(false)
     }
 
+    /// Count all rows of a result (AppState::count_rows): `sql` is the count, run on a pooled connection of its own in a READ ONLY
+    /// transaction, in `schema` (PostgreSQL search_path, MySQL USE) when given. `started` gets that connection's id for
+    /// AppState::cancel_count before it runs; its error (cancelled meanwhile) stops it
+    async fn count_rows(&self, _sql: &str, _schema: Option<&str>, _started: impl Fn(i64) -> AppResult<()> + Send) -> AppResult<i64> {
+        unsupported("Counting rows", self)
+    }
+
     /// Statements in one transaction where the kind has them (see AppState::execute_batch). exact_one: each UPDATE/DELETE hits exactly
     /// 1 row; prepared: one statement per item, enforced by the server (MCP); snaps: the undo snapshot to take right before each statement
     async fn execute_batch(&self, statements: &[String], exact_one: bool, prepared: bool, snaps: &[Option<&str>]) -> AppResult<(u64, Snapshots)>;

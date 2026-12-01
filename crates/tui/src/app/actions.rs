@@ -44,6 +44,7 @@ pub const ACTIONS: &[ActionDef] = &[
     ActionDef { action: Action::SetNull, hint: "", run: set_null },
     ActionDef { action: Action::ExportCsv, hint: "", run: |app| app.export_start() },
     ActionDef { action: Action::CopyInList, hint: "", run: copy_in_list },
+    ActionDef { action: Action::CountRows, hint: "", run: |app| app.count_rows() },
     ActionDef { action: Action::MarkRow, hint: "", run: mark_row },
     ActionDef { action: Action::ValueEditor, hint: "", run: toggle_value_panel },
     ActionDef { action: Action::ColumnNarrower, hint: "", run: |app| app.resize_columns(Resize::Step(-1)) },

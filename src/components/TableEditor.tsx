@@ -34,6 +34,9 @@ interface Props {
   onApply: (where: string, orderBy: string) => void;
   onCancel: () => void;
   onFetchMore: () => void;
+  /** Count all its rows (the row count's +) · stop that; absent: they can't be counted */
+  onCountRows?: () => void;
+  onStopCount?: () => void;
   onFetchFull?: (cells: [number, number][]) => Promise<QueryResult | undefined>;
   onSubmit: (statements: string[]) => Promise<void>;
   onExportCsv: () => void;
@@ -87,6 +90,8 @@ export function TableEditor(p: Props) {
           loadingMore={p.loadingMore}
           query={p.query}
           onFetchMore={p.onFetchMore}
+          onCountRows={p.onCountRows}
+          onStopCount={p.onStopCount}
           onFetchFull={p.onFetchFull}
           onSubmit={p.onSubmit}
           onReload={() => apply()}

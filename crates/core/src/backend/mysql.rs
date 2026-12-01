@@ -345,6 +345,21 @@ impl Backend for MySqlPool {
         Ok(true)
     }
 
+    /// One statement (the prepared protocol). USE stays on the connection, so after one it is closed rather than given back to the pool
+    async fn count_rows(&self, sql: &str, schema: Option<&str>, started: impl Fn(i64) -> AppResult<()> + Send) -> AppResult<i64> {
+        let mut conn = self.acquire().await?;
+        let id: u64 = sqlx::query_scalar("select connection_id()").fetch_one(&mut *conn).await?;
+        started(id as i64)?;
+        if let Some(db) = schema.filter(|d| !d.is_empty()) {
+            conn.close_on_drop();
+            conn.execute(format!("USE {}", qurry_shared::sql::quote_ident(DbKind::Mysql, db)).as_str()).await?;
+        }
+        conn.execute("START TRANSACTION READ ONLY").await?;
+        let n = sqlx::query_scalar(sql).persistent(false).fetch_one(&mut *conn).await;
+        let _ = conn.execute("ROLLBACK").await;
+        Ok(n?)
+    }
+
     /// One transaction. prepared: the prepared-statement protocol, which takes exactly one statement (MCP)
     async fn execute_batch(&self, statements: &[String], exact_one: bool, prepared: bool, snaps: &[Option<&str>]) -> AppResult<(u64, Snapshots)> {
         let mut tx = self.begin().await?;

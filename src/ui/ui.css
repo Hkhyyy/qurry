@@ -56,7 +56,15 @@
 .ui-tool-btn.active { color: var(--ui-text); background: var(--ui-selected); }
 .ui-tool-btn.accent:not(:disabled) { color: var(--ui-accent); }
 .ui-toolbar .ui-icon-btn { width: var(--ui-h-sm); height: var(--ui-h-sm); font-size: var(--ui-fs-md); }
-.ui-toolbar .tb-info { margin-left: var(--ui-sp-3); color: var(--ui-text-muted); font-size: var(--ui-fs-sm); }
+.ui-toolbar .tb-info { display: inline-flex; align-items: center; min-width: 0; white-space: nowrap; margin-left: var(--ui-sp-3); color: var(--ui-text-muted); font-size: var(--ui-fs-sm); }
+/* A result's row count (RowCount): its text ends in … when the toolbar is narrow; the + that counts all rows is a button in the
+   text's color (contrast as the text), ■ stops a count */
+.ui-rowcount { display: inline-flex; align-items: center; min-width: 0; white-space: pre; }
+.ui-rowcount-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ui-rowcount-more { flex: none; height: var(--ui-h-sm); padding: 0 var(--ui-sp-1); border: none; border-radius: var(--ui-radius-sm); background: none; color: var(--ui-text); font: inherit; font-weight: 600; cursor: pointer; }
+.ui-rowcount-more:hover { background: var(--ui-hover); }
+.ui-rowcount-more:focus-visible { outline: 2px solid var(--ui-focus); outline-offset: -2px; }
+.ui-rowcount .ui-icon-btn { flex: none; margin-left: var(--ui-sp-1); }
 .ui-divider-v { flex: none; width: 1px; height: 16px; margin: 0 var(--ui-sp-2); background: var(--ui-border); }
 .ui-divider-h { display: block; height: 1px; margin: var(--ui-sp-2) 0; background: var(--ui-border); }
 .ui-spacer { flex: 1; min-width: 0; }

@@ -85,6 +85,7 @@ Data grid keys (change them with F1)
   n                              Set NULL
   x                              Export Data… (CSV, TSV, JSON, SQL INSERT, Markdown)
   Y                              Copy Column as IN List  ('a', 'b', …)
+  #                              Count Rows (all of a result's rows, when not all are loaded)
   m                              Mark Row (add the row to the selection or take it out: y copies, d deletes the marked rows)
 
 Database Explorer

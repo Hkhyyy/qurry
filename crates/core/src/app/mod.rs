@@ -20,6 +20,8 @@ mod run;
 pub use run::*;
 mod tx;
 pub use tx::*;
+mod count;
+pub use count::*;
 
 pub struct SessionEntry {
     pub conn_id: String,
@@ -82,6 +84,8 @@ pub struct AppState {
     pub tab_manual: std::sync::Mutex<HashMap<String, bool>>,
     /// Tab id → its result with more rows to load: outlives the tab session, so loading more can reopen it on a new one
     more: std::sync::Mutex<HashMap<String, Kept>>,
+    /// Tab id → its count of all rows under way (AppState::count_rows), for cancel_count
+    counting: std::sync::Mutex<HashMap<String, Counting>>,
     /// Counts the console runs (Kept::run)
     runs: std::sync::atomic::AtomicU64,
     /// Query history and snippets (shared by GUI and TUI)
@@ -137,7 +141,7 @@ impl AppState {
     pub fn new(store: Store, secret_file: crate::secrets::SecretFile) -> Self {
         let history = crate::history::History::new(&store.dir());
         let audit = crate::audit::Audit::new(&store.dir());
-        Self { history, audit, store, pools: RwLock::new(HashMap::new()), sessions: RwLock::new(HashMap::new()), tunnels: RwLock::new(HashMap::new()), connecting: Default::default(), secret_file, last_used: Default::default(), last_ping: Default::default(), lost_tx: Default::default(), running: Default::default(), tab_manual: Default::default(), more: Default::default(), runs: Default::default(), jobs: Default::default(), mcp: false, cut_grids: false, temporary: Default::default(), command_passwords: Default::default(), reminded: Default::default(), clock: Default::default(), housekept: Default::default(), reconnecting: Default::default() }
+        Self { history, audit, store, pools: RwLock::new(HashMap::new()), sessions: RwLock::new(HashMap::new()), tunnels: RwLock::new(HashMap::new()), connecting: Default::default(), secret_file, last_used: Default::default(), last_ping: Default::default(), lost_tx: Default::default(), running: Default::default(), tab_manual: Default::default(), more: Default::default(), counting: Default::default(), runs: Default::default(), jobs: Default::default(), mcp: false, cut_grids: false, temporary: Default::default(), command_passwords: Default::default(), reminded: Default::default(), clock: Default::default(), housekept: Default::default(), reconnecting: Default::default() }
     }
 }
 

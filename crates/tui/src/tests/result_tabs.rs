@@ -116,7 +116,7 @@ async fn a_pinned_tab_stays_and_a_new_one_follows() {
     assert_eq!(tabs(&h), (vec!["📌 1: customers".into(), "1: customers".into()], Some("1: customers".into())));
     assert_eq!((c.results.tabs[0].stmt, c.results.tabs[0].grid.rows()), (None, 8));
     let s = strip(&mut h, 120);
-    assert!(s.contains("Output │ 📌") && s.contains("1: customers │ 1: customers — 1 rows"), "{s}");
+    assert!(s.contains("Output │ 📌") && s.contains("1: customers │ 1: customers — 1 row"), "{s}");
     // The command acts on the shown tab: pinned too, then unpinned again
     h.app.run_action(Action::PinResult);
     assert_eq!(tabs(&h).0[1], "📌 1: customers");

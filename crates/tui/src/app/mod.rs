@@ -20,6 +20,8 @@ mod actions;
 mod columns;
 mod completion;
 mod conns;
+mod count;
+pub(crate) use count::COUNTING;
 mod console_schema;
 mod explorer;
 mod palette;
@@ -571,8 +573,10 @@ impl Tab {
         };
         if running {
             Some(what)
+        } else if grid.is_some_and(|g| g.loading_more) {
+            Some("Loading more rows".into())
         } else {
-            grid.is_some_and(|g| g.loading_more).then(|| "Loading more rows".into())
+            self.counting().then(|| COUNTING.into())
         }
     }
 }
@@ -796,6 +800,7 @@ pub enum Action {
     SetNull,
     ExportCsv,
     CopyInList,
+    CountRows,
     MarkRow,
     ValueEditor,
     ColumnNarrower,
@@ -1066,6 +1071,9 @@ pub struct App {
     /// Tests only: answers a load-more (App::fetch_more) instead of the core, given the tab's session id
     #[cfg(test)]
     pub fake_more: Option<FakeDb>,
+    /// Tests only: answers a count of all rows (App::count_rows) instead of the core, given the tab's session id
+    #[cfg(test)]
+    pub fake_count: Option<FakeCount>,
     /// Tests only: every command run_action ran, in order (tests/actions.rs checks keys reach the right one)
     #[cfg(test)]
     pub ran: Vec<Action>,
@@ -1079,6 +1087,8 @@ pub struct App {
 
 /// Tests only (testkit): stands in for the database, answering each query by its text
 pub type FakeDb = fn(&str) -> Result<QueryResult, String>;
+/// Tests only (App::fake_count): a count of all rows, given the tab's session id
+pub type FakeCount = fn(&str) -> Result<u64, String>;
 
 /// Palette search score (qurry_shared::fuzzy with the TUI's scoring); None = no match
 pub fn fuzzy(q: &str, text: &str) -> Option<i64> {
@@ -1163,6 +1173,8 @@ impl App {
             fake_db: None,
             #[cfg(test)]
             fake_more: None,
+            #[cfg(test)]
+            fake_count: None,
             #[cfg(test)]
             ran: vec![],
             import_home: qurry_core::import::home(),

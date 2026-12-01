@@ -123,6 +123,7 @@ tmux 에서 `⌃b` (Go to DDL) 는 tmux prefix 입니다: 두 번 누르거나, 
 | — | Set NULL |
 | — | Export Data… (CSV, TSV, JSON, SQL INSERT, Markdown) |
 | — | Copy Column as IN List  ('a', 'b', …) |
+| — | Count Rows (all of a result's rows, when not all are loaded) |
 | — | Mark Row (add the row to the selection or take it out: y copies, d deletes the marked rows) |
 | — | Find Similar Rows (pgvector, by the vector column) |
 | — | AI Search (RAG)… — ask a table in plain words |
@@ -207,6 +208,7 @@ tmux 에서 `⌃b` (Go to DDL) 는 tmux prefix 입니다: 두 번 누르거나, 
 | `n` | Set NULL |
 | `x` | Export Data… (CSV, TSV, JSON, SQL INSERT, Markdown) |
 | `Y` | Copy Column as IN List  ('a', 'b', …) |
+| `#` | Count Rows (all of a result's rows, when not all are loaded) |
 | `m` | Mark Row (add the row to the selection or take it out: y copies, d deletes the marked rows) |
 
 ## Database Explorer

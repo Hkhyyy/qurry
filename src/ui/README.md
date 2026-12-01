@@ -65,6 +65,7 @@ The light and high-contrast themes give the same names other values.
 | `DetailRow` | Code + a value on the right (row count · pid · version), value `tone`, a `note` under the code (why it asks) |
 | `MenuItem` · `MenuSeparator` · `MenuLabel` | One menu row (name ……… shortcut · ▸) / separator / dim description line |
 | `TabItem` · `RailItem` · `StatusItem` | A closable tab (editor · result, 📌 pinned) / a cell of the left vertical rail / a status bar cell |
+| `RowCount` | A result toolbar's row count: `500 rows`; with more to load `500+ rows`, the + a button that counts them all (`onCount`); `Counting…` with ■ (`onStop`); `500 of 1,234,567 rows`. Its text ends in … when the toolbar is narrow |
 
 ## GUI organisms (`organisms.tsx`) · result grid (`grid.tsx`)
 

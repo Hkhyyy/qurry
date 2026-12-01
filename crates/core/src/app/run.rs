@@ -76,6 +76,10 @@ impl AppState {
     pub async fn run_query(&self, id: String, sql: String, limit: Option<usize>, tab_id: Option<String>) -> AppResult<QueryResult> {
         let limit = limit.unwrap_or(500);
         self.check_read_only(&id, &sql)?;
+        // A run in the tab replaces its result: a count of it under way stops
+        if let Some(t) = &tab_id {
+            let _ = self.cancel_count(t.clone()).await;
+        }
         let cfg = self.source(&id)?;
         let watch = cfg.options.confirm_changes;
         let tab = tab_id.as_deref();

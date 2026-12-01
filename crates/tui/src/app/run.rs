@@ -694,10 +694,8 @@ impl App {
             return;
         }
         let Some(t) = self.tabs.get(self.active) else { return };
-        // A run or a load-more (it reads on the tab's session too)
-        if t.busy().is_none() {
-            return;
-        }
+        // A run or a load-more (it reads on the tab's session too), or only a count of all rows (on a connection of its own)
+        let Some(busy) = t.busy() else { return };
         let session = match &t.kind {
             TabKind::Console(c) => c.session.clone(),
             TabKind::Table(tt) => tt.session.clone(),
@@ -705,6 +703,9 @@ impl App {
             TabKind::Redis(_) => return self.redis_cancel(t.id),
             _ => return,
         };
+        if busy == COUNTING {
+            return self.cancel_count(session);
+        }
         let st = self.state.clone();
         self.spawn(async move { st.cancel_query(session).await.map_err(err) }, |a, r| {
             a.status = match r {

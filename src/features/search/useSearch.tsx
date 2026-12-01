@@ -21,6 +21,7 @@ import type { useTabs } from "../tabs/useTabs";
 import { useWorkspacesStore } from "../workspaces/store";
 import type { useWorkspaces } from "../workspaces/useWorkspaces";
 import { setSearchScope, useSearchScope } from "./scope";
+import { countable, countRows } from "../grid/rowCount";
 
 /** Help › Copy Diagnostics and Find Action: the backend's redacted text onto the clipboard */
 export const copyDiagnostics = (setStatus: (s: string) => void) =>
@@ -171,6 +172,7 @@ export function useSearch({
       { name: "Explain Plan", ...cmd("editor.explain"), group: "Run", run: () => t && editorApis.get(t.id)?.run("plan"), disabled: t?.kind !== "console" },
       { name: "Explain Analyse", ...cmd("editor.explainAnalyze"), group: "Run", run: () => t && editorApis.get(t.id)?.run("analyze"), disabled: t?.kind !== "console" },
       { name: "Cancel Running Statements", ...cmd("editor.cancel"), group: "Run", run: () => t && cancelRun(t), disabled: !canCancel(t) },
+      { name: "Count Rows", ...cmd("grid.countRows"), group: "Run", run: () => t && countRows(t, setStatus), disabled: !t || !countable(t, conns.find((c) => c.id === t.connId)?.kind) },
       { name: "Commit", ...cmd("tx.commit"), group: "Transaction", run: () => t && txEnd(t, "commit"), disabled: !t?.inTx },
       { name: "Roll Back", ...cmd("tx.rollback"), group: "Transaction", run: () => t && txEnd(t, "rollback"), disabled: !t?.inTx },
       { name: "Transaction Mode: Manual", ...cmd("tx.manual"), group: "Transaction", run: () => t && setTxMode(t, true), disabled: t?.kind !== "console" },

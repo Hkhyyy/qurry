@@ -121,6 +121,7 @@ The per-screen keys in the tables after the commands stay fixed: they move, open
 | — | Set NULL |
 | — | Export Data… (CSV, TSV, JSON, SQL INSERT, Markdown) |
 | — | Copy Column as IN List  ('a', 'b', …) |
+| — | Count Rows (all of a result's rows, when not all are loaded) |
 | — | Mark Row (add the row to the selection or take it out: y copies, d deletes the marked rows) |
 | — | Find Similar Rows (pgvector, by the vector column) |
 | — | AI Search (RAG)… — ask a table in plain words |
@@ -205,6 +206,7 @@ The per-screen keys in the tables after the commands stay fixed: they move, open
 | `n` | Set NULL |
 | `x` | Export Data… (CSV, TSV, JSON, SQL INSERT, Markdown) |
 | `Y` | Copy Column as IN List  ('a', 'b', …) |
+| `#` | Count Rows (all of a result's rows, when not all are loaded) |
 | `m` | Mark Row (add the row to the selection or take it out: y copies, d deletes the marked rows) |
 
 ## Database Explorer

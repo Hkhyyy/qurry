@@ -20,7 +20,7 @@ import { draftAt, toggleJsonLayout, type PanelDraft } from "../lib/valuePanel";
 import { ResultChart } from "./ResultChart";
 import { SqlBlock } from "./SqlBlock";
 import { ValuePanel } from "./ValuePanel";
-import { Button, CellEditor, CheckListPopover, FixSql, GridCell, GridHead, GridHeaderCell, GridHeaderRow, GridRow, IconButton, JsonText, Modal, Notice, RowNumberCell, SearchField, Spacer, Text, ToolButton, Toolbar, ToolbarSep } from "../ui";
+import { Button, CellEditor, CheckListPopover, FixSql, GridCell, GridHead, GridHeaderCell, GridHeaderRow, GridRow, IconButton, JsonText, Modal, Notice, RowCount, RowNumberCell, SearchField, Spacer, Text, ToolButton, Toolbar, ToolbarSep } from "../ui";
 import {
   IcChart, IcClock, IcExport, IcGear, IcMinus, IcPlus, IcPreview, IcReload, IcRevert, IcSearch, IcStop, IcSubmit, IcTranspose, IcView,
 } from "../ui/icons";
@@ -71,6 +71,9 @@ interface Props {
   loadingMore: boolean;
   query: string | null;
   onFetchMore: () => void;
+  /** Count all rows (the row count's +; absent: this result can't be counted) · stop that count */
+  onCountRows?: () => void;
+  onStopCount?: () => void;
   /** Read cut cells ([data row, col], QueryResult.cut) whole into the result by its key (useConsole fetchFull); → the result then.
    *  Absent: cut cells stay cut */
   onFetchFull?: (cells: [number, number][]) => Promise<QueryResult | undefined>;
@@ -496,6 +499,7 @@ export function ResultGrid(p: Props) {
   const toolbarCommands = (): MenuItem[] => [
     { label: "Reload Page", ...cmd("grid.reload"), action: p.onReload, disabled: p.running },
     { label: "Cancel Running Statements", ...cmd("grid.cancel"), action: p.onCancel, disabled: !p.running && !loadingMore },
+    { label: "Count Rows", ...cmd("grid.countRows"), action: () => p.onCountRows?.(), disabled: !p.onCountRows || !result.truncated || !!result.count },
     { label: "Add Row", ...cmd("grid.addRow"), action: addRow, disabled: !canEdit },
     { label: "Delete Row", ...cmd("grid.deleteRows"), action: deleteRows, disabled: !canEdit || !hasSel },
     { label: "Revert Selected", ...cmd("grid.revert"), action: revertSelected, disabled: !pendingCount },
@@ -519,7 +523,6 @@ export function ResultGrid(p: Props) {
     title: why ? `${keyTitle(title, id)} — ${why}` : keyTitle(title, id),
     "aria-description": why,
   });
-  const rowsLabel = `${baseCount}${result.truncated ? "+" : ""} row${baseCount === 1 ? "" : "s"}`;
 
   return (
     <div className="grid-wrap" ref={wrapRef} tabIndex={-1} onKeyDown={onKeyDown}>
@@ -567,7 +570,7 @@ export function ResultGrid(p: Props) {
         >
           <IcSearch />
         </IconButton>
-        <span className="tb-info">{rowsLabel}{pendingCount ? ` · ${pendingCount} pending` : ""}</span>
+        <span className="tb-info"><RowCount rows={baseCount} more={result.truncated} count={result.count} onCount={p.onCountRows} onStop={p.onStopCount} />{pendingCount ? ` · ${pendingCount} pending` : ""}</span>
         <Spacer />
         <ToolButton title="Data Extractor (copy format)" onClick={(e) => dropdown(e, EXTRACTORS.map((x) => ({ label: (x === extractor ? "✓ " : "　") + x, action: () => setExtractor(x) })))}>
           {extractor} ▾
