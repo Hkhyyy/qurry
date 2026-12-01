@@ -10,7 +10,7 @@ serde_json = { workspace = true }
 tokio = { workspace = true }
 # Not 0.9.0 yet: a non-persistent query (how Qurry runs SQL) uses the unnamed statement, and looking up an unknown column type
 # (enum, domain, extension type such as vector) with a simple query destroys it before Bind ("unnamed prepared statement does not exist")
-sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "mysql", "time", "uuid", "json"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "mysql", "time", "uuid", "json"] }
 uuid = { version = "1.28.0", features = ["v4", "v5", "serde"] }
 # Dates and times (crate::timefmt). large-dates: the years past 9999 PostgreSQL holds
 time = { version = "0.3.55", features = ["large-dates"] }
