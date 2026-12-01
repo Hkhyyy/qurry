@@ -328,10 +328,32 @@ async fn keep_ssm_open(state: &AppState, base: &str, cfg: &ConnectionConfig) -> 
         return None;
     }
     let g = c.generation.load(SeqCst);
-    let pool = state.pools.read().await.iter().find(|(k, _)| belongs(k, base)).map(|(_, p)| p.clone())?;
+    let pools: Vec<(String, Pool)> = state.pools.read().await.iter().filter(|(k, _)| belongs(k, base)).map(|(k, p)| (k.clone(), p.clone())).collect();
+    // On a connection a pool holds idle (SSM_POOL_IDLE keeps one), so the ping logs in to nothing. Only when none is idle does it
+    // log in once, with a password command's output taken first (an RDS IAM token the pool opened with may have expired)
+    let mut answered = None;
+    for (_, p) in &pools {
+        answered = p.ping_idle().await;
+        if answered.is_some() {
+            break;
+        }
+    }
+    let answered = match (answered, pools.first()) {
+        (Some(ok), _) => ok,
+        (None, None) => return None,
+        (None, Some((id, p))) => {
+            crate::log!("[qurry] the AWS SSM tunnel of {base} sat unused with no idle connection; pinging through a new one");
+            match command_password_to_pool(state, id, false).await {
+                Ok(_) => p.ping().await,
+                Err(e) => {
+                    crate::log!("[qurry] the password command of {id} failed: {}", crate::logfile::error_kind(&e));
+                    return None;
+                }
+            }
+        }
+    };
     // Not held while the tunnel is closed: closing a pool waits for its connections to come back
-    let answered = pool.ping().await;
-    drop(pool);
+    drop(pools);
     if answered {
         if c.generation.load(SeqCst) == g {
             c.pinged();

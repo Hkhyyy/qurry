@@ -580,16 +580,28 @@ fn login_refused(e: &AppError) -> bool {
 /// the options the pool holds (no hook asks for a new password). The command runs again, the pool takes its output and `f` runs
 /// once more: the refused login ran no statement, so this is safe for writes too. Without a command it is the error
 async fn refill<T, Fut: std::future::Future<Output = AppResult<T>>>(state: &AppState, id: &str, e: AppError, f: impl Fn(Pool) -> Fut) -> AppResult<T> {
+    match command_password_to_pool(state, id, true).await? {
+        Some(pool) => f(pool).await,
+        None => Err(e),
+    }
+}
+
+/// The pool of `id` takes the output of its password command for its next logins (fresh: run it even within Reuse). None when
+/// the source has no command or the pool isn't PostgreSQL / MySQL
+pub(super) async fn command_password_to_pool(state: &AppState, id: &str, fresh: bool) -> AppResult<Option<Pool>> {
     let cfg = target(state, id)?;
-    let Some(pool) = state.pools.read().await.get(id).cloned().filter(|_| !cfg.password_command.trim().is_empty()) else { return Err(e) };
-    let password = state.command_password(&cfg, true).await?;
+    let Some(pool) = state.pools.read().await.get(id).cloned().filter(|_| !cfg.password_command.trim().is_empty()) else { return Ok(None) };
+    if !matches!(pool, Pool::Pg(_) | Pool::My(_)) {
+        return Ok(None);
+    }
+    let password = state.command_password(&cfg, fresh).await?;
     match &pool {
         Pool::Pg(p) => p.set_connect_options((*p.connect_options()).clone().password(&password)),
         Pool::My(p) => p.set_connect_options((*p.connect_options()).clone().password(&password)),
-        _ => return Err(e),
+        _ => {}
     }
     crate::log!("[qurry] pool of {id} took a new password from its command");
-    f(pool).await
+    Ok(Some(pool))
 }
 
 /// ensure_pool, for work that changes data or runs long: through a tunnel, the pool answers a round trip first (with_pool), so a

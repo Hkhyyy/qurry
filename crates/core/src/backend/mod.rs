@@ -104,8 +104,10 @@ pub(crate) trait Backend {
     /// Close the pool's connections (Redis and driver plugins hold nothing to close)
     async fn close(&self) {}
 
-    /// keep-alive (Pool::ping cuts it off after 5 seconds)
-    async fn ping(&self) {}
+    /// keep-alive (Pool::ping cuts it off after 5 seconds): Err when the round trip failed
+    async fn ping(&self) -> AppResult<()> {
+        Ok(())
+    }
 
     /// What to say when it connected without TLS (None: encrypted, this machine, an SSH tunnel, or a kind that doesn't tell)
     async fn plaintext_note(&self, _cfg: &ConnectionConfig) -> Option<String> {

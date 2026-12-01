@@ -290,8 +290,9 @@ impl Backend for MySqlPool {
         MySqlPool::close(self).await
     }
 
-    async fn ping(&self) {
-        let _ = sqlx::query("select 1").execute(self).await;
+    async fn ping(&self) -> AppResult<()> {
+        sqlx::query("select 1").execute(self).await.map(|_| ())?;
+        Ok(())
     }
 
     /// A source without SSL set connected in plaintext (reconnected in plaintext because TLS failed — also what happens when someone deliberately strips TLS)
@@ -513,7 +514,7 @@ pub(crate) async fn connect(cfg: &ConnectionConfig, password: Option<&str>, host
         MySqlPoolOptions::new()
         // Each console·table tab gets its own dedicated connection. Connections open only when needed, so just keep the cap generous
         .max_connections(crate::db::POOL_MAX)
-        .idle_timeout(crate::db::POOL_IDLE)
+        .idle_timeout(crate::db::pool_idle(cfg))
         .acquire_timeout(Duration::from_secs(10))
         .after_connect(move |conn, _| {
             let init = init.clone();
