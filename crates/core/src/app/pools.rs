@@ -221,6 +221,8 @@ async fn close_all(state: &AppState, id: &str, lost: Option<&str>, dead: bool) -
         }
         c.generation.fetch_add(1, SeqCst);
     }
+    // Its counts of all rows stop first, while the pool and tunnel that carry their cancels are still open
+    state.stop_counts(id, dead).await;
     // The tunnel goes before the pools: a connect that saw this generation and kept its pool while it was still open (keep_pool)
     // has that pool closed below
     let mut tunnel = false;
