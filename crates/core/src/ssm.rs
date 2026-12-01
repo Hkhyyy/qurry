@@ -1770,6 +1770,74 @@ pub(crate) mod tests {
         ssm_tunnel_is_kept_open(crate::store::DbKind::Mysql).await;
     }
 
+    /// The keep-open ping (#235) logs in to nothing: it runs on a connection the pool holds idle (SSM_POOL_IDLE outlasts
+    /// SSM_KEEP_OPEN), so no new backend starts, and an expired password command token (an RDS IAM token after 15 minutes) never
+    /// meets a login. With no idle connection left it logs in once, with the command's new output. Run on its own (PATH):
+    /// QURRY_TEST_PG=host:port:user:db:password cargo test -p qurry-core ssm_ping_logs_in_to_nothing -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn ssm_ping_logs_in_to_nothing() {
+        use crate::app::{SSM_KEEP_OPEN, housekeeping, tests::idle_source};
+        let Some(server) = crate::testenv::pg() else { return };
+        let fake = fake_aws_on_path();
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::open_state(Some(dir.path().join("config"))).unwrap();
+        // Straight to the server, for the role and for pg_stat_activity
+        let mut admin = server.cfg.clone();
+        (admin.id, admin.name) = (String::new(), "admin".into());
+        let admin = st.save_connection(admin, server.password.clone(), None).await.unwrap().id;
+        let sql = |s: String| st.run_query(admin.clone(), s, None, None);
+        let count = || async {
+            let r = sql("select count(*) from pg_stat_activity where usename = 'qurry_t235'".into()).await.unwrap();
+            r.rows[0][0].as_i64().unwrap()
+        };
+        sql("drop role if exists qurry_t235".into()).await.unwrap();
+        sql("create role qurry_t235 login password 'tok-1'".into()).await.unwrap();
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok-1").unwrap();
+        let mut c = server.cfg.clone();
+        (c.id, c.name, c.user) = (String::new(), "ssm-token".into(), "qurry_t235".into());
+        c.password_command = format!("/bin/cat {}", token.display());
+        c.ssm = Some(cfg());
+        let id = st.save_connection(c, None, None).await.unwrap().id;
+        st.run_read_only(id.clone(), "select 1".into(), 1).await.expect("connects with tok-1");
+        let backends = count().await;
+        assert!(backends >= 1);
+
+        // The token expires: the server takes only the new one, which the command prints from now on
+        sql("alter role qurry_t235 password 'tok-2'".into()).await.unwrap();
+        std::fs::write(&token, "tok-2").unwrap();
+        let pinged = || async {
+            for _ in 0..6 {
+                idle_source(&st, &id, SSM_KEEP_OPEN);
+                assert_eq!(housekeeping(&st).await, vec![]);
+                // The apps tick every 5s: the pinged connection is back in the pool by then (sqlx returns it in a task)
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        };
+        pinged().await;
+        assert_eq!(count().await, backends, "no new login: the idle connection answered");
+
+        // No idle connection left: one login, with tok-2, then that connection answers the next pings
+        for (_, p) in st.pools.read().await.iter().filter(|(k, _)| crate::app::belongs(k, &id)) {
+            p.drop_idle();
+        }
+        for _ in 0..50 {
+            if count().await == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(count().await, 0);
+        pinged().await;
+        assert_eq!(count().await, 1, "one new login, which the server took");
+        assert_eq!(std::fs::read_to_string(fake.path().join("starts")).unwrap().lines().count(), 1, "the same session");
+
+        st.disconnect(id).await.unwrap();
+        gone(fake.path()).await;
+        sql("drop role qurry_t235".into()).await.unwrap();
+    }
+
     #[tokio::test]
     #[ignore]
     async fn loads_more_after_a_lost_ssm_tunnel_pg() {

@@ -271,10 +271,10 @@ impl AppState {
             }
             // A load-more that failed left nothing to read here (the cursor rolled back): its reason again, not "No more rows"
             let failed = issued.as_ref().and_then(|k| k.failed.clone());
-            if let Some(why) = failed.filter(|_| old.is_none())
+            if let Some((text, log)) = failed.filter(|_| old.is_none())
                 && s.more(false).await.is_none()
             {
-                return Err(AppError::Msg(why));
+                return Err(AppError::Quoted { text, log });
             }
             let reopen = match &old {
                 // A disconnect may have closed the session meanwhile; another load-more may have reopened the result already (go on from its cursor)
@@ -325,11 +325,13 @@ impl AppState {
                 Box::pin(self.load_more(tab_id, Some(limit), false)).await
             }
             Err(e) => {
-                let e = session_failed(self, &conn_id, &tab_id, in_tx, e).await;
+                // Of the server's own error: what session_failed makes of it may quote it whole
+                let log = crate::logfile::error_kind(&e);
+                let text = session_failed(self, &conn_id, &tab_id, in_tx, e).await.to_string();
                 if let Some(k) = self.more.lock().unwrap().get_mut(&tab_id).filter(|k| Some(k.run) == issued.as_ref().map(|i| i.run)) {
-                    k.failed = Some(e.to_string());
+                    k.failed = Some((text.clone(), log.clone()));
                 }
-                Err(e)
+                Err(AppError::Quoted { text, log })
             }
             ok => ok,
         }
@@ -1136,6 +1138,51 @@ mod tests {
             st.close_session(tab.into()).await.unwrap();
         }
         q(if my { "drop database fetch_more_failure" } else { "drop schema fetch_more_failure cascade" }, "setup").await.unwrap();
+    }
+
+    /// A failed load-more's log line (#236) names the server error by its SQLSTATE, on every ask and when a result closed for
+    /// sitting unused fails to reopen, never the values PostgreSQL quotes in its message (`"alice@example.com"`, a table's name);
+    /// the person still sees the whole message. Real server:
+    /// QURRY_TEST_PG=127.0.0.1:55433:postgres:postgres cargo test -p qurry-core load_more_failures_log_no_values -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn load_more_failures_log_no_values() {
+        let Some(crate::testenv::Server { mut cfg, password }) = crate::testenv::pg() else { return };
+        let _one = crate::logfile::tests::SET.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        crate::logfile::init_at(&dir.path().join("logs"), "gui");
+        (cfg.id, cfg.name) = ("lv".into(), "load-more-log".into());
+        let st = crate::open_state(Some(dir.path().join("config"))).unwrap();
+        st.save_connection(cfg, password, None).await.unwrap();
+        let q = |s: &str, tab: &str| st.run_query("lv".into(), s.into(), Some(500), Some(tab.into()));
+        q("create schema if not exists qurry_t236_log", "setup").await.unwrap();
+        q("drop table if exists qurry_t236_log.t", "setup").await.unwrap();
+        q("create table qurry_t236_log.t (n int primary key, v text)", "setup").await.unwrap();
+        q("insert into qurry_t236_log.t select g, case g when 700 then 'alice@example.com' else g::text end from generate_series(1, 1000) g", "setup").await.unwrap();
+
+        // A row the statement fails on: the person sees the value, the log only 22P02
+        assert!(q("select v::int from qurry_t236_log.t order by n", "a").await.unwrap().truncated);
+        for _ in 0..2 {
+            let e = st.fetch_more("a".into(), Some(500)).await.unwrap_err().to_string();
+            assert!(e.contains("alice@example.com"), "{e}");
+        }
+        // A result closed for sitting unused whose table is gone: 42P01, not the table's name
+        assert!(q("select n from qurry_t236_log.t order by n", "b").await.unwrap().truncated);
+        let s = st.sessions.read().await.get("b").unwrap().session.clone();
+        assert_eq!(s.lock().await.close_idle_cursor(std::time::Duration::ZERO).await, Some(true));
+        st.close_session("a".into()).await.unwrap();
+        q("drop table qurry_t236_log.t", "setup").await.unwrap();
+        let e = st.fetch_more("b".into(), Some(500)).await.unwrap_err().to_string();
+        assert!(e.contains("qurry_t236_log.t") && e.contains("does not exist"), "{e}");
+
+        let log = std::fs::read_to_string(dir.path().join("logs/qurry.log")).unwrap();
+        let lines: Vec<&str> = log.lines().filter(|l| l.contains("load more lv in ")).collect();
+        assert_eq!(lines.len(), 3, "{lines:#?}");
+        assert!(lines[..2].iter().all(|l| l.ends_with("failed: server error 22P02")), "{lines:#?}");
+        assert!(lines[2].ends_with("reopening the result closed for sitting unused failed: server error 42P01"), "{lines:#?}");
+        assert!(!log.contains("alice") && !log.contains("qurry_t236_log.t"), "{log}");
+        st.close_session("b".into()).await.unwrap();
+        q("drop schema qurry_t236_log cascade", "setup").await.unwrap();
     }
 
     #[tokio::test]

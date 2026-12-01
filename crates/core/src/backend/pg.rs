@@ -678,8 +678,9 @@ impl Backend for PgPool {
         PgPool::close(self).await
     }
 
-    async fn ping(&self) {
-        let _ = sqlx::query("select 1").execute(self).await;
+    async fn ping(&self) -> AppResult<()> {
+        sqlx::query("select 1").execute(self).await.map(|_| ())?;
+        Ok(())
     }
 
     /// With no SSL setting, it falls back to plain text if the server lacks TLS (except this machine · tunnels)
@@ -853,7 +854,7 @@ pub(crate) async fn connect(cfg: &ConnectionConfig, password: Option<&str>, host
     PgPoolOptions::new()
         // Each console/table tab uses one dedicated connection. Connections open only when needed, so just keep the cap generous
         .max_connections(crate::db::POOL_MAX)
-        .idle_timeout(crate::db::POOL_IDLE)
+        .idle_timeout(crate::db::pool_idle(cfg))
         .acquire_timeout(Duration::from_secs(10))
         .after_connect(move |conn, _meta| {
             let script = script.clone();
