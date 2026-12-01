@@ -1681,6 +1681,95 @@ pub(crate) mod tests {
         gone(fake.path()).await;
     }
 
+    /// Session Manager's idle timeout (#235): the fake ends a session after 3s without input from this side (FAKE: idle-timeout).
+    /// Without traffic the session ends and housekeeping says the tunnel stopped; with the source unused for SSM_KEEP_OPEN,
+    /// housekeeping's `select 1` on a pool keeps it open (no new session), and never touches the console's session. Auto-disconnect
+    /// still closes the idle source. PostgreSQL and MySQL, each on its own (PATH):
+    /// QURRY_TEST_PG=… cargo test -p qurry-core ssm_tunnel_is_kept_open_pg -- --ignored
+    /// QURRY_TEST_MY=… cargo test -p qurry-core ssm_tunnel_is_kept_open_my -- --ignored
+    async fn ssm_tunnel_is_kept_open(kind: crate::store::DbKind) {
+        use crate::app::{SSM_KEEP_OPEN, housekeeping, tests::idle_source};
+        let Some(server) = crate::testenv::server(kind) else { return };
+        let fake = fake_aws_on_path();
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::open_state(Some(dir.path().to_path_buf())).unwrap();
+        let mut c = server.cfg.clone();
+        c.id = String::new();
+        c.name = "ssm-idle".into();
+        c.ssm = Some(cfg());
+        let id = st.save_connection(c.clone(), server.password.clone(), None).await.unwrap().id;
+        let run = |sql: &str, tab: Option<&str>| tokio::time::timeout(Duration::from_secs(40), st.run_query(id.clone(), sql.into(), None, tab.map(str::to_string)));
+        let starts = || std::fs::read_to_string(fake.path().join("starts")).unwrap().lines().count();
+        std::fs::write(fake.path().join("idle-timeout"), "3").unwrap();
+        // Housekeeping every 0.5s (the apps tick every 5s) for `secs`; aged = the source as if unused for SSM_KEEP_OPEN each time
+        let tick = |secs: u64, aged: bool| {
+            let (st, id) = (&st, id.clone());
+            async move {
+                let end = Instant::now() + Duration::from_secs(secs);
+                let mut dropped = Vec::new();
+                while Instant::now() < end && dropped.is_empty() {
+                    if aged {
+                        idle_source(st, &id, SSM_KEEP_OPEN);
+                    }
+                    dropped = housekeeping(st).await;
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                dropped
+            }
+        };
+
+        // Nothing sent (as before #235): the session ends after the idle timeout
+        run("select 1", None).await.unwrap().expect("connects");
+        let t = Instant::now();
+        let dropped = tick(8, false).await;
+        println!("{kind:?}: unused, the session ended after {:?}: {dropped:?}", t.elapsed());
+        assert_eq!(dropped, vec![(id.clone(), "Disconnected: the AWS SSM tunnel of ssm-idle stopped — the next query opens a new one".to_string())]);
+        assert_eq!(starts(), 1);
+
+        // Unused for SSM_KEEP_OPEN: housekeeping's ping keeps the session open, a console's session isn't pinged
+        let r = run("select 'console' as c", Some("console")).await.unwrap().expect("a new session");
+        assert_eq!(r.rows[0][0], serde_json::json!("console"));
+        assert_eq!(starts(), 2);
+        let pid = st.sessions.read().await.get("console").unwrap().pid;
+        let last = || st.run_read_only(id.clone(), format!("select query, state_change from pg_stat_activity where pid = {pid}"), 1);
+        let pg = kind == crate::store::DbKind::Postgres;
+        let before = if pg { Some(last().await.unwrap().rows) } else { None };
+        let dropped = tick(8, true).await;
+        assert_eq!(dropped, vec![], "kept open past the 3s idle timeout");
+        assert_eq!(starts(), 2, "the same session");
+        assert!(crate::app::tunnel_port(&st, &id).await.is_some());
+        if let Some(before) = before {
+            assert_eq!(last().await.unwrap().rows, before, "the console's session got nothing");
+        }
+        run("select 2", Some("console")).await.unwrap().expect("the console goes on");
+        assert_eq!(starts(), 2);
+
+        // Auto-disconnect after 5s: the pings keep the session open past 3s but don't count as a use
+        c.id = id.clone();
+        c.options.auto_disconnect_secs = Some(5);
+        st.save_connection(c, None, None).await.unwrap();
+        run("select 1", None).await.unwrap().expect("connects");
+        let t = Instant::now();
+        let dropped = tick(12, true).await;
+        println!("{kind:?}: kept open, auto-disconnected after {:?}", t.elapsed());
+        assert_eq!(dropped, vec![(id.clone(), "Disconnected (idle): ssm-idle".to_string())]);
+        assert!(t.elapsed() >= Duration::from_secs(5), "{:?}", t.elapsed());
+        assert_eq!(crate::app::tunnel_port(&st, &id).await, None);
+        gone(fake.path()).await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn ssm_tunnel_is_kept_open_pg() {
+        ssm_tunnel_is_kept_open(crate::store::DbKind::Postgres).await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn ssm_tunnel_is_kept_open_my() {
+        ssm_tunnel_is_kept_open(crate::store::DbKind::Mysql).await;
+    }
+
     #[tokio::test]
     #[ignore]
     async fn loads_more_after_a_lost_ssm_tunnel_pg() {
