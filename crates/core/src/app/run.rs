@@ -216,10 +216,16 @@ impl AppState {
         (r, undo, TxSeen { open, changed, ended })
     }
 
-    /// Load the next rows of the tab's result. When its session was closed (drop_pool: settings saved, Disconnect, the idle drop),
-    /// reopen the statement on a new session after the rows already read, unless that could give rows that don't line up or
-    /// run something again (reopen_refused)
+    /// Load the next rows of the tab's result. When its session was closed (drop_pool: settings saved, Disconnect, the idle drop,
+    /// a tunnel that stopped or stopped answering), or its connection is found lost by this load (a tunnel that died, a broken
+    /// pipe after a wake) with no transaction open in it, reopen the statement on a new session after the rows already read,
+    /// unless that could give rows that don't line up or run something again (reopen_refused)
     pub async fn fetch_more(&self, tab_id: String, limit: Option<usize>) -> AppResult<QueryResult> {
+        self.load_more(tab_id, limit, true).await
+    }
+
+    /// fetch_more. reopen_lost = a connection this load finds lost is dropped and the result reopened, once
+    async fn load_more(&self, tab_id: String, limit: Option<usize>, reopen_lost: bool) -> AppResult<QueryResult> {
         let limit = limit.unwrap_or(500);
         let closed = || AppError::Msg("Session closed".into());
         // The result this load-more is for, read before it waits for anything: a run queued ahead of it has a result of its own
@@ -296,6 +302,12 @@ impl AppState {
             (r, in_tx)
         };
         match r {
+            // Lost with no transaction open (#234): dropped like any lost connection, then reopened as after a Disconnect
+            Err(e) if reopen_lost && old.is_none() && !in_tx && is_conn_lost(&e) => {
+                session_failed(self, &conn_id, &tab_id, false, e).await;
+                crate::log!("[qurry] loading more in {tab_id} found its connection lost; reopening the result");
+                Box::pin(self.load_more(tab_id, Some(limit), false)).await
+            }
             Err(e) => Err(session_failed(self, &conn_id, &tab_id, in_tx, e).await),
             ok => ok,
         }
@@ -827,7 +839,7 @@ mod tests {
         assert!(tx.contains("transaction (Manual mode or BEGIN)") && tx.contains("Run the query again"), "{tx}");
         assert_eq!(refused("select * from t", Postgres, false, true), Some(tx), "the tab is in Manual mode now");
         // Another server or database since: its rows would be appended to the old result
-        let changed = "The data source reconnected since this result was read (settings saved, disconnected or idle), and the data source's server or database changed since. Run the query again to load more rows.";
+        let changed = "The data source reconnected since this result was read (settings saved, disconnected, idle or connection lost), and the data source's server or database changed since. Run the query again to load more rows.";
         for now in [ConnectionConfig { database: "template1".into(), ..src(Postgres) }, ConnectionConfig { host: "10.0.0.2".into(), ..src(Postgres) }, ConnectionConfig { port: 5433, ..src(Postgres) }, ConnectionConfig { user: "other".into(), ..src(Postgres) }] {
             assert_eq!(reopen_refused(&k("select * from t", Postgres, false), &now, false).as_deref(), Some(changed));
         }
@@ -841,7 +853,7 @@ mod tests {
         set.options.startup_script = "set qurry.tenant = 'a'".into();
         let ka = Kept { cfg: set.clone(), ..k("select * from t", Postgres, false) };
         assert_eq!(reopen_refused(&ka, &ConnectionConfig { options: store::ConnOptions { startup_script: " set qurry.tenant = 'a'\n".into(), ..set.options.clone() }, ..set.clone() }, false), None, "only spaces around it");
-        let setup = "The data source reconnected since this result was read (settings saved, disconnected or idle), and the data source's startup script, time zone or isolation level changed since. Run the query again to load more rows.";
+        let setup = "The data source reconnected since this result was read (settings saved, disconnected, idle or connection lost), and the data source's startup script, time zone or isolation level changed since. Run the query again to load more rows.";
         for opts in [
             store::ConnOptions { startup_script: "set qurry.tenant = 'b'".into(), ..set.options.clone() },
             store::ConnOptions { time_zone: Some("Asia/Seoul".into()), ..set.options.clone() },
@@ -869,7 +881,7 @@ mod tests {
         let set = Kept { changed: true, ..k("select * from t", Postgres, false) };
         assert_eq!(
             reopen_refused(&set, &src(Postgres), false).as_deref(),
-            Some("The data source reconnected since this result was read (settings saved, disconnected or idle), and the session was changed since (SET, RESET, USE or a statement that isn't a read), so a new connection wouldn't match. Run the query again to load more rows.")
+            Some("The data source reconnected since this result was read (settings saved, disconnected, idle or connection lost), and the session was changed since (SET, RESET, USE or a statement that isn't a read), so a new connection wouldn't match. Run the query again to load more rows.")
         );
         // A statement of its own that isn't a plain read says so first
         let e = reopen_refused(&Kept { changed: true, ..k("select pg_sleep(1), * from t", Postgres, false) }, &src(Postgres), false).unwrap();

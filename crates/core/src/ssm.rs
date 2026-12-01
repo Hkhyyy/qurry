@@ -1596,6 +1596,103 @@ pub(crate) mod tests {
         writes_and_disconnects_are_not_run_again(crate::store::DbKind::Mysql).await;
     }
 
+    /// A console's result whose connection went with its AWS SSM tunnel (#234) loads more by reopening its statement on a new
+    /// connection after the rows already shown, as after a Disconnect: (1) the session ended on the AWS side (Session Manager's
+    /// idle timeout) and the CLI exited, found by housekeeping; (2) the CLI exited and the load-more finds the connection closed
+    /// itself (a broken pipe after a wake); (3) the session carries nothing while the CLI runs on, found by the check of a
+    /// session left unused. A result read in a transaction still isn't reopened. PostgreSQL and MySQL, each on its own (PATH):
+    /// QURRY_TEST_PG=… cargo test -p qurry-core loads_more_after_a_lost_ssm_tunnel_pg -- --ignored
+    /// QURRY_TEST_MY=… cargo test -p qurry-core loads_more_after_a_lost_ssm_tunnel_my -- --ignored
+    async fn loads_more_after_a_lost_ssm_tunnel(kind: crate::store::DbKind) {
+        use crate::app::tests::age_session;
+        let Some(server) = crate::testenv::server(kind) else { return };
+        let fake = fake_aws_on_path();
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::open_state(Some(dir.path().to_path_buf())).unwrap();
+        let mut c = server.cfg.clone();
+        c.id = String::new();
+        c.name = "ssm-more".into();
+        c.ssm = Some(cfg());
+        let id = st.save_connection(c, server.password.clone(), None).await.unwrap().id;
+        let q = |sql: &str, tab: &str| tokio::time::timeout(Duration::from_secs(40), st.run_query(id.clone(), sql.into(), Some(500), Some(tab.into())));
+        let more = |tab: &str| tokio::time::timeout(Duration::from_secs(40), st.fetch_more(tab.into(), Some(500)));
+        q("drop table if exists qurry_t234_more", "setup").await.unwrap().unwrap();
+        q("create table qurry_t234_more (n int primary key)", "setup").await.unwrap().unwrap();
+        // No WITH RECURSIVE: MySQL 5.7
+        let digits = "(select 0 d union all select 1 union all select 2 union all select 3 union all select 4 union all select 5 union all select 6 union all select 7 union all select 8 union all select 9)";
+        q(&format!("insert into qurry_t234_more select a.d * 100 + b.d * 10 + c.d + 1 from {digits} a, {digits} b, {digits} c"), "setup").await.unwrap().unwrap();
+        st.close_session("setup".into()).await.unwrap();
+        let first = |r: &crate::db::QueryResult| r.rows[0][0].as_i64().or_else(|| r.rows[0][0].as_str().and_then(|s| s.parse().ok()));
+        let select = "select n from qurry_t234_more order by n";
+        // The session ends on the AWS side: the plugin and the CLI exit
+        let end = || async {
+            let (cli, plugin) = cli_and_plugin(fake.path());
+            signal(&plugin, "-KILL");
+            signal(&cli, "-KILL");
+            gone(fake.path()).await;
+        };
+
+        // (1) The CLI exits (the session ended on the AWS side) and housekeeping finds it
+        let r = q(select, "a").await.unwrap().unwrap();
+        assert_eq!((r.rows.len(), r.truncated), (500, true));
+        end().await;
+        let dropped = crate::app::housekeeping(&st).await;
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
+        assert!(dropped[0].1.contains("stopped"), "{dropped:?}");
+        let r = more("a").await.expect("doesn't hang").expect("reopened after the rows shown");
+        assert_eq!((r.rows.len(), first(&r)), (500, Some(501)));
+
+        // (1b) The same after housekeeping closed the result's cursor left unread for a minute
+        let r = q(select, "d").await.unwrap().unwrap();
+        assert!(r.truncated);
+        age_cursor(&st, "d").await;
+        crate::app::housekeeping(&st).await;
+        end().await;
+        assert_eq!(crate::app::housekeeping(&st).await.len(), 1);
+        let r = more("d").await.expect("doesn't hang").expect("reopened after the rows shown");
+        assert_eq!((r.rows.len(), first(&r)), (500, Some(501)));
+
+        // (2) The CLI exits and the load-more finds the connection closed itself
+        let r = q(select, "b").await.unwrap().unwrap();
+        assert!(r.truncated);
+        end().await;
+        let r = more("b").await.expect("doesn't hang").expect("reopened after the rows shown");
+        assert_eq!((r.rows.len(), first(&r)), (500, Some(501)));
+
+        // (3) The session carries nothing while the CLI runs on, and the console sat unused
+        let r = q(select, "c").await.unwrap().unwrap();
+        assert!(r.truncated);
+        stop_forwarding(fake.path());
+        age_session(&st, "c").await;
+        let r = more("c").await.expect("doesn't hang").expect("reopened after the rows shown");
+        assert_eq!((r.rows.len(), first(&r)), (500, Some(501)));
+
+        // Read in a transaction: not reopened, it says the transaction went with the connection; once found, so does the next try
+        st.set_tx_mode(id.clone(), "m".into(), true).await.unwrap();
+        assert!(q(select, "m").await.unwrap().unwrap().truncated);
+        end().await;
+        let e = more("m").await.expect("doesn't hang").expect_err("not reopened").to_string();
+        assert!(e.contains("connection lost; the open transaction was rolled back"), "{e}");
+        let e = more("m").await.expect("doesn't hang").expect_err("not reopened").to_string();
+        assert!(e.contains("read in a transaction"), "{e}");
+
+        q("drop table qurry_t234_more", "setup").await.unwrap().unwrap();
+        st.disconnect(id).await.unwrap();
+        gone(fake.path()).await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn loads_more_after_a_lost_ssm_tunnel_pg() {
+        loads_more_after_a_lost_ssm_tunnel(crate::store::DbKind::Postgres).await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn loads_more_after_a_lost_ssm_tunnel_my() {
+        loads_more_after_a_lost_ssm_tunnel(crate::store::DbKind::Mysql).await;
+    }
+
     /// The tab's cursor as if unread for longer than CURSOR_IDLE
     async fn age_cursor(st: &crate::app::AppState, tab: &str) {
         let s = st.sessions.read().await.get(tab).expect("a console session").session.clone();

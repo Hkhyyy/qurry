@@ -90,7 +90,7 @@ test("a WebView that refuses WebAssembly: multi-cell copy says why nothing was c
 
 test("a load-more that fails keeps its reason in the grid and the result unfinished (#80)", async ({ page }) => {
   const why =
-    "The data source reconnected since this result was read (settings saved, disconnected or idle), and loading more would run the statement again, but it isn't a plain read. Run it again yourself to load more rows.";
+    "The data source reconnected since this result was read (settings saved, disconnected, idle or connection lost), and loading more would run the statement again, but it isn't a plain read. Run it again yourself to load more rows.";
   await page.evaluate((w) => ((window as any).__mockFetchMoreError = w), why);
   const scroll = work(page).locator(".grid-scroll").first();
   await scroll.evaluate((el) => (el.scrollTop = el.scrollHeight));

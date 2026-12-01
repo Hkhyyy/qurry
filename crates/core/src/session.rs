@@ -138,7 +138,7 @@ pub(crate) fn cut_cells(rows: &mut [Vec<Value>], how: &[CutAs], at: usize) -> Ve
 }
 
 /// Why loading more needs a new session: saving the source's settings, Disconnect and the idle drop close the tab sessions (app::drop_pool)
-pub const RECONNECTED: &str = "The data source reconnected since this result was read (settings saved, disconnected or idle)";
+pub const RECONNECTED: &str = "The data source reconnected since this result was read (settings saved, disconnected, idle or connection lost)";
 
 /// A result with more rows to load, kept outside its session so loading more can reopen it on a new one after the session was
 /// closed (AppState::fetch_more)
