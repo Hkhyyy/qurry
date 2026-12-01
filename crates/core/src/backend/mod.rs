@@ -136,7 +136,8 @@ pub(crate) trait Backend {
 
     /// Count all rows of a result (AppState::count_rows): `sql` is the count, run on a pooled connection of its own in a READ ONLY
     /// transaction, in `schema` (PostgreSQL search_path, MySQL USE) when given. `started` gets that connection's id for
-    /// AppState::cancel_count before it runs; its error (cancelled meanwhile) stops it
+    /// AppState::cancel_count right before the count is sent (after the setup, where a cancel would be lost); its error (cancelled
+    /// meanwhile) stops it
     async fn count_rows(&self, _sql: &str, _schema: Option<&str>, _started: impl Fn(i64) -> AppResult<()> + Send) -> AppResult<i64> {
         unsupported("Counting rows", self)
     }

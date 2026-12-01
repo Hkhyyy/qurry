@@ -26,6 +26,9 @@ pub(super) struct Counting {
     pid: Option<i64>,
 }
 
+/// How long a disconnect waits for its counts' cancels (stop_counts)
+const COUNT_STOP: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Tells counts apart: a tab's count that a newer one replaced must not take the newer one's place when it ends
 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -84,6 +87,8 @@ impl AppState {
         }
         self.check_read_only(&k.conn_id, &sql)?;
         touch(self, &k.conn_id);
+        // A long job on the source: it isn't disconnected for being idle meanwhile
+        let _job = self.job_running(&k.conn_id);
         // A table tab's table is named with its schema
         let schema = if table.is_some() { None } else { k.more.schema.clone() };
         let me = NEXT.fetch_add(1, SeqCst);
@@ -109,9 +114,10 @@ impl AppState {
             }
             !mine
         };
+        // Stopped (■, a run in the tab, a disconnect): it says so even when the count got through first
         match r {
+            _ if cancelled => Err(AppError::Msg(COUNT_CANCELLED.into())),
             Ok(n) => Ok(n.max(0) as u64),
-            Err(_) if cancelled => Err(AppError::Msg(COUNT_CANCELLED.into())),
             Err(e) => Err(failed(&e.to_string())),
         }
     }
@@ -125,11 +131,26 @@ impl AppState {
         }
     }
 
-    /// A count taken out of `counting`: the server stops its statement, or (no id yet) it sees it is gone before it runs
+    /// A count taken out of `counting`: the server stops its statement, or (no id yet) it sees it is gone before it sends it. On the
+    /// pool that is open only: a disconnected source isn't connected again to send the cancel
     async fn stop_count(&self, c: Counting) -> AppResult<bool> {
-        match c.pid {
-            Some(pid) => with_pool(self, &c.conn_id, |p| async move { dispatch!(p, b => b.cancel(pid).await) }).await,
-            None => Ok(true),
+        let pool = self.pools.read().await.get(&c.conn_id).cloned();
+        match (c.pid, pool) {
+            (Some(pid), Some(p)) => dispatch!(p, b => b.cancel(pid).await),
+            _ => Ok(true),
+        }
+    }
+
+    /// The counts on data source `id` that is closing (close_all): each stops, on the server too unless its tunnel is `dead` (its
+    /// connection ends with it), within COUNT_STOP in all, and ends with COUNT_CANCELLED rather than a total for a closed source
+    pub(super) async fn stop_counts(&self, id: &str, dead: bool) {
+        let gone: Vec<Counting> = {
+            let mut all = self.counting.lock().unwrap();
+            let tabs: Vec<String> = all.iter().filter(|(_, c)| belongs(&c.conn_id, id)).map(|(t, _)| t.clone()).collect();
+            tabs.iter().filter_map(|t| all.remove(t)).collect()
+        };
+        if !dead && !gone.is_empty() {
+            let _ = tokio::time::timeout(COUNT_STOP, futures::future::join_all(gone.into_iter().map(|c| self.stop_count(c)))).await;
         }
     }
 }
@@ -243,22 +264,63 @@ mod tests {
         assert!(q("select * from qurry_count.t", "r").await.unwrap().truncated);
         assert_eq!(st.count_rows("r".into(), None).await.unwrap(), 1000);
 
-        // ■ stops the count on the server, and so does a run in the tab (it replaces the result). A slow count: a cross join of the
-        // table with itself, twice, with a condition (without one MySQL 8 counts a join by multiplying the tables' row counts)
-        for run_again in [false, true] {
+        // ■ stops the count on the server: after it was sent, during its setup (before `started`: nothing is sent, as a cancel there
+        // would reach an idle connection and be lost), by a run in the tab (it replaces the result) and by a disconnect (the
+        // source closes; the total isn't given to it). A slow count: a cross join of the table with itself, twice, with a
+        // condition (without one MySQL 8 counts a join by multiplying the tables' row counts). While it runs it is a job on the
+        // source, so the idle disconnect leaves it alone
+        let probe = match my {
+            true => "select count(*) from information_schema.processlist where info like 'SELECT count(*) FROM (%'",
+            false => "select count(*) from pg_stat_activity where state = 'active' and query like 'SELECT count(*) FROM (%'",
+        };
+        let running = || async {
+            let r = st.run_query("d".into(), probe.into(), Some(1), None).await.unwrap();
+            r.rows[0][0].as_i64().or_else(|| r.rows[0][0].as_str().and_then(|s| s.parse().ok())).unwrap()
+        };
+        for how in ["stop", "setup", "just started", "run again", "disconnect"] {
             assert!(q("select a.n from qurry_count.t a, qurry_count.t b, qurry_count.t c where a.n + b.n > c.n", "x").await.unwrap().truncated);
             let counting = tokio::spawn({
                 let st = st.clone();
                 async move { st.count_rows("x".into(), None).await }
             });
-            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-            match run_again {
-                false => assert!(st.cancel_count("x".into()).await.unwrap()),
-                true => drop(q("select 1", "x").await.unwrap()),
+            match how {
+                // The count task runs up to its first wait (getting a connection), before its setup is done and `started` is called
+                "setup" => {
+                    tokio::task::yield_now().await;
+                    assert!(st.counting.lock().unwrap().get("x").is_some_and(|c| c.pid.is_none()), "in its setup");
+                    assert!(st.cancel_count("x".into()).await.unwrap());
+                }
+                // The moment it has the id the server cancels it by: the count is on its way, so the cancel stops it (sent while
+                // the connection still sets the schema or opens the transaction, it would be lost and the count run on)
+                "just started" => {
+                    while !st.counting.lock().unwrap().get("x").is_some_and(|c| c.pid.is_some()) {
+                        tokio::task::yield_now().await;
+                    }
+                    assert!(st.cancel_count("x".into()).await.unwrap());
+                }
+                _ => {
+                    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                    assert!(in_use(&st, "d").await, "a job on the source");
+                    match how {
+                        "stop" => assert!(st.cancel_count("x".into()).await.unwrap()),
+                        "run again" => drop(q("select 1", "x").await.unwrap()),
+                        _ => st.disconnect("d".into()).await.unwrap(),
+                    }
+                }
             }
             let e = tokio::time::timeout(std::time::Duration::from_secs(10), counting).await.expect("the server stopped it").unwrap().unwrap_err().to_string();
-            assert_eq!(e, COUNT_CANCELLED, "run again: {run_again}");
-            assert!(!st.cancel_count("x".into()).await.unwrap(), "nothing left to cancel");
+            assert_eq!(e, COUNT_CANCELLED, "{how}");
+            assert!(!st.cancel_count("x".into()).await.unwrap(), "{how}: nothing left to cancel");
+            assert!(!in_use(&st, "d").await, "{how}: the job ended");
+            let mut left = running().await;
+            for _ in 0..20 {
+                if left == 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                left = running().await;
+            }
+            assert_eq!(left, 0, "{how}: no count runs on in the server");
         }
         // The open cursors hold the table: closed first
         st.close_all_sessions().await;
