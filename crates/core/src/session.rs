@@ -138,7 +138,7 @@ pub(crate) fn cut_cells(rows: &mut [Vec<Value>], how: &[CutAs], at: usize) -> Ve
 }
 
 /// Why loading more needs a new session: saving the source's settings, Disconnect and the idle drop close the tab sessions (app::drop_pool)
-pub const RECONNECTED: &str = "The data source reconnected since this result was read (settings saved, disconnected or idle)";
+pub const RECONNECTED: &str = "The data source reconnected since this result was read (settings saved, disconnected, idle or connection lost)";
 
 /// A result with more rows to load, kept outside its session so loading more can reopen it on a new one after the session was
 /// closed (AppState::fetch_more)
@@ -656,6 +656,10 @@ impl PgSession {
         {
             self.rollback().await;
             self.idle_closed = false;
+            // Through a connection that is gone: said as such, so loading more reopens the result on a new one (fetch_more)
+            if crate::app::is_conn_lost(&e) {
+                return Err(e);
+            }
             let e = match e {
                 AppError::Db(d) => d.to_string(),
                 e => e.to_string(),

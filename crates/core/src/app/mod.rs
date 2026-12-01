@@ -249,6 +249,10 @@ pub async fn housekeeping(state: &AppState) -> Vec<(String, String)> {
                 continue;
             }
         }
+        if let Some(why) = keep_ssm_open(state, &base, &cfg).await {
+            dropped.push((base, why));
+            continue;
+        }
         if let Some(secs) = cfg.options.keep_alive_secs.filter(|s| *s > 0) {
             let due = {
                 let mut m = state.last_ping.lock().unwrap();
@@ -303,6 +307,39 @@ pub async fn housekeeping(state: &AppState) -> Vec<(String, String)> {
     }
     dropped
 }
+
+/// How long an AWS SSM data source's pools may sit unused before housekeeping sends one statement through its tunnel
+/// (keep_ssm_open). Session Manager ends a session that gets no input from this side for its idle timeout (20 minutes unless
+/// the account sets 1 to 60); data sent into the forwarded port is such input, data coming back isn't
+pub(crate) const SSM_KEEP_OPEN: std::time::Duration = std::time::Duration::from_secs(4 * 60);
+
+/// An AWS SSM data source unused for SSM_KEEP_OPEN: `select 1` (Redis: PING) on one of its pools, so Session Manager's idle
+/// timeout doesn't end the session while the source is connected. Its consoles' sessions aren't pinged (the server's own idle
+/// limits on them stay as they are), and it isn't a use for Auto-disconnect. When the ping gets no answer and the tunnel carries
+/// nothing either, it is closed as the keep-alive does (drop_dead_tunnel). → why the source was disconnected, if it was
+async fn keep_ssm_open(state: &AppState, base: &str, cfg: &ConnectionConfig) -> Option<String> {
+    cfg.active_ssm()?;
+    let c = state.connecting(base);
+    if !c.used.lock().unwrap().is_some_and(|(at, _)| idle_for(at, SSM_KEEP_OPEN)) {
+        return None;
+    }
+    let g = c.generation.load(SeqCst);
+    let pool = state.pools.read().await.iter().find(|(k, _)| belongs(k, base)).map(|(_, p)| p.clone())?;
+    // Not held while the tunnel is closed: closing a pool waits for its connections to come back
+    let answered = pool.ping().await;
+    drop(pool);
+    if answered {
+        if c.generation.load(SeqCst) == g {
+            c.pinged();
+        }
+        return None;
+    }
+    crate::log!("[qurry] the AWS SSM tunnel of {base} sat unused and its ping didn't answer");
+    let asked = std::time::Instant::now();
+    let _connecting = c.failed.lock().await;
+    (c.generation.load(SeqCst) == g && drop_dead_tunnel(state, &c, base, cfg, g, asked).await.is_ok()).then(|| disconnected(cfg, qurry_shared::errors::Disconnected::TunnelSilent))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

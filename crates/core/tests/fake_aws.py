@@ -12,12 +12,28 @@ def stalled(started):
             return started < float(f.read())
     except (OSError, ValueError):
         return False
-def pipe(a, b, started):
+# When this side last sent something into the session: a new connection or data from the client (Session Manager's idle timer)
+INPUT = [time.time()]
+def idle_timeout():
+    # Session Manager's idle timeout, in seconds, while idle-timeout exists: the session ends (plugin and CLI exit) after that
+    # long without input from this side. Data coming back from the database doesn't count
+    while True:
+        try:
+            with open(os.path.join(HERE, "idle-timeout")) as f:
+                if time.time() - INPUT[0] > float(f.read()):
+                    print("\nSessionId: qurry-test-0123456789abcdef : Your session timed out due to inactivity and has been terminated.", flush=True)
+                    os._exit(0)
+        except (OSError, ValueError):
+            pass
+        time.sleep(0.1)
+def pipe(a, b, started, client=False):
     try:
         while True:
             d = a.recv(65536)
             if not d:
                 break
+            if client:
+                INPUT[0] = time.time()
             while stalled(started):
                 time.sleep(0.05)
             if not dead():
@@ -37,12 +53,14 @@ if sys.argv[1:2] == ["--plugin"]:
     if MODE != "silent":
         print(f"Port {local} opened for sessionId qurry-test-0123456789abcdef.", flush=True)
     print("Waiting for connections...", flush=True)
+    threading.Thread(target=idle_timeout, daemon=True).start()
     held = []
     while True:
         c, _ = srv.accept()
         if dead():
             held.append(c)
             continue
+        INPUT[0] = time.time()
         print("\nConnection accepted for session [qurry-test-0123456789abcdef]", flush=True)
         try:
             u = socket.create_connection((host, port))
@@ -51,7 +69,7 @@ if sys.argv[1:2] == ["--plugin"]:
             c.close()
             continue
         started = time.time()
-        threading.Thread(target=pipe, args=(c, u, started), daemon=True).start()
+        threading.Thread(target=pipe, args=(c, u, started, True), daemon=True).start()
         threading.Thread(target=pipe, args=(u, c, started), daemon=True).start()
 args = sys.argv[1:]
 if args[:2] == ["ssm", "terminate-session"]:
