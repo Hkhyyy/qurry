@@ -9,6 +9,8 @@ pub const COUNT_CANCELLED: &str = "Count cancelled";
 /// Why a result's statement can't be counted: it isn't one statement that returns rows
 const NOT_ONE_READ: &str = "only one statement that returns rows (SELECT, WITH, VALUES, TABLE) can be counted";
 /// Why it can't be counted: running it again could change something or lock rows (the rules reopening a result has: session::plain_read)
+/// How often a stopped count's cancel is sent again while its statement still runs
+const CANCEL_AGAIN: std::time::Duration = std::time::Duration::from_millis(250);
 const NOT_PLAIN: &str = "counting runs it again, and it isn't a plain read (it calls a function with side effects such as nextval, or locks rows with FOR UPDATE, LOCK IN SHARE MODE …)";
 
 /// A table tab's count: its table and the filter it shows (WHERE), without its ORDER BY and the page limit
@@ -97,15 +99,32 @@ impl AppState {
         if let Some(old) = old {
             let _ = self.stop_count(old).await;
         }
+        let sent = std::sync::Mutex::new(None);
         let started = |pid| match self.counting.lock().unwrap().get_mut(&tab_id).filter(|c| c.id == me) {
             Some(c) => {
                 c.pid = Some(pid);
+                *sent.lock().unwrap() = Some(pid);
                 Ok(())
             }
             None => Err(AppError::Msg(COUNT_CANCELLED.into())),
         };
         let (sql, schema, started) = (&sql, schema.as_deref(), &started);
-        let r = with_pool(self, &k.conn_id, |p| async move { dispatch!(p, b => b.count_rows(sql, schema, started).await) }).await;
+        let count = with_pool(self, &k.conn_id, |p| async move { dispatch!(p, b => b.count_rows(sql, schema, started).await) });
+        tokio::pin!(count);
+        // A cancel can reach the server between `started` and the statement, while the backend is still idle, and is then lost:
+        // once the count was stopped, the cancel is sent again until the statement ends
+        let r = loop {
+            tokio::select! {
+                r = &mut count => break r,
+                _ = tokio::time::sleep(CANCEL_AGAIN) => {
+                    let stopped = !self.counting.lock().unwrap().get(&tab_id).is_some_and(|c| c.id == me);
+                    let pid = *sent.lock().unwrap();
+                    if let (true, Some(pid), Some(p)) = (stopped, pid, self.pools.read().await.get(&k.conn_id).cloned()) {
+                        let _ = dispatch!(p, b => b.cancel(pid).await);
+                    }
+                }
+            }
+        };
         let cancelled = {
             let mut all = self.counting.lock().unwrap();
             let mine = all.get(&tab_id).is_some_and(|c| c.id == me);
