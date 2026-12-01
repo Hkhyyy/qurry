@@ -656,6 +656,10 @@ impl PgSession {
         {
             self.rollback().await;
             self.idle_closed = false;
+            // Through a connection that is gone: said as such, so loading more reopens the result on a new one (fetch_more)
+            if crate::app::is_conn_lost(&e) {
+                return Err(e);
+            }
             let e = match e {
                 AppError::Db(d) => d.to_string(),
                 e => e.to_string(),

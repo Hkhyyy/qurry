@@ -203,7 +203,7 @@ impl AppState {
                 {
                     let mut all = self.more.lock().unwrap();
                     match more {
-                        Some(more) => all.insert(t.to_string(), Kept { conn_id: id.to_string(), cfg: cfg.clone(), run, more, changed }),
+                        Some(more) => all.insert(t.to_string(), Kept { conn_id: id.to_string(), cfg: cfg.clone(), run, more, changed, failed: None }),
                         None => all.remove(t),
                     };
                 }
@@ -221,7 +221,12 @@ impl AppState {
     /// pipe after a wake) with no transaction open in it, reopen the statement on a new session after the rows already read,
     /// unless that could give rows that don't line up or run something again (reopen_refused)
     pub async fn fetch_more(&self, tab_id: String, limit: Option<usize>) -> AppResult<QueryResult> {
-        self.load_more(tab_id, limit, true).await
+        let r = self.load_more(tab_id.clone(), limit, true).await;
+        if let Err(e) = &r {
+            let conn = self.more.lock().unwrap().get(&tab_id).map(|k| k.conn_id.clone()).unwrap_or_default();
+            crate::log!("[qurry] load more {conn} in {tab_id} failed: {}", crate::logfile::error_kind(e));
+        }
+        r
     }
 
     /// fetch_more. reopen_lost = a connection this load finds lost is dropped and the result reopened, once
@@ -259,6 +264,13 @@ impl AppState {
             let now = self.more.lock().unwrap().get(&tab_id).map(|k| k.run);
             if now != issued.as_ref().map(|k| k.run) {
                 return Err(closed());
+            }
+            // A load-more that failed left nothing to read here (the cursor rolled back): its reason again, not "No more rows"
+            let failed = issued.as_ref().and_then(|k| k.failed.clone());
+            if let Some(why) = failed.filter(|_| old.is_none())
+                && s.more(false).await.is_none()
+            {
+                return Err(AppError::Msg(why));
             }
             let reopen = match &old {
                 // A disconnect may have closed the session meanwhile; another load-more may have reopened the result already (go on from its cursor)
@@ -308,7 +320,13 @@ impl AppState {
                 crate::log!("[qurry] loading more in {tab_id} found its connection lost; reopening the result");
                 Box::pin(self.load_more(tab_id, Some(limit), false)).await
             }
-            Err(e) => Err(session_failed(self, &conn_id, &tab_id, in_tx, e).await),
+            Err(e) => {
+                let e = session_failed(self, &conn_id, &tab_id, in_tx, e).await;
+                if let Some(k) = self.more.lock().unwrap().get_mut(&tab_id).filter(|k| Some(k.run) == issued.as_ref().map(|i| i.run)) {
+                    k.failed = Some(e.to_string());
+                }
+                Err(e)
+            }
             ok => ok,
         }
     }
@@ -807,7 +825,7 @@ mod tests {
             } else {
                 // Loading more of a result whose session was closed runs its statement again on a new one
                 let more = session::More { sql: write.into(), fetched: 500, tx: false, schema: Some(String::new()) };
-                st.more.lock().unwrap().insert("more".into(), Kept { conn_id: id.clone(), cfg: st.source(&id).unwrap(), run: 0, more, changed: false });
+                st.more.lock().unwrap().insert("more".into(), Kept { conn_id: id.clone(), cfg: st.source(&id).unwrap(), run: 0, more, changed: false, failed: None });
                 source(st.fetch_more("more".into(), None).await.unwrap_err().to_string());
             }
             let e = st.run_read_only(id.clone(), write.into(), 10).await.unwrap_err().to_string();
@@ -830,7 +848,7 @@ mod tests {
     fn reopen_only_plain_reads_outside_a_transaction() {
         use crate::store::DbKind::{Mysql, Postgres};
         let src = |kind| ConnectionConfig { kind, ..silent_source("s", 5432, None) };
-        let k = |sql: &str, kind, tx: bool| Kept { conn_id: "s".into(), cfg: src(kind), run: 0, more: session::More { sql: sql.into(), fetched: 500, tx, schema: Some("public".into()) }, changed: false };
+        let k = |sql: &str, kind, tx: bool| Kept { conn_id: "s".into(), cfg: src(kind), run: 0, more: session::More { sql: sql.into(), fetched: 500, tx, schema: Some("public".into()) }, changed: false, failed: None };
         let refused = |sql: &str, kind, tx, manual| reopen_refused(&k(sql, kind, tx), &src(kind), manual);
         for (sql, kind) in [("select * from t order by id", Postgres), ("with a as (select 1) select * from a", Postgres), ("table t", Postgres), ("select * from t", Mysql)] {
             assert_eq!(refused(sql, kind, false, false), None, "{sql}");
@@ -1053,6 +1071,79 @@ mod tests {
     #[ignore]
     async fn fetch_more_after_reconnect_mysql() {
         fetch_more_after_reconnect(crate::store::DbKind::Mysql).await;
+    }
+
+    /// A load-more that fails (#236): asked again (the grid does), it gives the next rows or the real reason, never "No more
+    /// rows" while rows remain. A connection the server ended is reopened after the rows shown (#234), also when the cursor had
+    /// been closed for sitting unused; a row the statement fails on says so on every ask. Real servers:
+    /// QURRY_TEST_PG=127.0.0.1:55433:postgres:postgres QURRY_TEST_MY=127.0.0.1:13306:root:dbtool:shop cargo test -p qurry-core fetch_more_after_a_failure -- --ignored
+    async fn fetch_more_after_a_failure(kind: crate::store::DbKind) {
+        let Some(crate::testenv::Server { mut cfg, password }) = crate::testenv::server(kind) else { return };
+        (cfg.id, cfg.name) = ("f".into(), "load-more-failure".into());
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::open_state(Some(dir.path().to_path_buf())).unwrap();
+        st.save_connection(cfg, password, None).await.unwrap();
+        let q = |s: &str, tab: &str| st.run_query("f".into(), s.into(), Some(500), Some(tab.into()));
+        let more = |tab: &str| st.fetch_more(tab.into(), Some(500));
+        let my = kind == crate::store::DbKind::Mysql;
+        q(if my { "create database if not exists fetch_more_failure" } else { "create schema if not exists fetch_more_failure" }, "setup").await.unwrap();
+        q("drop table if exists fetch_more_failure.t", "setup").await.unwrap();
+        q("create table fetch_more_failure.t (n int primary key)", "setup").await.unwrap();
+        // No WITH RECURSIVE: MySQL 5.7
+        let digits = "(select 0 d union all select 1 union all select 2 union all select 3 union all select 4 union all select 5 union all select 6 union all select 7 union all select 8 union all select 9)";
+        q(&format!("insert into fetch_more_failure.t select a.d * 100 + b.d * 10 + c.d + 1 from {digits} a, {digits} b, {digits} c"), "setup").await.unwrap();
+        let first = |r: &QueryResult| r.rows[0][0].as_i64().or_else(|| r.rows[0][0].as_str().and_then(|s| s.parse().ok()));
+        let select = "select n from fetch_more_failure.t order by n";
+        let pid = |tab: &str| {
+            let st = &st;
+            let tab = tab.to_string();
+            async move { st.sessions.read().await.get(&tab).expect("a console session").pid }
+        };
+        let end = |pid: i64| q(&if my { format!("kill {pid}") } else { format!("select pg_terminate_backend({pid})") }, "setup");
+
+        // The server ended the console's connection: reopened, and the next ask goes on from there
+        assert!(q(select, "a").await.unwrap().truncated);
+        end(pid("a").await).await.unwrap();
+        let r = more("a").await.expect("reopened after the rows shown");
+        assert_eq!((r.rows.len(), first(&r)), (500, Some(501)));
+        let r = more("a").await.expect("goes on to the end (1000 rows)");
+        assert!(r.rows.is_empty() && !r.truncated);
+
+        if !my {
+            // The cursor was closed for sitting unused, then the connection ended: reopened too
+            assert!(q(select, "b").await.unwrap().truncated);
+            let s = st.sessions.read().await.get("b").unwrap().session.clone();
+            assert_eq!(s.lock().await.close_idle_cursor(std::time::Duration::ZERO).await, Some(true));
+            end(pid("b").await).await.unwrap();
+            let r = more("b").await.expect("reopened after the rows shown");
+            assert_eq!((r.rows.len(), first(&r)), (500, Some(501)));
+
+            // A row the statement fails on past the first page: the reason, on the next ask too
+            assert!(q("select 1 / (n - 700) as x from fetch_more_failure.t", "c").await.unwrap().truncated);
+            for _ in 0..3 {
+                let e = more("c").await.unwrap_err().to_string();
+                assert!(e.contains("division by zero"), "{e}");
+            }
+            // Running it again forgets the failure
+            assert!(q(select, "c").await.unwrap().truncated);
+            assert_eq!(first(&more("c").await.unwrap()), Some(501));
+        }
+        for tab in ["a", "b", "c"] {
+            st.close_session(tab.into()).await.unwrap();
+        }
+        q(if my { "drop database fetch_more_failure" } else { "drop schema fetch_more_failure cascade" }, "setup").await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn fetch_more_after_a_failure_pg() {
+        fetch_more_after_a_failure(crate::store::DbKind::Postgres).await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn fetch_more_after_a_failure_mysql() {
+        fetch_more_after_a_failure(crate::store::DbKind::Mysql).await;
     }
 
     /// A load-more queued behind a run in the same tab was asked for the old result: it must not move the new result's cursor
