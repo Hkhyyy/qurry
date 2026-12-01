@@ -230,6 +230,7 @@ fn frontend_error_with(limit: &mut FrontendLimit, now: std::time::Instant, sourc
 pub fn error_kind(e: &crate::error::AppError) -> String {
     match e {
         crate::error::AppError::Db(sqlx::Error::Database(d)) => format!("server error {}", d.code().as_deref().unwrap_or("(no SQLSTATE)")),
+        crate::error::AppError::Quoted { log, .. } => log.clone(),
         e => e.to_string(),
     }
 }
@@ -583,7 +584,7 @@ fn detail_values(s: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -825,7 +826,7 @@ mod tests {
     }
 
     /// The tests that set the process's log file, one at a time (other tests' lines may land in it meanwhile)
-    static SET: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    pub(crate) static SET: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// A password command (#177): the log says that it ran, how it ended and how long it took, never its command line or what it
     /// printed (on success or failure)

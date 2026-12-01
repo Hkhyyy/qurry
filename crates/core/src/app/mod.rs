@@ -167,7 +167,7 @@ pub fn is_conn_lost(e: &AppError) -> bool {
             matches!(d.code().as_deref(), Some("57P01" | "57P02" | "57P05" | "25P03")) || matches!(crate::mysql::error_number(e), Some(4031 | 1927 | 1053 | 2006 | 2013))
         }
         AppError::Io(_) => true,
-        AppError::Msg(m) => {
+        AppError::Msg(m) | AppError::Quoted { text: m, .. } => {
             let m = m.to_lowercase();
             ["connection reset", "connection refused", "connection closed", "broken pipe", "timed out", "unexpected end of file", "not connected"].iter().any(|k| m.contains(k))
         }

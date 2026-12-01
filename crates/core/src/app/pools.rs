@@ -47,7 +47,8 @@ pub(super) struct Kept {
     pub(super) changed: bool,
     /// Why its last load-more failed (#236): said again while its session has nothing left to read (a failed FETCH rolled the
     /// cursor back), instead of "No more rows", until the tab runs again
-    pub(super) failed: Option<String>,
+    /// (the text shown, the log's kind of it: logfile::error_kind of the server's error, never its values)
+    pub(super) failed: Option<(String, String)>,
 }
 
 /// Why a result whose session was closed isn't reopened on a new one (AppState::fetch_more): None if it may be.
