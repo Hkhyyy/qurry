@@ -664,6 +664,30 @@ export const GridLoadingMore: S = {
     </div>
   ),
 };
+/** Count all rows (#233): the row count's + is a button (DataGrip's Count rows): a table tab counts its table with its filter, a
+ * console result its statement. While it counts, the toolbar says so with ■ and the status bar shows it as a run (time, ✕, ⌘F2);
+ * the total then stays next to the loaded rows until the result runs again */
+const rowCountGrid = (count?: QueryResult["count"]) => (
+  <div style={{ position: "relative", height: 150, border: "1px solid var(--ui-border)" }}>
+    <ResultGrid result={{ ...mixed, truncated: true, count }} running={false} loadingMore={false} query="select * from payment_check" onFetchMore={noop} onCountRows={noop} onStopCount={noop} onSubmit={async () => {}} onReload={noop} onCancel={noop} onExport={noop} />
+  </div>
+);
+export const GridRowCount: S = {
+  name: "Result Grid — count rows (+ · counting · counted)",
+  render: () => (
+    <div style={{ display: "flex", flexDirection: "column", gap: 6, padding: 12 }}>
+      <Text size="sm" tone="muted">More rows to load: the + counts them</Text>
+      {rowCountGrid()}
+      <Text size="sm" tone="muted">Counting: ■ stops it; the status bar shows it as a run</Text>
+      {rowCountGrid({ since: Date.now() })}
+      <StatusBar status="" busy={{ label: "Counting rows", since: Date.now() - 3400, onCancel: noop }} readOnly={false} onUpdate={noop} jobs={[]} />
+      <Text size="sm" tone="muted">Counted</Text>
+      {rowCountGrid({ total: 1234567 })}
+    </div>
+  ),
+};
+export const GridRowCountLight: S = { ...GridRowCount, name: "Result Grid — count rows (light)", globals: { theme: "light" } };
+
 /** A load-more that failed (#80, #157: after a reconnect the core asks to run it again): the whole reason below the rows (covering
  * none) with Run again, which runs the statement again and gives the keys back to the grid */
 export const GridLoadMoreFailed: S = {

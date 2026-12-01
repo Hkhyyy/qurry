@@ -258,6 +258,7 @@ Windows/Linux 에서는 `⌘` 를 `Ctrl`, `⌥` 를 `Alt` 로 읽으세요.
 | `—` | Explain Analyse |
 | `—` | Export Data… |
 | `—` | Copy as IN List |
+| `—` | Count Rows |
 | `—` | AI Search (RAG)… |
 | `—` | AI Search (RAG) — Index This Table… |
 | `—` | Delete Workspace… |

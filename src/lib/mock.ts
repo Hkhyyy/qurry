@@ -212,6 +212,8 @@ const columnLayouts = (): Record<string, { hidden: string[]; pinned: string[] }>
 let updateChecked = false;
 /** A delayed load-more in flight (__mockFetchMoreDelay): cancel_query makes it fail as the server does */
 let cancelMore: (() => void) | null = null;
+/** Counts under way (count_rows), by tab: cancel_count stops one */
+const counting = new Map<string, () => void>();
 // A table of wide rows (#194): the core stops a page at its byte budget, so a page of logs_demo has 150 rows, fewer than Page
 // size, and still more to load (truncated) until the third. Tab id → the id its next page starts at
 const logsNext = new Map<string, number>();
@@ -654,6 +656,21 @@ const handlers: Record<string, (a: any) => unknown> = {
     });
   },
   cancel_query: () => (cancelMore?.(), (cancelMore = null), true),
+  // As the core: the total after __mockCountDelay ms (default 1500), or __mockCountError; cancel_count stops it. window.__mockCounted: each request (e2e)
+  count_rows: (a: any) => {
+    const g = globalThis as any;
+    (g.__mockCounted ??= []).push(a);
+    return new Promise((ok, fail) => {
+      const h = setTimeout(() => (counting.delete(a.tabId), g.__mockCountError ? fail(g.__mockCountError) : ok(a.table?.filter ? 48_213 : 1_234_567)), g.__mockCountDelay ?? 1500);
+      counting.set(a.tabId, () => (clearTimeout(h), fail("Count cancelled")));
+    });
+  },
+  cancel_count: (a: any) => {
+    const stop = counting.get(a.tabId);
+    counting.delete(a.tabId);
+    stop?.();
+    return !!stop;
+  },
   close_session: (a: any) => (endTx(a.tabId), null),
   // The page loaded again: the transactions the page before left open are rolled back (they live in sessionStorage, as the
   // backend's sessions outlive a reload)

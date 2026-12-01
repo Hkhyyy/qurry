@@ -32,6 +32,16 @@ pub(super) fn draw_pane(f: &mut Frame, app: &mut App, idx: usize, body: Rect, fo
     };
     // A cut value in the value panel: that its whole value is loading, or why it can't
     let cut_note = value_panel.then(|| crate::app::cut_note(&app.tabs[idx])).flatten();
+    // The key that counts the shown grid's rows, in its title (when they can be counted)
+    let count_key = {
+        let t = &app.tabs[idx];
+        let g = match &t.kind {
+            TabKind::Console(c) => c.results.grid(),
+            TabKind::Table(tt) => tt.grid.as_ref(),
+            _ => None,
+        };
+        g.and_then(|g| app.count_key(t, g))
+    };
     let tab = &mut app.tabs[idx];
     let db = tab.db.clone();
     let title = tab.title.clone();
@@ -122,7 +132,7 @@ pub(super) fn draw_pane(f: &mut Frame, app: &mut App, idx: usize, body: Rect, fo
             } else {
                 let g = c.results.grid().unwrap();
                 let pend = if g.dirty() { format!(" · {} pending ({k_submit} submit, {} revert)", g.pending(), disp("⌃z")) } else { String::new() };
-                let tail = format!(" — {}{} rows{pend} ({k_out}: output) ", g.rows(), if g.result.truncated { "+" } else { "" });
+                let tail = format!(" — {}{pend} ({k_out}: output) ", g.rows_label(count_key));
                 let (res, side) = value_split(res, value_panel);
                 let g = c.results.grid_mut().unwrap();
                 g.render(f, res, String::new(), focus == Focus::Grid, color, &align);
@@ -170,7 +180,7 @@ pub(super) fn draw_pane(f: &mut Frame, app: &mut App, idx: usize, body: Rect, fo
             };
             if let Some(g) = &mut tt.grid {
                 let pend = if g.dirty() { format!(" · {} pending ({k_submit} submit, {} revert)", g.pending(), disp("⌃z")) } else { String::new() };
-                let rows = if tt.error.is_some() && !g.dirty() { "query failed — no rows".to_string() } else { format!("{}{} rows", g.rows(), if g.result.truncated { "+" } else { "" }) };
+                let rows = if tt.error.is_some() && !g.dirty() { "query failed — no rows".to_string() } else { g.rows_label(count_key) };
                 let t = format!(" {}.{} — {rows}{}{}{} ", tt.schema, tt.table, if tt.pk.is_empty() { " · no PK (read-only)" } else { "" }, if ro { " · read-only" } else { "" }, pend);
                 let (grid, side) = value_split(grid, value_panel);
                 g.render(f, grid, t, focus == Focus::Grid, color, &align);

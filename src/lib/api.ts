@@ -118,6 +118,9 @@ export interface ColumnInfo {
 
 export type Cell = string | number | boolean | null;
 
+/** Counting all rows of a result (api.countRows): under way since a time (ms), or done */
+export type RowCountState = { since: number } | { total: number };
+
 export interface QueryResult {
   columns: ColumnInfo[];
   rows: Cell[][];
@@ -130,6 +133,8 @@ export interface QueryResult {
   warning?: string;
   /** GUI only: loading more rows failed, and why (the grid shows it, and stops loading more until the query runs again) */
   moreError?: string;
+  /** GUI only: all its rows counted (the row count's +, #233): while it runs (since, Date.now()) or the total; cleared when it runs again */
+  count?: RowCountState;
   /** A console SELECT's result whose rows can be edited like a table tab's: in this table (not sent on load more) */
   edit?: ResultEditTarget;
   /** A console SELECT's join result (#102): per column, the table it is edited in or why it can't be (instead of `edit`) */
@@ -342,6 +347,10 @@ export const api = {
   /** The whole values of `req.columns` per row of `req.rows`, in the console's session (its uncommitted edits too); null for a key no row has */
   fetchValues: (id: string, tabId: string, req: FullValues) => invoke<(Cell[] | null)[]>("fetch_values", { id, tabId, req }),
   cancelQuery: (tabId: string) => invoke<boolean>("cancel_query", { tabId }),
+  /** All rows of the tab's result, which has more to load: a table tab's table with its filter (no ORDER BY), else its statement.
+   *  Fails with why (not a plain read, …), or "Count cancelled" after cancelCount */
+  countRows: (tabId: string, table?: { schema: string; table: string; filter: string }) => invoke<number>("count_rows", { tabId, table: table ?? null }),
+  cancelCount: (tabId: string) => invoke<boolean>("cancel_count", { tabId }),
   setTxMode: (id: string, tabId: string, manual: boolean) => invoke<void>("set_tx_mode", { id, tabId, manual }),
   /** → a warning when it committed but couldn't be logged */
   commitTx: (tabId: string) => invoke<string | null>("commit_tx", { tabId }),

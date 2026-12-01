@@ -20,6 +20,7 @@ import { patch, shownStale, updTab } from "../tabs/ops";
 import { editorApis, setTabs, useTabsStore } from "../tabs/store";
 import type { Tab } from "../tabs/types";
 import { appendRows, applyFull, fullRequest, ofRun, sameRun } from "../grid/shared";
+import { counting, stopCount } from "../grid/rowCount";
 
 /** Max rows kept in the result grid (same as the TUI). Beyond that, export to CSV */
 const MAX_ROWS = 100_000;
@@ -481,6 +482,8 @@ export function useConsole({ conns, setStatus, refresh }: { conns: ConnectionVie
   };
 
   const cancel = async (tab: Tab) => {
+    // Counting all rows (on a connection of its own): ⌘F2 and the status bar's ✕ stop that when nothing else runs
+    if (!tab.running && !tab.loadingMore && counting(tab)) return stopCount(tab);
     // A table tab still waiting for its metadata: no statement runs on its session yet
     if (cancelTableLoad(tab.id)) return;
     try {
@@ -495,7 +498,7 @@ export function useConsole({ conns, setStatus, refresh }: { conns: ConnectionVie
   const [, setPendingRuns] = useState(0);
   /** ⌘F2, the toolbars' ■ and the status bar's ✕: cancel the running statement or load-more (it reads on the tab's session, so the same cancel
    * stops it), or the ⌘↩ still waiting for the WebAssembly module */
-  const canCancel = (t?: Tab | null) => !!t && (t.running || t.loadingMore || !!editorApis.get(t.id)?.loading());
+  const canCancel = (t?: Tab | null) => !!t && (t.running || t.loadingMore || counting(t) || !!editorApis.get(t.id)?.loading());
   /** What the status bar says while a console or table tab is busy (its RunningBar), or undefined */
   const busyLabel = (t: Tab) =>
     t.kind !== "console" && t.kind !== "table"
@@ -506,7 +509,9 @@ export function useConsole({ conns, setStatus, refresh }: { conns: ConnectionVie
           ? t.kind === "console" ? "Executing" : `Loading ${t.title}`
           : t.loadingMore
             ? "Loading more rows"
-            : undefined;
+            : counting(t)
+              ? "Counting rows"
+              : undefined;
   const cancelRun = (t: Tab) => {
     const ed = editorApis.get(t.id);
     if (ed?.loading()) ed.cancelPending();

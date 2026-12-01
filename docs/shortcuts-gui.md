@@ -258,6 +258,7 @@ Command shortcuts can be changed in **Settings › Keymap** (or **Edit Keymap…
 | `—` | Explain Analyse |
 | `—` | Export Data… |
 | `—` | Copy as IN List |
+| `—` | Count Rows |
 | `—` | AI Search (RAG)… |
 | `—` | AI Search (RAG) — Index This Table… |
 | `—` | Delete Workspace… |

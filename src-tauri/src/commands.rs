@@ -152,6 +152,17 @@ pub async fn cancel_query(state: State<'_, AppState>, tab_id: String) -> AppResu
     state.cancel_query(tab_id).await
 }
 
+/// Count all rows of the tab's result (the row count's +): a table tab's table with its filter, else the result's statement
+#[tauri::command]
+pub async fn count_rows(state: State<'_, AppState>, tab_id: String, table: Option<qurry_core::app::CountTable>) -> AppResult<u64> {
+    state.count_rows(tab_id, table).await
+}
+
+#[tauri::command]
+pub async fn cancel_count(state: State<'_, AppState>, tab_id: String) -> AppResult<bool> {
+    state.cancel_count(tab_id).await
+}
+
 /// Tx: Auto / Manual
 #[tauri::command]
 pub async fn set_tx_mode(state: State<'_, AppState>, id: String, tab_id: String, manual: bool) -> AppResult<()> {

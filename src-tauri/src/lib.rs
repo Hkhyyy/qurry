@@ -193,6 +193,8 @@ pub fn run() {
             commands::fetch_more,
             commands::fetch_values,
             commands::cancel_query,
+            commands::count_rows,
+            commands::cancel_count,
             commands::close_session,
             commands::close_all_sessions,
             commands::set_tx_mode,
