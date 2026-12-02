@@ -19,7 +19,8 @@ pub fn tls_opt_in(msg: &str) -> bool {
 }
 
 /// When the connection was lost during a COMMIT (after the server error)
-pub const COMMIT_UNKNOWN_ERR: &str = "connection lost while committing, so it is unknown whether the changes were committed. Check the data before you run them again (the next run reconnects).";
+/// (its outcome first: the one line keeps it, #240)
+pub const COMMIT_UNKNOWN_ERR: &str = "the commit's outcome is unknown: the connection was lost while committing. Check the data before you run them again (the next run reconnects).";
 
 /// What became of a console's open transaction when its connection was lost while a statement ran (core's recover, after the
 /// error and how the connection went)

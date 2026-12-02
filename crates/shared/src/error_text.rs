@@ -390,6 +390,7 @@ mod tests {
             // After the server's refusal in a read-only transaction (core session::read_only_refused)
             (format!("error returned from database: cannot execute UPDATE in a read-only transaction\n{}", crate::errors::READ_FIRST_WROTE), "cannot execute UPDATE in a read-only transaction", Some("Run BEGIN first, then run it again.")),
             (more("error returned from database: cannot execute UPDATE in a read-only transaction\nNothing was changed: loading more ran it again in a read-only transaction and it tried to change data (a function that writes?). Run it again on its own to load more rows."), "Couldn't load more rows: cannot execute UPDATE in a read-only transaction", Some("Run it again on its own to load more rows.")),
+            (format!("Connection reset by peer (os error 54) — {}", crate::errors::COMMIT_UNKNOWN_ERR), "Connection reset by peer — the commit's outcome is unknown: the connection was lost while committing", Some("Check the data before you run them again (the next run reconnects).")),
             (crate::errors::TX_LOST_NOTHING_SENT.into(), "The transaction is lost (the server rolls it back), and nothing was sent", Some("Run it again in a new session.")),
             // TLS: the action stays
             (crate::errors::needs_tls_pg(), "The server didn't set up TLS, so Qurry didn't send the password", Some("Turn on \"Allow unencrypted connection\" for this data source if the network is trusted (GUI: Options tab · TUI: data source form, \"Allow unencrypted\").")),

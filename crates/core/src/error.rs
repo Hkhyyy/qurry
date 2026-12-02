@@ -17,7 +17,7 @@ pub enum AppError {
     /// Text for people around a database error, with that error's fields kept for the apps (`app_text`): a failed batch statement,
     /// a write refused in a read-only transaction. The log says it by its SQLSTATE (logfile::error_kind)
     #[error("{text}")]
-    Wrapped { text: String, fields: qurry_shared::error_text::ServerFields },
+    Wrapped { text: String, fields: Box<qurry_shared::error_text::ServerFields> },
 }
 
 /// The GUI gets [`AppError::app_text`]
@@ -37,13 +37,13 @@ impl AppError {
     /// `text` for people, keeping this error's database fields for the apps: Wrapped when it has any, else Msg
     pub fn wrapped(&self, text: String) -> AppError {
         let fields = self.server_fields();
-        if fields == Default::default() { AppError::Msg(text) } else { AppError::Wrapped { text, fields } }
+        if fields == Default::default() { AppError::Msg(text) } else { AppError::Wrapped { text, fields: Box::new(fields) } }
     }
 
     fn server_fields(&self) -> qurry_shared::error_text::ServerFields {
         use qurry_shared::error_text::ServerFields;
         if let AppError::Wrapped { fields, .. } = self {
-            return fields.clone();
+            return (**fields).clone();
         }
         let AppError::Db(sqlx::Error::Database(d)) = self else { return ServerFields::default() };
         let own = |s: Option<&str>| s.map(str::to_string);
