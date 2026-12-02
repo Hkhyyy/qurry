@@ -151,7 +151,10 @@ pub fn error_view(text: &str, statement: Option<&str>) -> ErrorView {
         v.server = Some(line);
         v.explanation = Some(more).filter(|m| !m.is_empty());
     } else {
-        position = None;
+        // The position the core adds goes to the fields (a driver's error that came without the prefix)
+        let without = crate::errors::without_position(first);
+        position = (without.len() < first.trim_end().len()).then(|| first.trim_end()[without.len()..].trim().trim_start_matches("(position ").trim_end_matches(')').to_string());
+        let first = without;
         let end = first_sentence_end(first);
         let (sentence, after) = (first[..end].trim(), first[end..].trim());
         let mut summary = sentence.strip_suffix('.').unwrap_or(sentence).to_string();
@@ -168,6 +171,10 @@ pub fn error_view(text: &str, statement: Option<&str>) -> ErrorView {
         v.summary = summary;
         v.head = Some(head);
         v.explanation = Some(words.into_iter().filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ").replace(" \n", "\n")).filter(|w| !w.is_empty());
+        // Only a server's message has a position: it is the server line, under which the position shows
+        if position.is_some() && v.server.is_none() {
+            (v.server, v.head) = (Some(v.summary.clone()), None);
+        }
         // A Qurry text with the driver's fields (a wrapped error that kept them): show them under it
         if v.server.is_none() && f != ServerFields::default() {
             v.server = Some(server_line("", &f).0);
@@ -212,6 +219,14 @@ mod tests {
             "[2BP01] ERROR: cannot drop table users because other objects depend on it\n  Detail: constraint orders_user_id_fkey on table orders depends on table users\n  Hint: Use DROP ... CASCADE to drop the dependent objects too.\n  Position: 6\n\nStatement:\ndrop table users"
         );
         assert_eq!(status_text(&text), v.summary);
+    }
+
+    #[test]
+    fn a_position_without_the_drivers_prefix_goes_to_the_fields() {
+        let v = error_view("ERROR: relation \"no_such_table\" does not exist (position 19)", None);
+        assert_eq!(v.summary, "ERROR: relation \"no_such_table\" does not exist");
+        assert_eq!(v.fields, vec![("Position".to_string(), "19".to_string())]);
+        assert_eq!(v.details, "ERROR: relation \"no_such_table\" does not exist\n  Position: 19");
     }
 
     #[test]
