@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import type { ConnectionView, DbKind, UpdateInfo } from "../../lib/api";
+import type { ExportReq } from "../../components/ExportDialog";
 import type { NewKind } from "../../components/ObjectEditors";
 import type { SeTab } from "../../components/SearchEverywhere";
 import type { SwitchItem } from "../../components/Switcher";
@@ -27,7 +28,7 @@ interface DialogsState {
   historyTab: "history" | "snippets";
   /** Production operation log window (connId null = all Data Sources) */
   prodLog: { connId: string | null } | null;
-  exportReq: { target: string; sql: string; name: string; table: [string, string] | null } | null;
+  exportReq: ExportReq | null;
   importReq: { target: string; schema: string; table?: string; refresh?: () => void } | null;
   /** Generate test data window */
   genReq: { target: string; schema: string; table: string; conn: ConnectionView } | null;

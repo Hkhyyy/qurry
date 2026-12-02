@@ -4,7 +4,7 @@ use crate::app::AppState;
 use crate::commands::{report_progress, save_dialog};
 use crate::error::AppResult;
 use qurry_core::db::{ColumnInfo, QueryResult};
-use qurry_core::export::{ExportOptions, ExportPreview, ExportPrefs, ExportSpec};
+use qurry_core::export::{expand_path, ExportOptions, ExportPreview, ExportPrefs, ExportSpec};
 use qurry_core::transfer::{Dest, Format};
 use serde_json::Value;
 use tauri::State;
@@ -28,8 +28,8 @@ pub struct Rows {
     rows: Vec<Vec<Value>>,
 }
 
-/// The export: to a file (save dialog) or the clipboard. `rows` given: those, else the query run again to the end. Opens the file
-/// afterwards when asked. None if the save dialog is closed
+/// The export: to the file at `path` (overwritten: the dialog asked first) or the clipboard. `rows` given: those, else the query run
+/// again to the end. Opens the file afterwards when asked
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn export_data(
@@ -39,19 +39,16 @@ pub async fn export_data(
     sql: String,
     format: Format,
     options: ExportOptions,
-    clipboard: bool,
+    path: Option<String>,
     default_name: String,
     table: Option<(String, String)>,
     rows: Option<Rows>,
     open: bool,
     job: String,
-) -> AppResult<Option<ExportDone>> {
-    let dest = if clipboard {
-        Dest::Clipboard
-    } else {
-        let name = format!("{default_name}.{}", format.ext());
-        let Some(path) = save_dialog(&app, &name, format.label(), &[format.ext()]) else { return Ok(None) };
-        Dest::File(path.into())
+) -> AppResult<ExportDone> {
+    let dest = match &path {
+        Some(p) => Dest::File(expand_path(p)),
+        None => Dest::Clipboard,
     };
     let path = match &dest {
         Dest::File(p) => Some(p.display().to_string()),
@@ -69,7 +66,7 @@ pub async fn export_data(
         (true, Some(p)) => tauri_plugin_opener::open_path(p, None::<&str>).err().map(|e| e.to_string()),
         _ => None,
     };
-    Ok(Some(ExportDone { rows: r.rows, path, text: r.text, open_error }))
+    Ok(ExportDone { rows: r.rows, path, text: r.text, open_error })
 }
 
 /// The dialog's remembered choices and each format's options (settings.json "export", shared with the TUI)
@@ -93,4 +90,17 @@ pub fn export_preview(state: State<'_, AppState>, id: String, format: Format, op
 #[tauri::command]
 pub async fn export_sample(state: State<'_, AppState>, id: String, sql: String) -> AppResult<QueryResult> {
     state.export_sample(id, sql).await
+}
+
+/// Choose…: the save dialog, starting with the file's name → the path picked, None if closed
+#[tauri::command]
+pub fn pick_export_path(app: tauri::AppHandle, path: String, format: Format) -> Option<String> {
+    let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    save_dialog(&app, &name, format.label(), &[format.ext()])
+}
+
+/// Whether a file is already there (the dialog asks before replacing it)
+#[tauri::command]
+pub fn export_path_exists(path: String) -> bool {
+    expand_path(&path).exists()
 }

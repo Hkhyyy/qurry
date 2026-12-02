@@ -882,3 +882,22 @@ html, body, #root, * { overscroll-behavior: none; }
   --vscode-widget-shadow: rgba(0, 0, 0, 0.35);
   --vscode-editorWidget-border: var(--ui-border-strong);
 }
+
+/* ── Export Data (#241): format list | settings, the preview across the bottom. The settings column scrolls; in a short window the
+   preview gives way first (down to a title and two lines) ── */
+.ui-modal-body.export-dialog {
+  display: grid; grid-template-columns: 170px minmax(0, 1fr); grid-template-rows: minmax(200px, 1fr) minmax(64px, 190px);
+  gap: var(--ui-sp-4) var(--ui-sp-5); overflow: hidden;
+}
+.export-formats { display: flex; flex-direction: column; min-height: 0; }
+.export-formats .ui-radio-group { flex: 1; overflow: auto; }
+.export-head { margin-bottom: var(--ui-sp-3); }
+.export-settings { min-height: 0; overflow: auto; padding-right: var(--ui-sp-2); }
+.export-preview-area { grid-column: 1 / -1; display: flex; flex-direction: column; min-height: 0; }
+.export-preview { flex: 1; min-height: 0; overflow: auto; tab-size: 4; }
+.export-sheet { border: 1px solid var(--ui-border); border-radius: var(--ui-radius-md); background: var(--ui-bg); }
+.export-sheet .ui-table { width: auto; }
+.export-sheet td, .export-sheet th { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border-right: 1px solid var(--ui-border); }
+.export-sheet th { text-align: center; }
+.export-path { display: flex; gap: var(--ui-sp-3); align-items: center; min-width: 0; }
+.export-check-hint { margin-top: calc(-1 * var(--ui-sp-2)); padding-left: calc(13px + var(--ui-sp-2)); }

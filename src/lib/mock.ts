@@ -62,6 +62,63 @@ const result = {
   elapsedMs: 12,
   hasResultSet: true,
 };
+/** `select … from customer`: made-up customers with phone numbers and zip codes that start with 0 (Export Data, #241) */
+const customers = {
+  ...result,
+  columns: [
+    { name: "id", typeName: "INT4" },
+    { name: "name", typeName: "VARCHAR" },
+    { name: "phone", typeName: "VARCHAR" },
+    { name: "zip", typeName: "VARCHAR" },
+    { name: "joined_on", typeName: "DATE" },
+    { name: "memo", typeName: "TEXT" },
+  ],
+  rows: [
+    [1, "김민준", "01012341234", "01234", "2024-03-15", null],
+    [2, "이서연", "01098765432", "06236", "2023-11-02", "VIP, prefers delivery after 6 pm; call the front desk first, the gate code changes every month"],
+    [3, "박지호", "0212345678", "13529", "2025-01-20", "재구매 고객"],
+    [4, "최유나", null, "04524", "2022-07-08", 'Said "thanks"'],
+  ],
+  truncated: false,
+};
+/** Each format's defaults as the core has them (export::ExportOptions::for_format) */
+const EXPORT_FORMATS = ["csv", "tsv", "xlsx", "json", "sql", "markdown"];
+const exportDefaults = (f: string) => ({ header: true, nullText: "", separator: ",", quote: "needed", eol: "lf", bom: f === "csv", leadingZeros: false, sheet: "", pretty: true, table: "", multiRow: false });
+const exportPrefs = () => {
+  const saved = JSON.parse(localStorage.getItem("mock-exportPrefs") ?? "null") ?? {};
+  const formats = Object.fromEntries(EXPORT_FORMATS.map((f) => [f, { ...exportDefaults(f), ...saved.formats?.[f] }]));
+  return { format: "csv", clipboard: false, openAfter: true, dir: "~/Downloads", ...saved, formats };
+};
+/** The preview the core's writer makes, near enough for the mock: text formats, or Excel's typed cells */
+function mockPreview(format: string, o: any, r: { columns: { name: string; typeName: string }[]; rows: any[][] }) {
+  const names = r.columns.map((c) => c.name);
+  const num = (v: any) => typeof v === "number" || typeof v === "boolean";
+  if (format === "xlsx") {
+    const kind = (v: any, t: string) => (v === null ? "empty" : num(v) || /NUMERIC/i.test(t) ? "number" : /^(DATE|TIMESTAMP|DATETIME)$/i.test(t) ? "date" : "text");
+    const rows = r.rows.map((row) => row.map((v, i) => ({ text: v === null ? "" : String(v), kind: kind(v, r.columns[i].typeName) })));
+    return { text: null, sheet: o.header ? [names.map((n) => ({ text: n, kind: "header" })), ...rows] : rows };
+  }
+  let text = "";
+  if (format === "csv" || format === "tsv") {
+    const sep = format === "tsv" ? "\t" : o.separator || ",";
+    const q = (t: string, txt: boolean) => ((txt && o.quote === "always") || t.includes(sep) || /["\r\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t);
+    const cell = (v: any) => (v === null ? q(o.nullText, false) : num(v) ? String(v) : o.leadingZeros && /^0\d+$/.test(v) ? `="${v}"` : q(String(v), true));
+    const eol = o.eol === "crlf" ? "\r\n" : "\n";
+    text = (o.header ? names.map((n) => q(n, true)).join(sep) + eol : "") + r.rows.map((row) => row.map(cell).join(sep) + eol).join("");
+  } else if (format === "json") {
+    const obj = (row: any[]) => names.map((n, i) => [JSON.stringify(n), JSON.stringify(row[i])]);
+    const one = (row: any[]) => (o.pretty ? `  {\n${obj(row).map(([k, v]) => `    ${k}: ${v}`).join(",\n")}\n  }` : `  {${obj(row).map(([k, v]) => `${k}:${v}`).join(",")}}`);
+    text = `[\n${r.rows.map(one).join(",\n")}\n]\n`;
+  } else if (format === "sql") {
+    const lit = (v: any) => (v === null ? "NULL" : num(v) ? String(v) : `'${String(v).replace(/'/g, "''")}'`);
+    const head = `INSERT INTO ${o.table || "public.users"} (${names.join(", ")}) VALUES`;
+    text = o.multiRow ? `${head}\n${r.rows.map((row) => `  (${row.map(lit).join(", ")})`).join(",\n")};\n` : r.rows.map((row) => `${head} (${row.map(lit).join(", ")});\n`).join("");
+  } else {
+    const md = (v: any) => (v === null ? o.nullText : String(v).replace(/\|/g, "\\|"));
+    text = `| ${names.join(" | ")} |\n|${" --- |".repeat(names.length)}\n` + r.rows.map((row) => `| ${row.map(md).join(" | ")} |\n`).join("");
+  }
+  return { text, sheet: null };
+}
 /** `select … from wide_demo`: many columns and rows (scroll both ways) */
 const wide = {
   ...result,
@@ -716,7 +773,19 @@ const handlers: Record<string, (a: any) => unknown> = {
   // Production confirmation: rows a change would touch; like the backend, only UPDATE/DELETE are counted (null = can't count, e.g. INSERT or DDL)
   preview_impact: (a: any) => (/^\s*(update|delete)\b/i.test(a.sql) ? (/\bwhere\b/i.test(a.sql) ? 3 : 500) : null),
   trust_ssh_host: () => "Trusted",
-  export_data: (a: any) => new Promise((ok) => setTimeout(() => ok({ rows: 500, path: a.clipboard ? null : `~/Downloads/${a.defaultName}.${a.format}`, text: a.clipboard ? "id\tname\n1\ta\n" : null }), 4000)),
+  // Export Data (#241): window.__mockExported holds each export's arguments (e2e); the file is "written" after 4 s
+  export_data: (a: any) => (
+    ((window as any).__mockExported ??= []).push(a),
+    new Promise((ok) => setTimeout(() => ok({ rows: a.rows ? a.rows.rows.length : 500, path: a.path, text: a.path ? null : mockPreview(a.format, a.options, a.rows ?? result).text, openError: null }), 4000))
+  ),
+  export_prefs: () => exportPrefs(),
+  save_export_prefs: (a: any) => (localStorage.setItem("mock-exportPrefs", JSON.stringify(a.prefs)), null),
+  export_preview: (a: any) => mockPreview(a.format, a.options, { columns: a.columns, rows: a.rows }),
+  export_sample: (a: any) => ({ ...(/\bcustomer\b/.test(a.sql) ? customers : result), rows: (/\bcustomer\b/.test(a.sql) ? customers : result).rows.slice(0, 5) }),
+  // Choose…: the save dialog picks the same name in ~/Documents
+  pick_export_path: (a: any) => `~/Documents/${String(a.path).split("/").pop()}`,
+  // A file whose name has "exists" in it is already there
+  export_path_exists: (a: any) => /exists/.test(a.path),
   cancel_job: () => null,
   // A report tab asks for the list before its first load: "flaky" starts over with a good load
   dba_reports: (a: any) => (a.id === "flaky" && (flakyLoads = 0), [

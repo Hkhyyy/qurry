@@ -1,4 +1,5 @@
 import { ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { GridRows } from "../lib/exportRows";
 import { Cell, DbKind, Dialect, QueryResult, TableRef } from "../lib/api";
 import { filterSuggestions } from "../lib/completion";
 import { pairKey } from "../lib/pairs";
@@ -39,7 +40,7 @@ interface Props {
   onStopCount?: () => void;
   onFetchFull?: (cells: [number, number][]) => Promise<QueryResult | undefined>;
   onSubmit: (statements: string[]) => Promise<void>;
-  onExportCsv: () => void;
+  onExportCsv: (grid: GridRows) => void;
   onDdl: () => void;
   onCopyQueryToConsole: (sql: string) => void;
   onFindSimilar?: (column: string, row: Record<string, Cell>) => void;

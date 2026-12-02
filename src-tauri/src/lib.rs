@@ -129,6 +129,8 @@ pub fn run() {
             export::save_export_prefs,
             export::export_preview,
             export::export_sample,
+            export::pick_export_path,
+            export::export_path_exists,
             commands::cancel_job,
             commands::dba_reports,
             commands::driver_status,

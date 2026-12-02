@@ -32,7 +32,8 @@ import { SearchEverywhere, type SeTab } from "../../components/SearchEverywhere"
 import { TableEditor } from "../../components/TableEditor";
 import { TableStructureView } from "../../components/TableStructure";
 import { Switcher } from "../../components/Switcher";
-import { BackupDialog, ExportDialog, ImportDialog } from "../../components/Transfer";
+import { ExportDialog } from "../../components/ExportDialog";
+import { BackupDialog, ImportDialog } from "../../components/Transfer";
 import { TextDialog } from "../../components/TextDialog";
 import { UpdateDialog } from "../../components/UpdateDialog";
 import { WorkspaceBar } from "../../components/WorkspaceBar";
@@ -903,7 +904,7 @@ export const SwitcherStory: S = {
 };
 export const Keymap: S = { name: "Keymap Reference (⇧⌘/)", render: () => <KeymapDialog onClose={noop} onEdit={noop} /> };
 
-export const Export: S = { name: "Export Data", render: () => <ExportDialog what="public.users" onExport={noop} onClose={noop} /> };
+export const Export: S = { name: "Export Data", render: () => <ExportDialog req={{ target: "dev", sql: "select * from public.users", name: "users", table: ["public", "users"] }} onExport={noop} onClose={noop} /> };
 export const Import: S = { name: "Import Data", render: () => <ImportDialog target="dev" schema="public" table="users" onImport={noop} onClose={noop} /> };
 export const Backup: S = { name: "Back Up Database", render: () => <BackupDialog what="shop_app" pg onRun={noop} onClose={noop} /> };
 export const BackupMysql: S = { name: "Back Up Database (MySQL)", render: () => <BackupDialog what="shop_app" pg={false} onRun={noop} onClose={noop} /> };
