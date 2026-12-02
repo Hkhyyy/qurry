@@ -226,9 +226,28 @@ pub fn sets_session(sql: &str, kind: crate::store::DbKind) -> bool {
     })
 }
 
-/// Whether the text leaves the session in a state a new connection lacks, so a result can't go on there (AppState::fetch_more):
-/// sets_session, or anything that isn't a read (a temp table, set_config(), SELECT … INTO a variable). Not transaction control
-/// (More::tx covers it), nor a statement that only picks the schema (SET search_path, USE), which Session::reopen sets again
+/// The kind of the first statement in the text that leaves the session with state a new connection lacks (its first word: SET,
+/// CREATE for a temporary table, SELECT for set_config(), CALL …), which then holds for as long as the session (SessionEntry::changed):
+/// sets_session, and anything that is neither a read nor a plain change of data or schema. Not transaction control (SET
+/// TRANSACTION too: a transaction's own reads and writes are asked of the server, Session::tx_wrote), a statement that only picks
+/// the schema (SET search_path, USE: Session::reopen sets it again), a read, a row change or DDL on a table that isn't temporary
+/// (the data, not the session), or EXPLAIN
+pub(crate) fn session_state(sql: &str, kind: crate::store::DbKind) -> Option<String> {
+    crate::sql::split_statements(sql, kind).into_iter().find_map(|(a, b)| {
+        let one = &sql[a..b];
+        let s = strip_comments_lead(one);
+        let mut words = s.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty());
+        let (first, second) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+        let tx = ["begin", "start", "commit", "rollback", "end", "abort", "savepoint", "release"].contains(&first) || (first == "set" && second == "transaction");
+        let temporary = s.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w == "temp" || w == "temporary");
+        let data = ["insert", "update", "delete", "merge", "replace", "truncate", "copy", "comment", "grant", "revoke", "analyze", "vacuum", "refresh", "cluster", "reindex", "alter", "drop", "create", "explain"].contains(&first) && !temporary;
+        let state = !first.is_empty() && !tx && !picks_schema(one) && (sets_session(one, kind) || (!data && !crate::guard::is_read(one, kind)));
+        state.then(|| first.to_uppercase())
+    })
+}
+
+/// Whether the text changes data or the session (anything not a read), so an earlier result's next rows read again wouldn't line
+/// up (Kept::later). Not transaction control, nor a statement that only picks the schema
 pub(crate) fn changes_session(sql: &str, kind: crate::store::DbKind) -> bool {
     crate::sql::split_statements(sql, kind).into_iter().any(|(a, b)| {
         let one = &sql[a..b];
@@ -1613,3 +1632,4 @@ mod tests {
         failed_snapshot_keeps_the_change(connect(&s.cfg, s.password.as_deref()).await.unwrap(), "create database if not exists audit_hardening_s", "drop database audit_hardening_s").await;
     }
 }
+

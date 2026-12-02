@@ -35,8 +35,9 @@ pub struct SessionEntry {
     /// open in it: then a locked session isn't running anything of the user's, so it doesn't count as busy (in_use) or as maybe
     /// holding a transaction (close_all)
     pub(crate) housekept: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// A statement that changes the session (session::changes_session: SET, RESET, USE …) ran in it since it was opened (Kept::changed)
-    pub(crate) changed: std::sync::atomic::AtomicBool,
+    /// A statement that left it with state a new connection lacks ran in it since it was opened (session::session_state: SET,
+    /// RESET, a temporary table …): that statement's kind. Only a new session clears it (a new console, a reconnect)
+    pub(crate) changed: std::sync::Mutex<Option<String>>,
 }
 
 /// The clocks when they were last read (AppState::wakes), and how many times the Mac was found to have slept so far

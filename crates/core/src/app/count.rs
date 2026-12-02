@@ -87,17 +87,17 @@ impl AppState {
         let why = if table.is_some() {
             None
         // Read in a transaction in which only reads ran before it: another connection reads the same data (pools::refusal)
-        } else if k.more.tx && k.changed {
-            Some("it was read in a transaction in which something had changed, which another connection doesn't see")
-        } else if k.changed {
-            Some("the console's session was changed since (SET, RESET, USE or a statement that isn't a read), which another connection doesn't have")
+        } else if k.more.tx && k.wrote {
+            Some("it was read in a transaction in which something had changed, which another connection doesn't see".into())
+        } else if let Some(kind) = &k.changed {
+            Some(format!("{}. Run it in a new console to count its rows", session_has_state(kind)))
         } else if k.more.schema.is_none() {
-            Some("Qurry couldn't read which schema it ran in")
+            Some("Qurry couldn't read which schema it ran in".into())
         } else {
             None
         };
         if let Some(why) = why {
-            return Err(failed(why));
+            return Err(failed(&why));
         }
         self.check_read_only(&k.conn_id, &sql)?;
         touch(self, &k.conn_id);
@@ -300,12 +300,12 @@ mod tests {
         q(if my { "set @qurry_count = 1" } else { "set statement_timeout = 0" }, "s").await.unwrap();
         assert!(q("select * from qurry_count.t", "s").await.unwrap().truncated);
         let e = st.count_rows("s".into(), None, None).await.unwrap_err().to_string();
-        assert!(e.contains("the console's session was changed since"), "{e}");
+        assert!(e.ends_with("this console's session has a setting a new connection doesn't (it ran SET). Run it in a new console to count its rows"), "{e}");
         // In a transaction: counted when only reads ran in it before (#239), not after a change
         st.set_tx_mode("d".into(), "m".into(), true).await.unwrap();
         assert!(q("select * from qurry_count.t", "m").await.unwrap().truncated);
         assert_eq!(st.count_rows("m".into(), None, None).await.unwrap(), 1000);
-        q("update qurry_count.t set note = note where n = 1", "m").await.unwrap();
+        q("update qurry_count.t set note = 'changed' where n = 1", "m").await.unwrap();
         assert!(q("select * from qurry_count.t", "m").await.unwrap().truncated);
         let e = st.count_rows("m".into(), None, None).await.unwrap_err().to_string();
         assert!(e.contains("read in a transaction in which something had changed"), "{e}");
