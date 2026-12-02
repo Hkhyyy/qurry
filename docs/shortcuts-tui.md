@@ -119,7 +119,7 @@ The per-screen keys in the tables after the commands stay fixed: they move, open
 | — | Add Row |
 | — | Delete Row |
 | — | Set NULL |
-| — | Export Data… (CSV, TSV, JSON, SQL INSERT, Markdown) |
+| — | Export Data… (CSV, TSV, Excel, JSON, SQL INSERT, Markdown) |
 | — | Copy Column as IN List  ('a', 'b', …) |
 | — | Count Rows (all of a result's rows, when not all are loaded) |
 | — | Mark Row (add the row to the selection or take it out: y copies, d deletes the marked rows) |
@@ -204,7 +204,7 @@ The per-screen keys in the tables after the commands stay fixed: they move, open
 | `a / Insert` | Add Row |
 | `d / Delete` | Delete Row |
 | `n` | Set NULL |
-| `x` | Export Data… (CSV, TSV, JSON, SQL INSERT, Markdown) |
+| `x` | Export Data… (CSV, TSV, Excel, JSON, SQL INSERT, Markdown) |
 | `Y` | Copy Column as IN List  ('a', 'b', …) |
 | `#` | Count Rows (all of a result's rows, when not all are loaded) |
 | `m` | Mark Row (add the row to the selection or take it out: y copies, d deletes the marked rows) |

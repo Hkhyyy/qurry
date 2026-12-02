@@ -12,6 +12,8 @@ use ratatui::prelude::*;
 use ratatui::widgets::Paragraph;
 use serde_json::{json, Value};
 
+mod export;
+
 /// Terminal color → CSS (a common dark terminal palette, or a common light one for scenes in the light theme)
 fn css(c: Color, light: bool) -> Value {
     if light {
@@ -1189,6 +1191,7 @@ async fn all_scenes() -> Vec<Value> {
     scenes.push(sequence_behind_scene().await);
     scenes.push(temporary_scene().await);
     search_scenes(&mut scenes).await;
+    export::export_scenes(&mut scenes).await;
     scenes
 }
 

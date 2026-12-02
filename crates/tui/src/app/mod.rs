@@ -24,6 +24,7 @@ mod count;
 pub(crate) use count::COUNTING;
 mod console_schema;
 mod explorer;
+pub(crate) mod export;
 mod palette;
 mod redis;
 mod reformat;
@@ -598,10 +599,6 @@ pub enum PAction {
     DbaSql(String),
     /// DBA report row action: EXPLAIN of the row's query → console
     DbaExplain,
-    /// Export: format picked → pick target
-    ExportFormat(qurry_core::transfer::Format),
-    /// Export: (format, clipboard)
-    ExportTo(qurry_core::transfer::Format, bool),
     Object { conn: String, db: String, e: IndexEntryLite },
     Tab(u64),
     /// Statements picked in the execution picker popup
@@ -752,6 +749,8 @@ pub enum Popup {
     AllowPlaintext { text: String, on_yes: Box<dyn FnOnce(&mut App)>, opened: std::time::Instant },
     Palette(Palette),
     ConnForm(ConnForm),
+    /// Export Data (x): the format, its options, rows and output, and the preview
+    Export(Box<export::ExportForm>),
     /// Manage Shown Schemas (DBs·schemas shown in the tree)
     Scope(crate::scope::ScopeEditor),
     /// Editor find/replace bar (⌃F)

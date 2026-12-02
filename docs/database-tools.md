@@ -55,6 +55,15 @@ Like DataGrip: right-click › **New ▸** Table… / View… / Materialized Vie
 - In the TUI each line is written like SQL: column `email varchar(100) not null default 'x' auto pk comment 'login'`, index `users_email_idx (email) unique`, foreign key `orders_user_fk (user_id) -> users (id) on delete cascade`. Keys: `a` column · `i` index · `f` foreign key · `↩` edit · `d` remove · `p` primary key · `n` name · `c` comment · `F5` run · `o` open in a console.
 - PostgreSQL runs it in one transaction (if a statement fails, nothing changes); MySQL applies each statement right away. Production data sources ask first, and the change is recorded in the production log. **Open in Console** puts the SQL in a console instead.
 
+## Export data (CSV, TSV, Excel, JSON, SQL INSERT, Markdown)
+
+Like DataGrip's Export Data: a result grid's Export Data… (or right-click a table › Import/Export › Export Table Data…); TUI: `x` in the grid or on a table in the explorer. Pick the format from the list; its own settings are next to it, and each format keeps them for the next export (the GUI and the TUI share them):
+- **CSV / TSV**: separator (CSV), quote values when needed or always, line separator LF or CRLF, column header, NULL text, UTF-8 BOM (on for CSV, so Excel reads non-ASCII text) and **Keep leading zeros for Excel**, which writes a value of digits starting with 0 (a phone number `01012341234`, a zip code `01234`) as `="01012341234"` so Excel keeps it as text. Other programs read that as it is, so it's off by default; for a file only Excel opens, export Excel instead.
+- **Excel (.xlsx)**: text columns are written as text, so leading zeros stay; numbers, dates, timestamps and booleans as such (a number of more than 15 digits, a timestamp with a time zone or a year Excel can't show stays text). The header row is bold and stays in view; NULL is an empty cell; past 1,048,576 rows the rest goes on the next sheet (`customer (2)` …). A file only.
+- **JSON** (pretty or one row per line, keys in column order), **SQL INSERT** (the table, the source's by default; one INSERT per row or multi-row, up to 1,000 rows a statement), **Markdown** (NULL text).
+
+**Rows**: All rows runs the query again to the end; from a grid, **Loaded** writes the rows it holds and **Selection** the selected cells' rows and columns, without running anything. **To** a file (in the folder used last; Choose… opens the save dialog, and a file that is there is replaced only after you confirm) or the clipboard (up to 64 MB), with **Open after export**. The preview shows the first rows as they'll be written. MCP's `export_csv` is unchanged.
+
 ## Import data (CSV, TSV, JSON, Excel)
 
 Right-click a table › Import/Export › Import Data from File… (or a schema › Import Data into New Table…); TUI: `⌃k` › Import Data from File…. Reads `.csv`, `.tsv`, `.json` (an array of objects) and Excel `.xlsx` / `.xls` / `.ods` (the first sheet; its first row is the column names). Match file columns to table columns, then everything goes in one transaction — if a row fails, nothing is imported. Excel dates come in as `YYYY-MM-DD [HH:MM:SS]`, whole numbers without `.0`, and empty cells as NULL.

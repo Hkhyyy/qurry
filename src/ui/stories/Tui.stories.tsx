@@ -158,3 +158,12 @@ export const ThemeDracula = { ...by("Theme: Dracula"), name: "Theme · Dracula" 
 export const ThemeOneDark = { ...by("Theme: One Dark"), name: "Theme · One Dark" };
 export const ThemeSolarizedDark = { ...by("Theme: Solarized Dark"), name: "Theme · Solarized Dark" };
 export const ThemeSolarizedLight = { ...by("Theme: Solarized Light"), name: "Theme · Solarized Light" };
+// Export Data (x, #241): one form with the format's options, rows and output, and the preview (the GUI's: GUI › Export Data)
+export const ExportCsv = { ...by("Export form: CSV"), name: "Export · CSV" };
+export const ExportCsvLight = { ...by("Export form: CSV (light)"), name: "Export · CSV (light)" };
+export const ExportCsvSmall = { ...by("Export form: CSV, 80×24"), name: "Export · CSV (80×24)" };
+export const ExportExcel = { ...by("Export form: Excel"), name: "Export · Excel" };
+export const ExportExcelLight = { ...by("Export form: Excel (light)"), name: "Export · Excel (light)" };
+export const ExportSql = { ...by("Export form: SQL INSERT"), name: "Export · SQL INSERT" };
+export const ExportJson = { ...by("Export form: JSON"), name: "Export · JSON" };
+export const ExportClipboard = { ...by("Export form: TSV selection to clipboard"), name: "Export · TSV selection to the clipboard" };
