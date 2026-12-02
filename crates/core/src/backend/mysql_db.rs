@@ -295,6 +295,10 @@ pub struct MySession {
     reread: bool,
     /// A connection of its own reading an earlier result again ran USE: closed when discarded, so the pool's connections keep their database
     own_use: bool,
+    /// The session's rows changed by an UPDATE or DELETE (Handler_update + Handler_delete) when its transaction began, and right
+    /// before the last SELECT run in it (tx_wrote): a function guard can't see inside that changed rows
+    rows_at_begin: Option<i64>,
+    rows_before: Option<i64>,
     /// Session::abandoned
     abandoned: bool,
     /// Characters of a long value a console page reads from now (store::grid_cut_chars, Session::set_cut), 0 = whole values
@@ -311,7 +315,7 @@ pub struct MySession {
     mariadb: bool,
 }
 
-/// Longer than InnoDB's 0.1 s cache of information_schema.innodb_trx (MySession::tx_wrote)
+/// A wait before asking information_schema.innodb_trx, longer than its 0.1 s cache, for a fresher hint (MySession::tx_wrote)
 const INNODB_TRX_FRESH: std::time::Duration = std::time::Duration::from_millis(150);
 
 impl MySession {
@@ -319,7 +323,7 @@ impl MySession {
         let mut conn = p.acquire().await?;
         let (id, version): (u64, String) = sqlx::query_as("select connection_id(), cast(version() as char)").fetch_one(&mut *conn).await?;
         let mut s = Self {
-            conn, id: id as i64, manual: false, in_tx: false, changed: false, reads_outside_tx: false, ended: None, probe: true, more: None, reread: false, own_use: false, abandoned: false,
+            conn, id: id as i64, manual: false, in_tx: false, changed: false, reads_outside_tx: false, ended: None, probe: true, more: None, reread: false, own_use: false, rows_at_begin: None, rows_before: None, abandoned: false,
             cut: 0, cut_cols: Vec::new(), cut_at: 0, cut_list: "*".into(), row_bound: None, mariadb: version.contains("MariaDB"),
         };
         // Best effort: a MySQL-protocol server without transactions (ClickHouse, older StarRocks / Doris) still opens, without the probe
@@ -507,6 +511,16 @@ impl MySession {
         if !self.in_tx {
             self.changed = false;
         }
+        // What the transaction it may open changes, and what one open changed before a read (tx_wrote): a round trip only where
+        // a transaction can begin (Manual mode, BEGIN) and for a read in one
+        let lead = strip_comments_lead(sql);
+        if !self.in_tx && (self.manual || is_begin(&lead) || lead.starts_with("start transaction")) {
+            self.rows_at_begin = self.changed_rows().await;
+        }
+        self.rows_before = match self.in_tx && is_select_like(sql) {
+            true => self.changed_rows().await,
+            false => None,
+        };
         self.plan_page(None);
         let r = match self.first_page(sql, limit).await {
             Some(r) => r,
@@ -641,19 +655,37 @@ impl MySession {
         sqlx::query_scalar::<_, Option<String>>("select cast(database() as char)").fetch_one(&mut *self.conn).await.ok().map(Option::unwrap_or_default)
     }
 
-    /// Open `m` on this new session after the rows its old session read, in the database it ran in (Session::reopen), with long
-    /// values cut as this session cuts them
-    /// Session::tx_wrote: the rows the session's open transaction changed (none listed: no transaction, so nothing written)
+    /// Session::tx_wrote, of what the statements can't tell (a function that writes): the session's UPDATE and DELETE row counts
+    /// since its transaction began, up to the last read (exact, but an internal temporary table counts too, so a GROUP BY read
+    /// earlier in the transaction may count as a write), or failing that the rows information_schema.innodb_trx says it changed
+    /// (served from a cache InnoDB refreshes only when it wasn't read for 0.1 s, so other sessions reading it keep it old: a hint)
     pub(crate) async fn tx_wrote(&mut self) -> Option<bool> {
-        // InnoDB serves the table from a cache refreshed when it is older than 0.1 s: after waiting longer than that since this
-        // session's last statement, the cache was refreshed after it (MySQL manual, "Persistence and Consistency of InnoDB
-        // Transaction and Locking Information")
+        let counted = match (self.rows_at_begin, self.rows_before) {
+            (Some(begin), Some(before)) => Some(before > begin),
+            (Some(_), None) => Some(false),
+            _ => None,
+        };
+        if counted == Some(true) {
+            return Some(true);
+        }
         tokio::time::sleep(INNODB_TRX_FRESH).await;
         let sql = "select cast(trx_rows_modified as signed) from information_schema.innodb_trx where trx_mysql_thread_id = connection_id()";
-        let n: Option<i64> = sqlx::query_scalar(sql).persistent(false).fetch_optional(&mut *self.conn).await.ok()?;
-        Some(n.unwrap_or(0) > 0)
+        let listed: Option<Option<i64>> = sqlx::query_scalar(sql).persistent(false).fetch_optional(&mut *self.conn).await.ok();
+        match (counted, listed.map(|n| n.unwrap_or(0) > 0)) {
+            (_, Some(true)) => Some(true),
+            (Some(c), _) => Some(c),
+            (None, l) => l,
+        }
     }
 
+    /// Handler_update + Handler_delete of the session (SHOW SESSION STATUS): rows it updated or deleted so far
+    async fn changed_rows(&mut self) -> Option<i64> {
+        let rows = sqlx::query("SHOW SESSION STATUS WHERE Variable_name IN ('Handler_update', 'Handler_delete')").fetch_all(&mut *self.conn).await.ok()?;
+        rows.iter().map(|r| r.try_get::<String, _>(1).ok().and_then(|v| v.parse::<i64>().ok())).sum()
+    }
+
+    /// Open `m` on this new session after the rows its old session read, in the database it ran in (Session::reopen), with long
+    /// values cut as this session cuts them
     pub async fn reopen(&mut self, m: &crate::session::More, limit: usize, own: bool) -> AppResult<QueryResult> {
         if let Some(db) = m.schema.as_ref().filter(|d| !d.is_empty()) {
             self.own_use |= own;

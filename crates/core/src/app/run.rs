@@ -208,9 +208,10 @@ impl AppState {
                     }
                     c.clone()
                 });
-                // Read in a transaction: did it write before (a function guard can't see inside may have)? The server says (#239)
+                // Read in a transaction: did a change run in it before (a statement that isn't a read: Session::tx_changed), or did a
+                // function guard can't see inside write, as the server says (Session::tx_wrote)? (#239)
                 let wrote = match &more {
-                    Some(m) if m.tx => s.tx_wrote().await != Some(false),
+                    Some(m) if m.tx => s.tx_changed() || s.tx_wrote().await != Some(false),
                     _ => false,
                 };
                 let new = more.map(|more| Kept { conn_id: id.to_string(), cfg: cfg.clone(), run, more, changed, wrote, failed: None, ended: None, later: false });
