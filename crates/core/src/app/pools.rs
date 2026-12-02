@@ -44,8 +44,10 @@ pub(super) struct Kept {
     /// race with a newer run in the tab stops
     pub(super) run: u64,
     pub(super) more: session::More,
-    /// Its session had been changed (SessionEntry::changed): a new connection wouldn't have those settings
-    pub(super) changed: bool,
+    /// Its session had state a new connection lacks (SessionEntry::changed): the kind of statement that left it
+    pub(super) changed: Option<String>,
+    /// Read in a transaction that wrote before it, as the server says (Session::tx_wrote): another connection doesn't see that
+    pub(super) wrote: bool,
     /// Why its last load-more failed (#236): said again while its session has nothing left to read (a failed FETCH rolled the
     /// cursor back), instead of "No more rows", until the tab runs again
     /// (the text shown, the log's kind of it: logfile::error_kind of the server's error, never its values)
@@ -65,6 +67,8 @@ pub(super) fn reopen_refused(k: &Kept, now: &ConnectionConfig, manual: bool) -> 
         Refusal::Statement(why) => format!("{RECONNECTED}, and {why}. Run it again yourself to load more rows."),
         Refusal::Tx => format!("{RECONNECTED}, and it was read in a transaction (Manual mode or BEGIN) that ended with the old connection, so the next rows might not line up. Run the query again to load more rows."),
         Refusal::Other(why) => format!("{RECONNECTED}, and {why}. Run the query again to load more rows."),
+        // The new session has none of it: running it again there loads all its rows
+        Refusal::Session(kind) => format!("{RECONNECTED}, and the console's old session had a setting a new connection doesn't (it ran {kind}). Run the query again to load more rows."),
     })
 }
 

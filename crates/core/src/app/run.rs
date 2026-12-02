@@ -198,19 +198,21 @@ impl AppState {
                     false => None,
                 };
                 let run = self.runs.fetch_add(1, SeqCst);
-                // Whether this or an earlier statement changed the session: a startup script runs before, not through here
-                let changed = self.sessions.read().await.get(t).filter(|e| sess.as_ref().is_some_and(|s| std::sync::Arc::ptr_eq(&e.session, s))).is_some_and(|e| {
-                    if session::changes_session(sql, cfg.kind) {
-                        e.changed.store(true, SeqCst);
+                // Whether this (when it ran) or an earlier statement left the session with state a new connection lacks: a startup
+                // script runs before, and the transaction mode is switched, not through here
+                let changed = self.sessions.read().await.get(t).filter(|e| sess.as_ref().is_some_and(|s| std::sync::Arc::ptr_eq(&e.session, s))).and_then(|e| {
+                    let mut c = e.changed.lock().unwrap();
+                    if c.is_none() && r.is_ok() {
+                        *c = session::session_state(sql, cfg.kind);
                     }
-                    e.changed.load(SeqCst)
+                    c.clone()
                 });
                 // Read in a transaction: did it write before (a function guard can't see inside may have)? The server says (#239)
                 let wrote = match &more {
                     Some(m) if m.tx => s.tx_wrote().await != Some(false),
                     _ => false,
                 };
-                let new = more.map(|more| Kept { conn_id: id.to_string(), cfg: cfg.clone(), run, more, changed: changed || wrote, failed: None, ended: None, later: false });
+                let new = more.map(|more| Kept { conn_id: id.to_string(), cfg: cfg.clone(), run, more, changed, wrote, failed: None, ended: None, later: false });
                 self.keep(t, sql, cfg, limit, new, &mut r);
                 used_now(self, t).await;
                 // Last, right before the session is let go: a disconnect meanwhile marks it busy (close_all)
@@ -550,13 +552,9 @@ impl AppState {
             (Some(sess), Some(t)) => {
                 let mut s = sess.lock().await;
                 let (r, shots) = s.submit(statements, &snaps).await;
-                // Its statements closed the result's cursor (its next load-more reads it on a connection of its own, load_more), and
-                // they change data in the session: a result read after them in its transaction isn't read again elsewhere (Kept::changed)
-                if s.in_tx()
-                    && let Some(e) = self.sessions.read().await.get(t).filter(|e| std::sync::Arc::ptr_eq(&e.session, sess))
-                {
-                    e.changed.store(true, SeqCst);
-                }
+                // Its statements closed the result's cursor (its next load-more reads it on a connection of its own, load_more). A
+                // result read after them in the transaction: the server says it wrote (Session::tx_wrote); the earlier ones are marked
+                // (submit_edits, changed_after)
                 used_now(self, t).await;
                 settle_lost(self, t, s.in_tx());
                 (r?, shots)
@@ -862,7 +860,7 @@ mod tests {
             } else {
                 // Loading more of a result whose session was closed runs its statement again on a new one
                 let more = session::More { sql: write.into(), fetched: 500, tx: false, schema: Some(String::new()) };
-                st.more.lock().unwrap().insert("more".into(), vec![Kept { conn_id: id.clone(), cfg: st.source(&id).unwrap(), run: 0, more, changed: false, failed: None, ended: None, later: false }]);
+                st.more.lock().unwrap().insert("more".into(), vec![Kept { conn_id: id.clone(), cfg: st.source(&id).unwrap(), run: 0, more, changed: None, wrote: false, failed: None, ended: None, later: false }]);
                 source(st.fetch_more("more".into(), None, None).await.unwrap_err().to_string());
             }
             let e = st.run_read_only(id.clone(), write.into(), 10).await.unwrap_err().to_string();
@@ -885,14 +883,14 @@ mod tests {
     fn reopen_only_plain_reads_outside_a_transaction() {
         use crate::store::DbKind::{Mysql, Postgres};
         let src = |kind| ConnectionConfig { kind, ..silent_source("s", 5432, None) };
-        let k = |sql: &str, kind, tx: bool| Kept { conn_id: "s".into(), cfg: src(kind), run: 0, more: session::More { sql: sql.into(), fetched: 500, tx, schema: Some("public".into()) }, changed: false, failed: None, ended: None, later: false };
+        let k = |sql: &str, kind, tx: bool| Kept { conn_id: "s".into(), cfg: src(kind), run: 0, more: session::More { sql: sql.into(), fetched: 500, tx, schema: Some("public".into()) }, changed: None, wrote: false, failed: None, ended: None, later: false };
         let refused = |sql: &str, kind, tx, manual| reopen_refused(&k(sql, kind, tx), &src(kind), manual);
         for (sql, kind) in [("select * from t order by id", Postgres), ("with a as (select 1) select * from a", Postgres), ("table t", Postgres), ("select * from t", Mysql)] {
             assert_eq!(refused(sql, kind, false, false), None, "{sql}");
         }
         // Read in a transaction in which only reads ran (#239): another connection reads the same data
         assert_eq!(refused("select * from t", Postgres, true, false), None);
-        let tx = reopen_refused(&Kept { changed: true, ..k("select * from t", Postgres, true) }, &src(Postgres), false).unwrap();
+        let tx = reopen_refused(&Kept { wrote: true, ..k("select * from t", Postgres, true) }, &src(Postgres), false).unwrap();
         assert!(tx.contains("transaction (Manual mode or BEGIN)") && tx.contains("Run the query again"), "{tx}");
         assert_eq!(refused("select * from t", Postgres, false, true), Some(tx), "the tab is in Manual mode now");
         // Another server or database since: its rows would be appended to the old result
@@ -935,13 +933,13 @@ mod tests {
             assert!(e.contains("it locks rows") && e.contains("Run it again"), "{sql}: {e}");
         }
         // The session was changed (SET, RESET, USE …) before or by it: a new connection lacks that, so it says to run it again
-        let set = Kept { changed: true, ..k("select * from t", Postgres, false) };
+        let set = Kept { changed: Some("SET".into()), ..k("select * from t", Postgres, false) };
         assert_eq!(
             reopen_refused(&set, &src(Postgres), false).as_deref(),
-            Some("The data source reconnected since this result was read (settings saved, disconnected, idle or connection lost), and the session was changed since (SET, RESET, USE or a statement that isn't a read), so a new connection wouldn't match. Run the query again to load more rows.")
+            Some("The data source reconnected since this result was read (settings saved, disconnected, idle or connection lost), and the console's old session had a setting a new connection doesn't (it ran SET). Run the query again to load more rows.")
         );
         // A statement of its own that isn't a plain read says so first
-        let e = reopen_refused(&Kept { changed: true, ..k("select pg_sleep(1), * from t", Postgres, false) }, &src(Postgres), false).unwrap();
+        let e = reopen_refused(&Kept { changed: Some("SET".into()), ..k("select pg_sleep(1), * from t", Postgres, false) }, &src(Postgres), false).unwrap();
         assert!(e.contains("isn't a plain read"), "{e}");
     }
 
@@ -1020,7 +1018,7 @@ mod tests {
             assert!(q(full, &tab).await.unwrap().truncated);
             st.disconnect("d".into()).await.unwrap();
             let e = st.fetch_more(tab.clone(), None, Some(500)).await.unwrap_err().to_string();
-            assert!(e.contains("the session was changed since (SET, RESET, USE or a statement that isn't a read)") && e.ends_with("Run the query again to load more rows."), "{c}: {e}");
+            assert!(e.contains("the console's old session had a setting a new connection doesn't (it ran ") && e.ends_with("Run the query again to load more rows."), "{c}: {e}");
             assert!(st.sessions.read().await.get(&tab).is_none(), "{c}: refused before opening a session");
             // Run again: a new session without the change, and its result goes on after a reconnect
             assert!(q(full, &tab).await.unwrap().truncated);

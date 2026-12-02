@@ -21,6 +21,13 @@ pub(super) enum Refusal {
     /// The statement itself: reading it again would run something again or lock rows
     Statement(&'static str),
     Other(&'static str),
+    /// Its console's session has state a new connection lacks: the kind of statement that left it (session::session_state)
+    Session(String),
+}
+
+/// Why a result read in a console whose session has state isn't read elsewhere (Refusal::Session; the count's words too)
+pub(super) fn session_has_state(kind: &str) -> String {
+    format!("this console's session has a setting a new connection doesn't (it ran {kind})")
 }
 
 /// Why kept result `k` can't be read again on a new connection: None if it may be. A result read in a transaction may, when
@@ -31,7 +38,7 @@ pub(super) fn refusal(k: &Kept, now: &ConnectionConfig, manual: bool) -> Option<
     let (m, kind) = (&k.more, now.kind);
     // What a new connection runs before the statement (backend after_connect): it can change what the rows say
     let setup = |c: &ConnectionConfig| (c.options.startup_script.trim().to_string(), c.options.time_zone.as_deref().map(str::trim).unwrap_or_default().to_string(), c.options.isolation.clone());
-    Some(if (m.tx && k.changed) || manual {
+    Some(if (m.tx && k.wrote) || manual {
         Refusal::Tx
     } else if k.later {
         Refusal::Other("a later statement changed data, so its next rows wouldn't line up")
@@ -47,8 +54,8 @@ pub(super) fn refusal(k: &Kept, now: &ConnectionConfig, manual: bool) -> Option<
         Refusal::Statement("loading more would run the statement again, but it isn't a plain read")
     } else if crate::guard::locks_rows(&m.sql, kind) {
         Refusal::Statement("loading more would run the statement again, but it locks rows (FOR UPDATE, FOR SHARE, LOCK IN SHARE MODE …)")
-    } else if k.changed {
-        Refusal::Other("the session was changed since (SET, RESET, USE or a statement that isn't a read), so a new connection wouldn't match")
+    } else if let Some(kind) = &k.changed {
+        Refusal::Session(kind.clone())
     } else {
         return None;
     })
@@ -61,6 +68,7 @@ pub(super) fn ended_refused(k: &Kept, now: &ConnectionConfig) -> Option<String> 
     let why = match refusal(k, now, false)? {
         Refusal::Tx => "it was read in a transaction in which something had changed, which another connection doesn't see",
         Refusal::Statement(why) | Refusal::Other(why) => why,
+        Refusal::Session(kind) => return Some(format!("{lead}, and {}. Run it again on its own to load more rows.", session_has_state(&kind))),
     };
     Some(format!("{lead}, and {why}. Run it again on its own to load more rows."))
 }
@@ -332,7 +340,7 @@ mod tests {
     fn an_earlier_result_says_why_it_cant_load_more() {
         use crate::store::DbKind::Postgres;
         let src = ConnectionConfig { kind: Postgres, ..silent_source("s", 5432, None) };
-        let k = |sql: &str, tx: bool, changed: bool| Kept { conn_id: "s".into(), cfg: src.clone(), run: 0, more: session::More { sql: sql.into(), fetched: 500, tx, schema: Some("public".into()) }, changed, failed: None, ended: Some(ended_by("/* why */ commit;")), later: false };
+        let k = |sql: &str, tx: bool, changed: bool| Kept { conn_id: "s".into(), cfg: src.clone(), run: 0, more: session::More { sql: sql.into(), fetched: 500, tx, schema: Some("public".into()) }, changed: changed.then(|| "SET".into()), wrote: changed, failed: None, ended: Some(ended_by("/* why */ commit;")), later: false };
         assert_eq!(ended_by("-- done\n  commit"), "Its cursor ended when the next statement ran (COMMIT)");
         // Read outside a transaction, or in one where only reads ran before it: read again elsewhere
         assert_eq!(ended_refused(&k("select * from t", false, false), &src), None);
@@ -344,7 +352,7 @@ mod tests {
         let e = ended_refused(&k("select nextval('s'), * from t", false, false), &src).unwrap();
         assert!(e.contains("isn't a plain read") && e.ends_with("Run it again on its own to load more rows."), "{e}");
         let e = ended_refused(&Kept { ended: None, ..k("select * from t", false, true) }, &src).unwrap();
-        assert!(e.starts_with(CURSOR_CLOSED) && e.contains("the session was changed since"), "{e}");
+        assert!(e.starts_with(CURSOR_CLOSED) && e.contains("this console's session has a setting a new connection doesn't (it ran SET)"), "{e}");
         assert!(not_paged(Postgres, 500).starts_with("Only a query's rows"));
     }
 
@@ -702,5 +710,156 @@ mod tests {
         assert!(within(run).await.expect("the console's statement stopped").unwrap().is_err());
         assert!(within(more).await.expect("the load-more stopped").unwrap().is_err());
         drop_db(&st, kind, "kr_cancel").await;
+    }
+
+    /// The maintainer's case (#239 follow-up): one big read on a Production data source in its Manual mode (a read before any change
+    /// runs in a read-only transaction of its own), a chain of MATERIALIZED CTEs with comments inside, a join and ORDER BY, over 1500
+    /// rows, long values cut. It loads more and counts right after the run, after its cursor sat unused (housekeeping's close), and
+    /// after another statement in the console: one that fails, `select 1`, or picking the schema. MySQL 5.7: derived tables
+    async fn production_read_loads_more_and_counts(kind: crate::store::DbKind) {
+        let my = kind == crate::store::DbKind::Mysql;
+        let Some((mut st, _dir, cfg)) = fixture(kind, "kr_prod", &[]).await else { return };
+        std::sync::Arc::get_mut(&mut st).unwrap().cut_grids = true;
+        st.save_connection(ConnectionConfig { options: store::ConnOptions { confirm_changes: true, ..cfg.options.clone() }, ..cfg.clone() }, None, None).await.unwrap();
+        let big = match my {
+            true => "select b.n, w.k as `배수` -- 비고; 끝\nfrom (\n  -- 기본 행 (주문)\n  select n, flag from t\n) b\ncross join (\n  /* 두 번; ) */ select 1 as k union all select 2\n) w\norder by b.n, w.k",
+            false => "with base as materialized (\n  -- 기본 행; 주문 (취소 제외)\n  select n, flag from t\n), twice as materialized (\n  -- 두 번 /* ) */\n  select 1 as k union all select 2 -- 끝\n)\nselect b.n, w.k as \"배수\" -- 비고\nfrom base b\ncross join twice w\norder by b.n, w.k",
+        };
+        let first = |r: &QueryResult| r.rows[0][0].as_i64().or_else(|| r.rows[0][0].as_str().and_then(|s| s.parse().ok()));
+        let pick = if my { "use kr_prod" } else { "set search_path to kr_prod, public" };
+        for (i, after) in ["", "a failing statement", "select 1", "picking the schema", "sitting unused"].into_iter().enumerate() {
+            let tab = format!("prod{i}");
+            st.set_tx_mode("k".into(), tab.clone(), true).await.unwrap();
+            let (id, said) = run_in(&st, kind, "kr_prod", &tab, &[big]).await;
+            assert_eq!(said, None, "{after}");
+            let q = |sql: &str| st.run_query("k".into(), sql.into(), None, Some(tab.clone()));
+            match after {
+                "a failing statement" => drop(q("select * from kr_prod.no_such_table").await.unwrap_err()),
+                "select 1" => drop(q("select 1").await.unwrap()),
+                "picking the schema" => drop(q(pick).await.unwrap()),
+                "sitting unused" => {
+                    let s = st.sessions.read().await.get(&tab).map(|e| e.session.clone()).unwrap();
+                    s.lock().await.close_idle_cursor(std::time::Duration::ZERO).await;
+                }
+                _ => {}
+            }
+            assert_eq!(st.count_rows(tab.clone(), None, Some(id)).await.unwrap(), 2000, "{after}: counted");
+            let r = st.fetch_more(tab.clone(), Some(id), Some(500)).await.unwrap_or_else(|e| panic!("{after}: {e}"));
+            assert_eq!((first(&r), r.truncated), (Some(251), true), "{after}: the next rows");
+            assert_eq!(st.count_rows(tab.clone(), None, Some(id)).await.unwrap(), 2000, "{after}: counted after a scroll");
+            assert!(!st.tx_state(tab.clone()).await, "{after}: no transaction left open");
+        }
+        st.save_connection(cfg, None, None).await.unwrap();
+        drop_db(&st, kind, "kr_prod").await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn production_read_loads_more_and_counts_pg() {
+        production_read_loads_more_and_counts(crate::store::DbKind::Postgres).await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn production_read_loads_more_and_counts_mysql() {
+        production_read_loads_more_and_counts(crate::store::DbKind::Mysql).await;
+    }
+
+    /// What leaves a console's session with a setting a new connection lacks (session::session_state), so its later results aren't
+    /// counted or read again elsewhere: SET, RESET, a temporary table, set_config(), a MySQL user variable. And what doesn't:
+    /// transaction control (SET TRANSACTION too), SAVEPOINT, switching Manual ↔ Auto, picking the schema, SHOW, EXPLAIN (Analyze,
+    /// rolled back), a row change, a failed statement, a Submit in Auto mode and in a transaction, the data source's time zone and
+    /// startup script. The count says which kind of statement it was and to count in a new console
+    async fn what_leaves_the_session_with_a_setting(kind: crate::store::DbKind) {
+        let my = kind == crate::store::DbKind::Mysql;
+        let Some((st, _dir, cfg)) = fixture(kind, "kr_ss", &[]).await else { return };
+        let script = if my { "set @qurry_app = 'kr'" } else { "set application_name = 'kr'" };
+        st.save_connection(ConnectionConfig { options: store::ConnOptions { startup_script: script.into(), time_zone: Some("UTC".into()), ..cfg.options.clone() }, ..cfg.clone() }, None, None).await.unwrap();
+        let big = "select n from t order by n";
+        let clean: Vec<&[&str]> = match my {
+            false => vec![&[], &["begin", "commit"], &["begin", "rollback"], &["begin", "savepoint a", "release savepoint a", "rollback to savepoint a", "commit"], &["begin", "set transaction isolation level repeatable read", "commit"], &["show search_path"], &["explain select * from t"], &["begin", "explain analyze update t set flag = flag", "rollback"], &["update t set flag = 0"], &["selec 1"]],
+            true => vec![&[], &["begin", "commit"], &["start transaction read only", "rollback"], &["begin", "savepoint a", "release savepoint a", "commit"], &["set transaction isolation level read committed"], &["show tables"], &["explain select * from t"], &["update t set flag = 0"], &["selec 1"]],
+        };
+        let set: Vec<(&[&str], &str)> = match my {
+            false => vec![(&["set statement_timeout = 0"], "SET"), (&["create temp table kr_tmp (a int)"], "CREATE"), (&["select set_config('qurry.kr', 'x', false)"], "SELECT"), (&["reset all"], "RESET")],
+            true => vec![(&["set @kr = 1"], "SET"), (&["select @kr := 1"], "SELECT"), (&["create temporary table kr_tmp (a int)"], "CREATE")],
+        };
+        let before = |tab: &str, stmts: &[&str]| {
+            let st = &st;
+            let (tab, stmts): (String, Vec<String>) = (tab.into(), stmts.iter().map(|x| x.to_string()).collect());
+            async move {
+                for x in &stmts {
+                    let _ = st.run_query("k".into(), x.clone(), Some(500), Some(tab.clone())).await;
+                }
+            }
+        };
+        for (i, stmts) in clean.into_iter().enumerate() {
+            let tab = format!("c{i}");
+            before(&tab, stmts).await;
+            let (id, _) = run_in(&st, kind, "kr_ss", &tab, &[big]).await;
+            assert_eq!(st.count_rows(tab.clone(), None, Some(id)).await.map_err(|e| e.to_string()), Ok(1000), "{stmts:?}");
+        }
+        // The transaction mode switched both ways, and Submits in Auto mode and in a transaction
+        st.set_tx_mode("k".into(), "m".into(), true).await.unwrap();
+        st.submit_edits("k".into(), Some("m".into()), vec!["update kr_ss.t set flag = 1 where n = 1".into()]).await.unwrap();
+        st.commit_tx("m".into()).await.unwrap();
+        st.set_tx_mode("k".into(), "m".into(), false).await.unwrap();
+        st.submit_edits("k".into(), Some("m".into()), vec!["update kr_ss.t set flag = 0 where n = 1".into()]).await.unwrap();
+        let (id, _) = run_in(&st, kind, "kr_ss", "m", &[big]).await;
+        assert_eq!(st.count_rows("m".into(), None, Some(id)).await.map_err(|e| e.to_string()), Ok(1000), "mode switches and Submits");
+        for (i, (stmts, what)) in set.into_iter().enumerate() {
+            let tab = format!("s{i}");
+            before(&tab, stmts).await;
+            let (id, _) = run_in(&st, kind, "kr_ss", &tab, &[big]).await;
+            let e = st.count_rows(tab.clone(), None, Some(id)).await.unwrap_err().to_string();
+            assert_eq!(e, format!("Couldn't count the rows: this console's session has a setting a new connection doesn't (it ran {what}). Run it in a new console to count its rows"), "{stmts:?}");
+            // Its own cursor in the console reads on as before
+            let e = st.fetch_more(tab.clone(), Some(id), Some(500)).await;
+            assert!(e.is_ok(), "its own cursor still reads: {e:?}");
+        }
+        st.save_connection(cfg, None, None).await.unwrap();
+        drop_db(&st, kind, "kr_ss").await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn what_leaves_the_session_with_a_setting_pg() {
+        what_leaves_the_session_with_a_setting(crate::store::DbKind::Postgres).await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn what_leaves_the_session_with_a_setting_mysql() {
+        what_leaves_the_session_with_a_setting(crate::store::DbKind::Mysql).await;
+    }
+
+    /// The maintainer's sequence on a Production console (Manual mode): BEGIN, a big read, COMMIT, a change committed, then Manual →
+    /// Auto and a plain big read: it is counted and loads more. Before, the change left the session marked for good
+    async fn production_console_counts_after_a_transaction(kind: crate::store::DbKind) {
+        let Some((st, _dir, cfg)) = fixture(kind, "kr_seq", &[]).await else { return };
+        st.save_connection(ConnectionConfig { options: store::ConnOptions { confirm_changes: true, ..cfg.options.clone() }, ..cfg.clone() }, None, None).await.unwrap();
+        st.set_tx_mode("k".into(), "p".into(), true).await.unwrap();
+        let big = "with b as materialized (\n  -- 행; 전부\n  select n from t\n)\nselect n from b order by n";
+        let big = if kind == crate::store::DbKind::Mysql { "select n -- 행; 전부\nfrom t order by n" } else { big };
+        run_in(&st, kind, "kr_seq", "p", &["begin", big, "commit", "update t set flag = 1 where n = 1", "commit"]).await;
+        st.set_tx_mode("k".into(), "p".into(), false).await.unwrap();
+        let (id, _) = run_in(&st, kind, "kr_seq", "p", &[big]).await;
+        assert_eq!(st.count_rows("p".into(), None, Some(id)).await.map_err(|e| e.to_string()), Ok(1000));
+        let r = st.fetch_more("p".into(), Some(id), Some(500)).await.unwrap();
+        assert_eq!(r.rows.len(), 500);
+        st.save_connection(cfg, None, None).await.unwrap();
+        drop_db(&st, kind, "kr_seq").await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn production_console_counts_after_a_transaction_pg() {
+        production_console_counts_after_a_transaction(crate::store::DbKind::Postgres).await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn production_console_counts_after_a_transaction_mysql() {
+        production_console_counts_after_a_transaction(crate::store::DbKind::Mysql).await;
     }
 }
