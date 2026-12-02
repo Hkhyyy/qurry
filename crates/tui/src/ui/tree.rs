@@ -55,7 +55,7 @@ pub(super) fn draw_tree(f: &mut Frame, app: &mut App, area: Rect) {
         };
         // A load's error: its one line (#240), i opens the rest
         let label = match (&n.kind, n.label.strip_prefix("⚠ ")) {
-            (NodeKind::Info, Some(e)) => format!("⚠ {}", qurry_shared::error_text::error_view(e, None).summary),
+            (NodeKind::Info, Some(e)) => format!("⚠ {}", qurry_shared::error_text::one_line(&qurry_shared::error_text::error_view(e, None))),
             _ => n.label.clone(),
         };
         let mut row = Row::new(label)

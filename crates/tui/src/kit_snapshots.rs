@@ -264,7 +264,7 @@ fn screens(h: &mut Harness, scenes: &mut Vec<Value>) {
     scenes.push(app_scene(h, "Grid: loading more, NO_COLOR", "NO_COLOR=1: the same bar and words", 120, 26));
     h.app.color = crate::theme::ColorMode::TrueColor;
     // Loading more failed (#157): the reason wraps on the grid's last lines with the key that runs the result's statement again
-    let why = "Couldn't load more rows (F5 in the grid runs it again): The data source reconnected since this result was read (settings saved, disconnected, idle or connection lost), and the console's old session had a setting a new connection doesn't (it ran SET). Run the query again to load more rows.";
+    let why = "Couldn't load more rows (F5 in the grid runs it again): the data source reconnected and the old session had a setting (it ran SET). Run the query again to load more rows. A new connection doesn't have it.";
     if let Some(g) = h.app.grid_mut() {
         (g.loading_more, g.more_error) = (false, Some(why.into()));
     }
@@ -274,7 +274,7 @@ fn screens(h: &mut Harness, scenes: &mut Vec<Value>) {
     (h.app.focus, h.app.status) = (crate::app::Focus::Editor, status);
     // An earlier result of a run that can't load more (#239): the statement that ended its cursor says why at once, and the title
     // has no count key (the same reason holds for counting)
-    let why = "Couldn't load more rows (F5 in the grid runs it again): Its cursor ended when the next statement ran (COMMIT), and it was read in a transaction in which something had changed, which another connection doesn't see. Run it again on its own to load more rows.";
+    let why = "Couldn't load more rows (F5 in the grid runs it again): it was read in a transaction that changed data. Run it again on its own to load more rows. Its cursor ended when the next statement ran (COMMIT). Another connection doesn't see that transaction's changes.";
     if let Some(g) = h.app.grid_mut() {
         (g.result.truncated, g.more_session, g.more_error) = (true, Some("count".into()), Some(why.into()));
     }

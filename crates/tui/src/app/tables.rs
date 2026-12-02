@@ -484,7 +484,7 @@ impl App {
                     (Err(e), Some(s)) => s.fix(&st, target, e, filled).await,
                     _ => None,
                 };
-                (r.map_err(|e| match fix { Some(f) => format!("{e}\n\n{}\n{}", f.text, f.sql), None => e }), in_tx)
+                (r.map_err(|e| match fix { Some(f) => qurry_shared::error_text::append(&e, &format!("\n\n{}\n{}", f.text, f.sql)), None => e }), in_tx)
             },
             move |a, (r, in_tx)| {
                 if let Some(TabKind::Console(c)) = a.tab_mut(id).map(|t| &mut t.kind) {
@@ -511,7 +511,8 @@ impl App {
                             a.notice("Submitted, with a warning".into(), w);
                         }
                     }
-                    Err(e) => a.notice("Submit failed".into(), e),
+                    // The whole text, the database's fields read (#240)
+                    Err(e) => a.notice("Submit failed".into(), qurry_shared::error_text::error_view(&e, None).details),
                 }
             },
         );

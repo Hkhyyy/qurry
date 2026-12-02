@@ -782,7 +782,7 @@ impl App {
                             // A failed COMMIT gets a notice to acknowledge, as in the GUI (not saved, or outcome unknown). A slow one
                             // can return while another popup is open: the notice goes over it
                             if commit {
-                                a.notice(qurry_core::audit::commit_failed_title(&e).into(), e.clone());
+                                a.notice(qurry_core::audit::commit_failed_title(&e).into(), qurry_shared::error_text::error_view(&e, None).details);
                             }
                             a.status = e;
                             a.sync_tx(id);

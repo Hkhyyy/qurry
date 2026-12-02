@@ -55,18 +55,21 @@ async fn a_failed_load_more_is_one_line_and_its_details_have_the_statement() {
     let mut h = Harness::new().await;
     h.console_tab();
     let res = qurry_core::db::QueryResult { columns: vec![qurry_core::db::ColumnInfo { name: "id".into(), type_name: "INT8".into() }], rows: (0..5).map(|i| vec![serde_json::json!(i)]).collect(), rows_affected: 0, truncated: true, elapsed_ms: 1, has_result_set: true, in_transaction: false, warning: None, editable: None, notices: vec![], cut: vec![], paging: Default::default() };
-    let why = qurry_shared::errors::more_rows_failed("The data source reconnected since this result was read (settings saved, disconnected, idle or connection lost), so a new connection wouldn't match. Run the query again to load more rows.");
+    let why = qurry_shared::errors::more_rows_failed("the data source reconnected and it was read in a transaction. Run the query again to load more rows. The transaction (Manual mode or BEGIN) ended with the old connection, so the next rows might not line up.");
     if let TabKind::Console(c) = &mut h.app.tabs[h.app.active].kind {
         let mut g = crate::grid::Grid::new(res);
         g.more_error = Some(why);
         c.results.ran(0, Some(0), None, "select id from t".into(), "select id from t".into(), "t".into(), g);
     }
     h.app.focus = Focus::Grid;
+    // The reason in the line (#240 review), cut with … at 80 columns; at 160 what to do follows it, dimmer
     let s = h.screen(80, 24);
-    assert!(s.lines().any(|l| l.contains("✗ Couldn't load more rows  i details")), "{s}");
+    assert!(s.lines().any(|l| l.contains("✗ Couldn't load more rows: the data") && l.contains("…  i details")), "{s}");
+    let s = h.screen(160, 24);
+    assert!(s.contains("✗ Couldn't load more rows: the data source reconnected and it was read in a transaction. Run the query again to load more rows.  i details"), "{s}");
     h.key("i");
     let text = details(&h).expect("Error Details");
-    assert!(text.starts_with("Couldn't load more rows\n\nThe data source reconnected") && text.ends_with("Statement:\nselect id from t"), "{text}");
+    assert!(text.starts_with("Couldn't load more rows: the data source reconnected and it was read in a transaction.\n\nRun the query again") && text.ends_with("Statement:\nselect id from t"), "{text}");
 }
 
 #[tokio::test]
@@ -79,7 +82,7 @@ async fn a_tree_load_error_is_one_line_and_i_opens_it() {
     h.app.tree.sel = h.app.tree.visible().iter().position(|(_, n)| n.key == "c|info").unwrap();
     let s = h.screen(120, 24);
     // Its first sentence only, cut at the explorer's edge; the rest is behind i
-    assert!(s.contains("⚠ The server didn't set") && !s.contains("If it's an old server"), "{s}");
+    assert!(s.contains("⚠ The server didn't set") && !s.contains("It may be an old server"), "{s}");
     h.key("i");
-    assert!(details(&h).is_some_and(|t| t.contains("If it's an old server")), "{:?}", h.app.popup.is_some());
+    assert!(details(&h).is_some_and(|t| t.contains("It may be an old server")), "{:?}", h.app.popup.is_some());
 }
