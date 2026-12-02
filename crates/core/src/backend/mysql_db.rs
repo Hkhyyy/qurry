@@ -513,18 +513,26 @@ impl MySession {
         }
         // What the transaction it may open changes, and what one open changed before a read (tx_wrote): a round trip only where
         // a transaction can begin (Manual mode, BEGIN) and for a read in one
+        // A connection the server closed meanwhile (an idle transaction's wait_timeout: 4031) answers that round trip with the
+        // server's reason: it is the statement's own error then, as if the statement had read it
         let lead = strip_comments_lead(sql);
+        let mut counted = Ok(());
         if !self.in_tx && (self.manual || is_begin(&lead) || lead.starts_with("start transaction")) {
-            self.rows_at_begin = self.changed_rows().await;
+            counted = self.changed_rows().await.map(|n| self.rows_at_begin = n);
         }
-        self.rows_before = match self.in_tx && is_select_like(sql) {
-            true => self.changed_rows().await,
-            false => None,
-        };
+        if counted.is_ok() {
+            self.rows_before = None;
+            if self.in_tx && is_select_like(sql) {
+                counted = self.changed_rows().await.map(|n| self.rows_before = n);
+            }
+        }
         self.plan_page(None);
-        let r = match self.first_page(sql, limit).await {
-            Some(r) => r,
-            None => run_on(&mut self.conn, sql, limit).await,
+        let r = match counted {
+            Err(e) => Err(e),
+            Ok(()) => match self.first_page(sql, limit).await {
+                Some(r) => r,
+                None => run_on(&mut self.conn, sql, limit).await,
+            },
         };
         let mut r = match r {
             Ok(r) => r,
@@ -679,9 +687,16 @@ impl MySession {
     }
 
     /// Handler_update + Handler_delete of the session (SHOW SESSION STATUS): rows it updated or deleted so far
-    async fn changed_rows(&mut self) -> Option<i64> {
-        let rows = sqlx::query("SHOW SESSION STATUS WHERE Variable_name IN ('Handler_update', 'Handler_delete')").fetch_all(&mut *self.conn).await.ok()?;
-        rows.iter().map(|r| r.try_get::<String, _>(1).ok().and_then(|v| v.parse::<i64>().ok())).sum()
+    /// None: the server can't say (the write check then falls back to innodb_trx). Err: the connection is gone (app::is_conn_lost,
+    /// such as the server's 4031 for an idle transaction), which the caller gives as the statement's error
+    async fn changed_rows(&mut self) -> AppResult<Option<i64>> {
+        match sqlx::query("SHOW SESSION STATUS WHERE Variable_name IN ('Handler_update', 'Handler_delete')").fetch_all(&mut *self.conn).await {
+            Ok(rows) => Ok(rows.iter().map(|r| r.try_get::<String, _>(1).ok().and_then(|v| v.parse::<i64>().ok())).sum()),
+            Err(e) => {
+                let e = AppError::Db(e);
+                if crate::app::is_conn_lost(&e) { Err(e) } else { Ok(None) }
+            }
+        }
     }
 
     /// Open `m` on this new session after the rows its old session read, in the database it ran in (Session::reopen), with long
