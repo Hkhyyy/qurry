@@ -113,12 +113,14 @@ pub struct ExportPrefs {
     pub format: Format,
     pub clipboard: bool,
     pub open_after: bool,
+    /// The folder of the last file ("~/…" for one under the home folder)
+    pub dir: String,
     pub formats: BTreeMap<Format, ExportOptions>,
 }
 
 impl Default for ExportPrefs {
     fn default() -> Self {
-        ExportPrefs { format: Format::Csv, clipboard: false, open_after: true, formats: BTreeMap::new() }
+        ExportPrefs { format: Format::Csv, clipboard: false, open_after: true, dir: "~/Downloads".into(), formats: BTreeMap::new() }
     }
 }
 
@@ -126,11 +128,38 @@ impl ExportPrefs {
     pub fn options(&self, f: Format) -> ExportOptions {
         self.formats.get(&f).cloned().unwrap_or_else(|| ExportOptions::for_format(f))
     }
+
+    /// The file to write `name` to in the remembered folder, with the format's extension
+    pub fn file(&self, name: &str, f: Format) -> String {
+        format!("{}/{name}.{}", self.dir.trim_end_matches('/'), f.ext())
+    }
+}
+
+/// "~/x" → under the home folder; anything else as typed
+pub fn expand_path(p: &str) -> std::path::PathBuf {
+    match (p.trim().strip_prefix("~/"), dirs::home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => p.trim().into(),
+    }
+}
+
+/// The folder of a file as the prefs keep it: "~/…" under the home folder
+pub fn dir_of(path: &str) -> String {
+    let dir = std::path::Path::new(path.trim()).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+    match dirs::home_dir().map(|h| h.to_string_lossy().into_owned()) {
+        Some(h) if dir.starts_with(&h) && !h.is_empty() => format!("~{}", &dir[h.len()..]),
+        _ => dir,
+    }
 }
 
 impl crate::store::Store {
+    /// What was saved, every format's options filled in (its defaults until it was used)
     pub fn export_prefs(&self) -> ExportPrefs {
-        self.settings().remove("export").and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
+        let mut p: ExportPrefs = self.settings().remove("export").and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+        for f in Format::ALL {
+            p.formats.entry(f).or_insert_with(|| ExportOptions::for_format(f));
+        }
+        p
     }
 
     /// Saves them without the table and sheet names, which belong to the one export

@@ -205,7 +205,8 @@ fn xlsx_preview_cells_say_their_type() {
 fn prefs_keep_each_format_and_drop_source_names() {
     let dir = tempfile::tempdir().unwrap();
     let store = crate::store::Store::new(dir.path().join("cfg"));
-    assert_eq!(store.export_prefs(), ExportPrefs::default());
+    let first = store.export_prefs();
+    assert_eq!((first.format, first.open_after, first.formats.len()), (Format::Csv, true, Format::ALL.len()));
     let mut p = ExportPrefs { format: Format::Xlsx, clipboard: false, open_after: false, ..Default::default() };
     p.formats.insert(Format::Csv, ExportOptions { leading_zeros: true, table: "x".into(), ..opts(Format::Csv) });
     p.formats.insert(Format::Xlsx, ExportOptions { sheet: "people".into(), header: false, ..opts(Format::Xlsx) });
@@ -286,4 +287,16 @@ async fn mysql_export_all_loaded_and_selection() {
     let digits = "(select 0 d union all select 1 union all select 2 union all select 3 union all select 4 union all select 5 union all select 6 union all select 7 union all select 8 union all select 9)";
     sql(&format!("insert into ex_customer select n, concat('010', lpad(n, 8, '0')), lpad(n, 5, '0'), '2024-03-15' from (select a.d + b.d * 10 + c.d * 100 + e.d * 1000 + 1 n from {digits} a, {digits} b, {digits} c, {digits} e) t where n <= 2000")).await.unwrap();
     all_loaded_selection(&st, "m", &dir).await;
+}
+
+#[test]
+fn file_paths_in_the_remembered_folder() {
+    let p = ExportPrefs::default();
+    assert_eq!(p.file("customer", Format::Xlsx), "~/Downloads/customer.xlsx");
+    let home = dirs::home_dir().unwrap();
+    assert_eq!(expand_path("~/Downloads/a.csv"), home.join("Downloads/a.csv"));
+    assert_eq!(expand_path("/tmp/a.csv"), std::path::PathBuf::from("/tmp/a.csv"));
+    assert_eq!(dir_of(&home.join("Documents/x.csv").to_string_lossy()), "~/Documents");
+    assert_eq!(dir_of("~/Desktop/x.csv"), "~/Desktop");
+    assert_eq!(dir_of("/tmp/x.csv"), "/tmp");
 }
