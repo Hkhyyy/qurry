@@ -4,7 +4,7 @@ use crate::app::AppState;
 use crate::commands::{report_progress, save_dialog};
 use crate::error::AppResult;
 use qurry_core::db::{ColumnInfo, QueryResult};
-use qurry_core::export::{expand_path, ExportOptions, ExportPreview, ExportPrefs, ExportSpec};
+use qurry_core::export::{checked_path, ExportOptions, ExportPreview, ExportPrefs, ExportSpec};
 use qurry_core::transfer::{Dest, Format};
 use serde_json::Value;
 use tauri::State;
@@ -46,8 +46,10 @@ pub async fn export_data(
     open: bool,
     job: String,
 ) -> AppResult<ExportDone> {
+    // The webview's path goes through the core's check (a full path, the format's extension, not a link), so a page can't write or
+    // open ~/.zshrc or a LaunchAgent; only that file is opened afterwards
     let dest = match &path {
-        Some(p) => Dest::File(expand_path(p)),
+        Some(p) => Dest::File(checked_path(p, format)?),
         None => Dest::Clipboard,
     };
     let path = match &dest {
@@ -99,8 +101,8 @@ pub fn pick_export_path(app: tauri::AppHandle, path: String, format: Format) -> 
     save_dialog(&app, &name, format.label(), &[format.ext()])
 }
 
-/// Whether a file is already there (the dialog asks before replacing it)
+/// Whether the file the export would write is already there (the dialog asks before replacing it); a path the export refuses says why
 #[tauri::command]
-pub fn export_path_exists(path: String) -> bool {
-    expand_path(&path).exists()
+pub fn export_path_exists(path: String, format: Format) -> AppResult<bool> {
+    Ok(checked_path(&path, format)?.exists())
 }

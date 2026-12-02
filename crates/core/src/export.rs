@@ -143,13 +143,43 @@ pub fn expand_path(p: &str) -> std::path::PathBuf {
     }
 }
 
-/// The folder of a file as the prefs keep it: "~/…" under the home folder
-pub fn dir_of(path: &str) -> String {
-    let dir = std::path::Path::new(path.trim()).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
-    match dirs::home_dir().map(|h| h.to_string_lossy().into_owned()) {
+/// The folder of a file as the prefs keep it ("~/…" under the home folder); None when the path names no folder (keep the last one)
+pub fn dir_of(path: &str) -> Option<String> {
+    let dir = std::path::Path::new(path.trim()).parent().map(|d| d.to_string_lossy().into_owned()).filter(|d| !d.is_empty())?;
+    Some(match dirs::home_dir().map(|h| h.to_string_lossy().into_owned()) {
         Some(h) if dir.starts_with(&h) && !h.is_empty() => format!("~{}", &dir[h.len()..]),
         _ => dir,
+    })
+}
+
+/// The file an export may write, from what was typed (the GUI's webview or the TUI's form): a full path or ~/…, ending in the
+/// format's extension (added when it doesn't), and not a symbolic link (it would write wherever the link points)
+pub fn checked_path(p: &str, f: Format) -> AppResult<std::path::PathBuf> {
+    let t = p.trim();
+    if !(t.starts_with('/') || t.starts_with("~/")) {
+        return Err(AppError::Msg("Type a full path or ~/…".into()));
     }
+    let mut path = expand_path(t);
+    if path.file_name().is_none() || t.ends_with('/') {
+        return Err(AppError::Msg("Type the file's name after the folder".into()));
+    }
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case(f.ext())) {
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(format!(".{}", f.ext()));
+        path.set_file_name(name);
+    }
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(AppError::Msg(format!("{} is a link; choose the file itself", path.display())));
+    }
+    Ok(path)
+}
+
+/// Where a file export writes until it ends: next to the file, renamed over it on success, so a failure or a cancel leaves a file
+/// that was there as it was
+pub fn partial(p: &std::path::Path) -> std::path::PathBuf {
+    let mut name = p.file_name().unwrap_or_default().to_os_string();
+    name.push(".qurry-partial");
+    p.with_file_name(name)
 }
 
 impl crate::store::Store {
@@ -183,7 +213,9 @@ pub struct Encoder {
     pub kind: DbKind,
     pub table: String,
     pub opts: ExportOptions,
-    cols: Vec<String>,
+    cols: Vec<ColumnInfo>,
+    /// JSON keys: the column names, a repeated one suffixed _2, _3 …
+    keys: Vec<String>,
     rows: u64,
     /// Rows in the open multi-row INSERT
     in_stmt: u32,
@@ -191,7 +223,7 @@ pub struct Encoder {
 
 impl Encoder {
     pub fn new(format: Format, kind: DbKind, table: impl Into<String>) -> Self {
-        Encoder { format, kind, table: table.into(), opts: ExportOptions::for_format(format), cols: vec![], rows: 0, in_stmt: 0 }
+        Encoder { format, kind, table: table.into(), opts: ExportOptions::for_format(format), cols: vec![], keys: vec![], rows: 0, in_stmt: 0 }
     }
 
     /// With these options (their table, when set, is the SQL INSERT target as written)
@@ -203,18 +235,20 @@ impl Encoder {
         self
     }
 
-    pub fn header(&mut self, cols: &[String]) -> String {
+    /// The columns, with their database types (SQL INSERT writes binary values by them)
+    pub fn header(&mut self, cols: &[ColumnInfo]) -> String {
         self.cols = cols.to_vec();
+        self.keys = unique_keys(cols.iter().map(|c| c.name.as_str()));
         match self.format {
             Format::Csv | Format::Tsv | Format::Xlsx if !self.opts.header => String::new(),
             Format::Csv | Format::Tsv | Format::Xlsx => {
-                let cells: Vec<String> = cols.iter().map(|c| self.quoted(c, true)).collect();
+                let cells: Vec<String> = cols.iter().map(|c| self.quoted(&c.name, true)).collect();
                 self.line(cells)
             }
             Format::Json => "[".into(),
             Format::Sql => String::new(),
             Format::Markdown => {
-                let names: Vec<String> = cols.iter().map(|c| md_cell(c)).collect();
+                let names: Vec<String> = cols.iter().map(|c| md_cell(&c.name)).collect();
                 format!("| {} |\n|{}\n", names.join(" | "), " --- |".repeat(cols.len()))
             }
         }
@@ -267,13 +301,15 @@ impl Encoder {
             Value::Number(_) | Value::Bool(_) => self.quoted(&v.to_string(), false),
             // Written as it is, not quoted again: Excel reads ="…" as a formula giving the text
             Value::String(s) if self.opts.leading_zeros && leading_zero(s) => format!("=\"{s}\""),
+            // For Excel, text Excel would run as a formula (=, +, -, @, a tab or CR first) starts with ' so it stays text
+            Value::String(s) if self.opts.leading_zeros && s.starts_with(['=', '+', '-', '@', '\t', '\r']) => self.quoted(&format!("'{s}"), true),
             other => self.quoted(&crate::db::cell_text(other), true),
         }
     }
 
     /// One object in column order: on one line, or indented one key per line (pretty)
     fn json_object(&self, vals: &[Value]) -> String {
-        let pairs = self.cols.iter().zip(vals).map(|(c, v)| (Value::String(c.clone()).to_string(), v.to_string()));
+        let pairs = self.keys.iter().zip(vals).map(|(c, v)| (Value::String(c.clone()).to_string(), v.to_string()));
         if self.opts.pretty {
             let body: Vec<String> = pairs.map(|(k, v)| format!("    {k}: {v}")).collect();
             if body.is_empty() { "  {}".into() } else { format!("  {{\n{}\n  }}", body.join(",\n")) }
@@ -284,8 +320,9 @@ impl Encoder {
     }
 
     fn insert(&mut self, vals: &[Value]) -> String {
-        let cols: Vec<String> = self.cols.iter().map(|c| crate::sql::quote_ident(self.kind, c)).collect();
-        let tuple = format!("({})", vals.iter().map(|v| sql_literal(self.kind, v)).collect::<Vec<_>>().join(", "));
+        let cols: Vec<String> = self.cols.iter().map(|c| crate::sql::quote_ident(self.kind, &c.name)).collect();
+        let ty = |i: usize| self.cols.get(i).map_or("", |c| c.type_name.as_str());
+        let tuple = format!("({})", vals.iter().enumerate().map(|(i, v)| sql_value(self.kind, ty(i), v)).collect::<Vec<_>>().join(", "));
         let head = format!("INSERT INTO {} ({}) VALUES", self.table, cols.join(", "));
         if !self.opts.multi_row {
             return format!("{head} {tuple};\n");
@@ -303,6 +340,38 @@ impl Encoder {
 /// Digits only, starting with 0 and more than one: a phone number or zip code that Excel would read as a number
 pub fn leading_zero(s: &str) -> bool {
     s.len() > 1 && s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Column names as JSON keys: a name the result repeats gets _2, _3 … (id, id_2), so no key is lost
+fn unique_keys<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    names
+        .map(|n| {
+            let mut k = n.to_string();
+            let mut i = 2;
+            while !seen.insert(k.clone()) {
+                k = format!("{n}_{i}");
+                i += 1;
+            }
+            k
+        })
+        .collect()
+}
+
+/// A value of an INSERT by its column's type: binary as binary (PostgreSQL bytea '\x…'::bytea, MySQL BLOB / BINARY 0x…, '' when
+/// empty), so it isn't written as the text "0x…"; the rest as sql_literal
+fn sql_value(kind: DbKind, ty: &str, v: &Value) -> String {
+    let ty = ty.to_ascii_uppercase();
+    if let Value::String(s) = v
+        && let Some(hex) = s.strip_prefix("0x").filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        match kind {
+            DbKind::Postgres if ty == "BYTEA" => return format!("'\\x{}'::bytea", hex.to_ascii_lowercase()),
+            DbKind::Mysql if ty.contains("BLOB") || ty.contains("BINARY") => return if hex.is_empty() { "''".into() } else { format!("0x{}", hex.to_ascii_uppercase()) },
+            _ => {}
+        }
+    }
+    sql_literal(kind, v)
 }
 
 /// SQL value: NULL · numbers · TRUE/FALSE as is, the rest quoted (MySQL also escapes backslashes)
@@ -342,8 +411,7 @@ pub fn preview(format: Format, opts: &ExportOptions, kind: DbKind, cols: &[Colum
         return ExportPreview { text: None, sheet: Some(xlsx::preview(opts, cols, rows)) };
     }
     let mut enc = Encoder::new(format, kind, "result").with_options(opts.clone());
-    let names: Vec<String> = cols.iter().map(|c| c.name.clone()).collect();
-    let mut text = enc.header(&names);
+    let mut text = enc.header(cols);
     for r in rows {
         text += &enc.row(r);
     }
@@ -384,6 +452,8 @@ pub struct Exporter {
     /// Bytes that may be written to the file (MCP export). None = no limit
     max_bytes: Option<u64>,
     written: u64,
+    /// The file, written as partial(target) until finish renames it
+    target: Option<std::path::PathBuf>,
 }
 
 /// Finished export: row count and text (for the clipboard)
@@ -395,10 +465,10 @@ pub struct Exported {
 impl Exporter {
     pub async fn create(enc: Encoder, dest: &Dest, job: Arc<Job>) -> AppResult<Self> {
         let out = match dest {
-            Dest::File(p) if enc.format == Format::Xlsx => Out::Xlsx(Box::new(xlsx::Sheets::new(p.clone(), &enc.opts)?)),
+            Dest::File(p) if enc.format == Format::Xlsx => Out::Xlsx(Box::new(xlsx::Sheets::new(partial(p), &enc.opts)?)),
             Dest::Clipboard if enc.format == Format::Xlsx => return Err(xlsx_to_clipboard()),
             Dest::File(p) => {
-                let mut f = tokio::io::BufWriter::new(tokio::fs::File::create(p).await?);
+                let mut f = tokio::io::BufWriter::new(tokio::fs::File::create(partial(p)).await?);
                 if enc.opts.bom && matches!(enc.format, Format::Csv | Format::Tsv) {
                     tokio::io::AsyncWriteExt::write_all(&mut f, "\u{FEFF}".as_bytes()).await?;
                 }
@@ -406,7 +476,11 @@ impl Exporter {
             }
             Dest::Clipboard => Out::Mem(vec![]),
         };
-        Ok(Exporter { enc, out, job, header: false, max_bytes: None, written: 0 })
+        let target = match dest {
+            Dest::File(p) => Some(p.clone()),
+            Dest::Clipboard => None,
+        };
+        Ok(Exporter { enc, out, job, header: false, max_bytes: None, written: 0, target })
     }
 
     /// To a CSV file (MCP · old API)
@@ -448,8 +522,7 @@ impl Exporter {
         if let Out::Xlsx(x) = &mut self.out {
             return x.header(cols);
         }
-        let names: Vec<String> = cols.iter().map(|c| c.name.clone()).collect();
-        let s = self.enc.header(&names);
+        let s = self.enc.header(cols);
         self.write(s).await
     }
 
@@ -482,6 +555,9 @@ impl Exporter {
                 None
             }
         };
+        if let Some(p) = &self.target {
+            tokio::fs::rename(partial(p), p).await?;
+        }
         Ok(Exported { rows, text })
     }
 }
@@ -527,7 +603,7 @@ impl crate::app::AppState {
         .await;
         self.end_job(&job_id);
         if let (Err(_), Dest::File(p)) = (&r, &spec.dest) {
-            let _ = std::fs::remove_file(p);
+            let _ = std::fs::remove_file(partial(p));
         }
         r
     }

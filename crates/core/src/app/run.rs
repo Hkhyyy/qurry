@@ -58,6 +58,7 @@ impl AppState {
             Err(e) => Err(e),
         };
         if r.is_err() {
+            let _ = std::fs::remove_file(crate::export::partial(&path));
             let _ = std::fs::remove_file(&path);
         }
         r

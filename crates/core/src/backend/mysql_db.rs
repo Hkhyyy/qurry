@@ -179,7 +179,12 @@ pub async fn export_on(conn: &mut sqlx::MySqlConnection, sql: &str, out: &mut cr
         if !out.has_header() {
             out.header(&columns_of(&row)).await?;
         }
-        let vals: Vec<serde_json::Value> = (0..row.len()).map(|i| value(&row, i, prepared)).collect();
+        // A BLOB or BINARY whole (the grid shows its first 64 bytes), so SQL INSERT writes it back
+        let whole = |i: usize| {
+            let ty = row.columns()[i].type_info().name().to_ascii_uppercase();
+            (ty.contains("BLOB") || ty.contains("BINARY")).then(|| row.try_get_unchecked::<Option<&[u8]>, _>(i).ok().flatten().map_or(serde_json::Value::Null, |b| crate::db::hex_value(b).into()))
+        };
+        let vals: Vec<serde_json::Value> = (0..row.len()).map(|i| whole(i).unwrap_or_else(|| value(&row, i, prepared))).collect();
         out.row(&vals).await?;
     }
     Ok(())

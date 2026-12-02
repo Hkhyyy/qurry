@@ -296,7 +296,164 @@ fn file_paths_in_the_remembered_folder() {
     let home = dirs::home_dir().unwrap();
     assert_eq!(expand_path("~/Downloads/a.csv"), home.join("Downloads/a.csv"));
     assert_eq!(expand_path("/tmp/a.csv"), std::path::PathBuf::from("/tmp/a.csv"));
-    assert_eq!(dir_of(&home.join("Documents/x.csv").to_string_lossy()), "~/Documents");
-    assert_eq!(dir_of("~/Desktop/x.csv"), "~/Desktop");
-    assert_eq!(dir_of("/tmp/x.csv"), "/tmp");
+    assert_eq!(dir_of(&home.join("Documents/x.csv").to_string_lossy()).as_deref(), Some("~/Documents"));
+    assert_eq!(dir_of("~/Desktop/x.csv").as_deref(), Some("~/Desktop"));
+    assert_eq!(dir_of("/tmp/x.csv").as_deref(), Some("/tmp"));
+    assert_eq!(dir_of("report.csv"), None, "no folder: the last one stays");
+}
+
+#[test]
+fn leading_zeros_also_keeps_formulas_text() {
+    let cols: Vec<ColumnInfo> = vec!["memo".into()];
+    let rows = vec![vec![json!("=1+1")], vec![json!("+82 10")], vec![json!("-3")], vec![json!("@sum")], vec![json!("\tx")], vec![json!("a=b")]];
+    let o = ExportOptions { leading_zeros: true, header: false, ..opts(Format::Csv) };
+    let t = preview(Format::Csv, &o, DbKind::Postgres, &cols, &rows).text.unwrap();
+    assert_eq!(t, "'=1+1\n'+82 10\n'-3\n'@sum\n'\tx\na=b\n");
+    // Off: as they are
+    let t = preview(Format::Csv, &ExportOptions { header: false, ..opts(Format::Csv) }, DbKind::Postgres, &cols, &rows[..1]).text.unwrap();
+    assert_eq!(t, "=1+1\n");
+}
+
+#[test]
+fn json_keys_of_repeated_columns_are_suffixed() {
+    let cols: Vec<ColumnInfo> = vec!["id".into(), "id".into(), "id".into(), "id_2".into()];
+    let t = preview(Format::Json, &ExportOptions { pretty: false, ..opts(Format::Json) }, DbKind::Postgres, &cols, &[vec![json!(1), json!(2), json!(3), json!(4)]]).text.unwrap();
+    assert!(t.contains(r#"{"id":1,"id_2":2,"id_3":3,"id_2_2":4}"#), "{t}");
+    let v: Value = serde_json::from_str(&t).unwrap();
+    assert_eq!(v[0].as_object().unwrap().len(), 4);
+}
+
+#[test]
+fn binary_values_are_written_as_binary() {
+    let col = |n: &str, t: &str| ColumnInfo { name: n.into(), type_name: t.into() };
+    let row = vec![vec![json!("0x00FF275C"), json!("0x"), json!("0x00FF")]];
+    let pg = preview(Format::Sql, &opts(Format::Sql), DbKind::Postgres, &[col("b", "BYTEA"), col("e", "BYTEA"), col("t", "TEXT")], &row).text.unwrap();
+    assert!(pg.contains(r"VALUES ('\x00ff275c'::bytea, '\x'::bytea, '0x00FF');"), "{pg}");
+    let my = preview(Format::Sql, &opts(Format::Sql), DbKind::Mysql, &[col("b", "BLOB"), col("e", "VARBINARY"), col("t", "BINARY")], &row).text.unwrap();
+    assert!(my.contains("VALUES (0x00FF275C, '', 0x00FF);"), "{my}");
+}
+
+#[test]
+fn only_a_full_path_with_the_format_extension_and_not_a_link() {
+    let home = dirs::home_dir().unwrap();
+    assert_eq!(checked_path("~/Downloads/a.csv", Format::Csv).unwrap(), home.join("Downloads/a.csv"));
+    assert_eq!(checked_path("/tmp/a", Format::Xlsx).unwrap(), std::path::PathBuf::from("/tmp/a.xlsx"));
+    assert_eq!(checked_path("/tmp/.zshrc", Format::Csv).unwrap(), std::path::PathBuf::from("/tmp/.zshrc.csv"), "a dotfile gets the extension");
+    assert_eq!(checked_path("/tmp/a.CSV", Format::Csv).unwrap(), std::path::PathBuf::from("/tmp/a.CSV"));
+    assert_eq!(checked_path("/tmp/a.plist", Format::Json).unwrap(), std::path::PathBuf::from("/tmp/a.plist.json"));
+    for p in ["report.csv", "./a.csv", "../a.csv", "~a.csv", ""] {
+        assert_eq!(checked_path(p, Format::Csv).unwrap_err().to_string(), "Type a full path or ~/…", "{p}");
+    }
+    assert!(checked_path("/tmp/", Format::Csv).is_err());
+    let dir = tempfile::tempdir().unwrap();
+    let link = dir.path().join("l.csv");
+    std::os::unix::fs::symlink(dir.path().join("elsewhere.csv"), &link).unwrap();
+    assert!(checked_path(&link.to_string_lossy(), Format::Csv).unwrap_err().to_string().contains("is a link"));
+}
+
+#[tokio::test]
+async fn a_failed_export_leaves_the_file_that_was_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("c.csv");
+    std::fs::write(&p, "kept").unwrap();
+    let spec = ExportSpec::new(Format::Csv, Dest::File(p.clone()), None);
+    let job = Job::new();
+    let mut out = Exporter::create(spec.encoder(DbKind::Postgres), &spec.dest, job.clone()).await.unwrap();
+    out.header(&cols()).await.unwrap();
+    assert!(partial(&p).exists() && std::fs::read_to_string(&p).unwrap() == "kept", "written beside it");
+    job.cancel();
+    assert!(out.row(&rows()[0]).await.is_err());
+    drop(out);
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "kept");
+    // A finished one replaces it, and no partial file stays
+    export_to(Format::Csv, opts(Format::Csv), Dest::File(p.clone()), None, &rows()).await;
+    assert!(std::fs::read_to_string(&p).unwrap().contains("01012341234") && !partial(&p).exists());
+}
+
+#[tokio::test]
+async fn xlsx_a_time_excel_cant_take_is_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("t.xlsx");
+    let col = ColumnInfo { name: "at".into(), type_name: "TIMESTAMP".into() };
+    let spec = ExportSpec::new(Format::Xlsx, Dest::File(p.clone()), None);
+    let mut out = Exporter::create(spec.encoder(DbKind::Postgres), &spec.dest, Job::new()).await.unwrap();
+    out.header(std::slice::from_ref(&col)).await.unwrap();
+    out.row(&[json!("2024-03-15 25:61:00")]).await.unwrap();
+    out.row(&[json!("2024-03-15 12:00:00")]).await.unwrap();
+    out.finish().await.unwrap();
+    let r = &sheets(&p)[0].1;
+    assert_eq!(r.get((1, 0)), Some(&Data::String("2024-03-15 25:61:00".into())));
+    assert!(matches!(r.get((2, 0)), Some(Data::DateTime(_))));
+}
+
+/// All rows runs the statement again: a change (here a DELETE … RETURNING the Production confirm let through) is refused before
+/// anything connects
+#[tokio::test]
+async fn all_rows_never_runs_a_change_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = crate::open_state(Some(dir.path().join("cfg"))).unwrap();
+    let cfg = serde_json::from_value(json!({ "id": "p", "name": "app_db", "kind": "postgres", "host": "127.0.0.1", "port": 1, "user": "app", "database": "shop" })).unwrap();
+    st.save_connection(cfg, None, None).await.unwrap();
+    for sql in ["delete from customer where id = 1 returning *", "update customer set zip = '0' returning *", "select * from customer for update"] {
+        let e = st.export("p".into(), sql.into(), ExportSpec::new(Format::Csv, Dest::Clipboard, None), "j".into()).await.err().unwrap();
+        assert_eq!(e.to_string(), qurry_shared::guard::RERUN_NOT_READ, "{sql}");
+    }
+}
+
+/// SQL INSERT of binary values runs back into an equal table (bytes past the grid's 64 too, an empty one, NULL), and All rows of a
+/// DELETE … RETURNING runs nothing
+async fn binary_round_trip(st: &crate::app::AppState, id: &str, kind: DbKind) {
+    let sql = |q: String| st.run_query(id.into(), q, None, None);
+    let q = "select id, b from ex_bin order by id";
+    let spec = ExportSpec { format: Format::Sql, options: ExportOptions { multi_row: true, ..opts(Format::Sql) }, dest: Dest::Clipboard, table: Some((String::new(), "ex_bin2".into())), name: "ex_bin".into() };
+    let text = st.export(id.into(), q.into(), spec, "bin".into()).await.unwrap().text.unwrap();
+    assert!(text.matches("INSERT INTO").count() == 1, "{text}");
+    sql(text.trim_end().trim_end_matches(';').to_string()).await.unwrap();
+    let same = match kind {
+        DbKind::Postgres => "select count(*) from ex_bin a join ex_bin2 b on b.id = a.id and b.b is not distinct from a.b",
+        _ => "select count(*) from ex_bin a join ex_bin2 b on b.id = a.id and b.b <=> a.b",
+    };
+    assert_eq!(sql(same.into()).await.unwrap().rows[0][0], json!(4));
+    let e = st.export(id.into(), "delete from ex_bin where id = 1".into(), ExportSpec::new(Format::Csv, Dest::Clipboard, None), "del".into()).await.err().unwrap();
+    assert_eq!(e.to_string(), qurry_shared::guard::RERUN_NOT_READ);
+    assert_eq!(sql("select count(*) from ex_bin".into()).await.unwrap().rows[0][0], json!(4), "nothing was deleted");
+    let _ = sql("drop table ex_bin, ex_bin2".into()).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn pg_binary_round_trip_and_no_rerun_of_a_change() {
+    let Some(crate::testenv::Server { mut cfg, password }) = crate::testenv::pg() else { return };
+    cfg.id = "p".into();
+    let dir = std::env::temp_dir().join(format!("qurry-export-{}", uuid::Uuid::new_v4()));
+    let st = crate::open_state(Some(dir.clone())).unwrap();
+    st.save_connection(cfg, password, None).await.unwrap();
+    let sql = |q: &str| st.run_query("p".into(), q.into(), None, None);
+    let _ = sql("drop table if exists ex_bin, ex_bin2").await;
+    sql("create table ex_bin (id int primary key, b bytea)").await.unwrap();
+    sql("create table ex_bin2 (like ex_bin)").await.unwrap();
+    sql("insert into ex_bin values (1, '\\x00ff275c'), (2, ''), (3, null), (4, decode(repeat('ab', 100), 'hex'))").await.unwrap();
+    // DELETE … RETURNING: refused before it runs
+    let e = st.export("p".into(), "delete from ex_bin returning *".into(), ExportSpec::new(Format::Csv, Dest::Clipboard, None), "d".into()).await.err().unwrap();
+    assert_eq!(e.to_string(), qurry_shared::guard::RERUN_NOT_READ);
+    binary_round_trip(&st, "p", DbKind::Postgres).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// MySQL (5.7 too)
+#[tokio::test]
+#[ignore]
+async fn mysql_binary_round_trip_and_no_rerun_of_a_change() {
+    let Some(crate::testenv::Server { mut cfg, password }) = crate::testenv::my() else { return };
+    cfg.id = "m".into();
+    let dir = std::env::temp_dir().join(format!("qurry-export-{}", uuid::Uuid::new_v4()));
+    let st = crate::open_state(Some(dir.clone())).unwrap();
+    st.save_connection(cfg, password, None).await.unwrap();
+    let sql = |q: &str| st.run_query("m".into(), q.into(), None, None);
+    let _ = sql("drop table if exists ex_bin, ex_bin2").await;
+    sql("create table ex_bin (id int primary key, b blob)").await.unwrap();
+    sql("create table ex_bin2 like ex_bin").await.unwrap();
+    sql("insert into ex_bin values (1, 0x00FF275C), (2, ''), (3, null), (4, unhex(repeat('AB', 100)))").await.unwrap();
+    binary_round_trip(&st, "m", DbKind::Mysql).await;
+    let _ = std::fs::remove_dir_all(dir);
 }

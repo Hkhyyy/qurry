@@ -189,8 +189,11 @@ impl Sheets {
                 Cell::Text(s) => ws.write_string(r, c, s).map(|_| ())?,
                 Cell::Number(f) => ws.write_number(r, c, f).map(|_| ())?,
                 Cell::Bool(b) => ws.write_boolean(r, c, b).map(|_| ())?,
-                Cell::Date(y, m, d, None) => ws.write_datetime_with_format(r, c, ExcelDateTime::from_ymd(y, m, d)?, &self.day).map(|_| ())?,
-                Cell::Date(y, m, d, Some((h, mi, s))) => ws.write_datetime_with_format(r, c, ExcelDateTime::from_ymd(y, m, d)?.and_hms(h, mi, s)?, &self.time).map(|_| ())?,
+                // A date or time Excel can't take (a second past 59, an hour past 23) is that value's text, not a failed export
+                Cell::Date(y, m, d, t) => match ExcelDateTime::from_ymd(y, m, d).and_then(|dt| t.map_or(Ok(dt.clone()), |(h, mi, s)| dt.and_hms(h, mi, s))) {
+                    Ok(dt) => ws.write_datetime_with_format(r, c, dt, if t.is_some() { &self.time } else { &self.day }).map(|_| ())?,
+                    Err(_) => ws.write_string(r, c, crate::db::cell_text(v)).map(|_| ())?,
+                },
             }
         }
         self.row += 1;

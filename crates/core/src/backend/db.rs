@@ -29,6 +29,13 @@ pub struct ColumnInfo {
     pub type_name: String,
 }
 
+/// A column known by its name only (its type unknown: values are written as they are)
+impl From<&str> for ColumnInfo {
+    fn from(name: &str) -> Self {
+        ColumnInfo { name: name.into(), type_name: String::new() }
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueryResult {
@@ -454,7 +461,7 @@ pub async fn export_pg_on(conn: &mut sqlx::PgConnection, pool: &PgPool, sql: &st
                 zone = pool_zone(pool).await.unwrap_or(Zone::UTC);
             }
         }
-        let vals: Vec<Value> = (0..row.len()).map(|i| pg_value(&row, i, &zone)).collect();
+        let vals: Vec<Value> = (0..row.len()).map(|i| export_value(&row, i, &zone)).collect();
         out.row(&vals).await?;
     }
     drop(stream);
@@ -465,6 +472,19 @@ pub async fn export_pg_on(conn: &mut sqlx::PgConnection, pool: &PgPool, sql: &st
         out.header(&cols).await?;
     }
     Ok(())
+}
+
+/// A value as an export writes it: pg_value, but a bytea whole (the grid shows its first 64 bytes), so SQL INSERT writes it back
+fn export_value(row: &PgRow, i: usize, zone: &Zone) -> Value {
+    if row.columns()[i].type_info().name() == "BYTEA" {
+        return row.try_get::<Option<Vec<u8>>, _>(i).ok().flatten().map_or(Value::Null, |b| Value::from(hex_value(&b)));
+    }
+    pg_value(row, i, zone)
+}
+
+/// Bytes as the grid writes them, whole: 0x and upper-case hex
+pub(crate) fn hex_value(b: &[u8]) -> String {
+    format!("0x{}", b.iter().map(|x| format!("{x:02X}")).collect::<String>())
 }
 
 pub(crate) fn cell_text(v: &Value) -> String {

@@ -1176,6 +1176,15 @@ pub fn locks_rows(sql: &str, kind: DbKind) -> bool {
     })
 }
 
+/// Export Data's All rows runs the result's statement again to the end: only a plain read may (#241), as a result is read again on
+/// reopen: no change, no side effect, no row lock
+pub fn reruns_as_read(sql: &str, kind: DbKind) -> bool {
+    is_read(sql, kind) && unsafe_statement(sql, kind).is_none() && !locks_rows(sql, kind)
+}
+
+/// Why All rows isn't offered (the GUI's ⓘ, the TUI's line, and core's refusal when it is asked anyway)
+pub const RERUN_NOT_READ: &str = "All rows would run it again, and it isn't a plain read. Export the loaded rows, or run a SELECT.";
+
 /// `f` holds for the text under every way the server may read its quotes once there is a backslash (see is_read)
 fn every_reading(sql: &str, kind: DbKind, f: impl Fn(Scan) -> bool) -> bool {
     let backslash = crate::sql::quotes_vary(sql, kind);
@@ -1888,6 +1897,23 @@ mod tests {
     }
 
     /// Reads that lock their rows (loading more after a reconnect won't run them again)
+    #[test]
+    fn only_a_plain_read_reruns_for_export() {
+        for (sql, ok) in [
+            ("select * from shop.customer", true),
+            ("with x as (select 1) select * from x", true),
+            ("delete from t where id = 1 returning *", false),
+            ("update t set a = 1 returning *", false),
+            ("insert into t values (1) returning id", false),
+            ("select * from t for update", false),
+            ("select nextval('s')", false),
+            ("select * into t2 from t", false),
+        ] {
+            assert_eq!(reruns_as_read(sql, DbKind::Postgres), ok, "{sql}");
+        }
+        assert!(!reruns_as_read("select * from t lock in share mode", DbKind::Mysql));
+    }
+
     #[test]
     fn locks_rows_finds_the_locking_clauses() {
         for (s, kind) in [
