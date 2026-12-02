@@ -145,7 +145,7 @@ pub fn error_view(text: &str, statement: Option<&str>) -> ErrorView {
             v.summary = line.clone();
         } else {
             // Qurry's words before the server's ("Couldn't load more rows: error returned from database: …")
-            v.summary = before.to_string();
+            v.summary = format!("{before}: {line}");
             v.head = Some(before.to_string());
         }
         v.server = Some(line);
@@ -227,7 +227,7 @@ mod tests {
     #[test]
     fn qurry_message_first_sentence_and_explanation() {
         let v = error_view(&crate::errors::needs_tls_pg(), None);
-        assert_eq!(v.summary, "This server didn't set up an encrypted (TLS) connection, so Qurry didn't send the password");
+        assert_eq!(v.summary, "The server didn't set up TLS, so Qurry didn't send the password");
         assert!(v.explanation.as_deref().unwrap().starts_with("If it's an old server and the network is trusted"), "{v:?}");
         assert_eq!(v.server, None);
         // A short one is all summary
@@ -253,7 +253,8 @@ mod tests {
         assert_eq!(v.server.as_deref(), Some("canceling statement due to statement timeout"));
         // A wrapped server error: Qurry's words are the summary, the server's line goes to Details
         let v = error_view("Save failed: error returned from database: 1062 (23000): Duplicate entry '5' for key 'PRIMARY'", None);
-        assert_eq!((v.summary.as_str(), v.server.as_deref()), ("Save failed", Some("[23000][1062] Duplicate entry '5' for key 'PRIMARY'")));
+        assert_eq!((v.summary.as_str(), v.head.as_deref()), ("Save failed: [23000][1062] Duplicate entry '5' for key 'PRIMARY'", Some("Save failed")));
+        assert_eq!(v.server.as_deref(), Some("[23000][1062] Duplicate entry '5' for key 'PRIMARY'"));
         // A failed batch statement (core's in_statement): its DETAIL line and the statement
         let v = error_view("error returned from database: duplicate key value violates unique constraint \"users_pkey\"\nKey (id)=(1) already exists.\n→ INSERT INTO users (id) VALUES (1)", None);
         assert_eq!(v.summary, "duplicate key value violates unique constraint \"users_pkey\"");
