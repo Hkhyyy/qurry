@@ -160,7 +160,7 @@ mod tests {
         h.key("Right");
         let json = h.screen(120, 40);
         assert_eq!(height(&csv), height(&json));
-        assert!(json.contains("Pretty print [x]") && json.contains("\"phone\": \"01012341234\""), "{json}");
+        assert!(json.contains("Pretty print [ ]") && json.contains("\"phone\":\"01012341234\""), "{json}");
         focus(&mut h, Field::Open);
         let small = h.screen(80, 24);
         assert!(small.contains("Open after export") && small.contains(" 6/6 "), "{small}");
