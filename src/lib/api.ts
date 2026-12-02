@@ -586,7 +586,12 @@ export interface ExportOptions {
 }
 export interface ExportPrefs { format: DataFormat; clipboard: boolean; openAfter: boolean; dir: string; formats: Partial<Record<DataFormat, ExportOptions>> }
 /** Rows to write as they are (the grid's loaded rows or its selection), or to preview */
-export interface ExportRows { columns: ColumnInfo[]; rows: Cell[][] }
+export interface ExportRows {
+  columns: ColumnInfo[];
+  rows: Cell[][];
+  /** Cells of `rows` the grid holds cut ([row, column]): the core refuses to write them (#243) */
+  cut?: [number, number][];
+}
 export interface SheetCell { text: string; kind: "text" | "number" | "date" | "bool" | "empty" | "header" }
 export interface ExportPreview { text: string | null; sheet: SheetCell[][] | null }
 

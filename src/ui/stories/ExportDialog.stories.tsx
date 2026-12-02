@@ -31,6 +31,7 @@ const grid: ExportReq["grid"] = {
     [4, "최유나", null, "04524", "2022-07-08", 'Said "thanks"'],
   ],
   pick: { rows: [0, 1], cols: [2, 3] },
+  cut: [],
 };
 const req: ExportReq = { target: "dev", sql: "select * from shop.customer", name: "customer", table: ["shop", "customer"], grid };
 
@@ -61,4 +62,7 @@ export const ClipboardLight = story("TSV to the clipboard (light)", "light", CLI
 export const FromExplorer = story("From the Database Explorer", "dark", CSV, { target: "dev", sql: "select * from shop.customer", name: "customer", table: ["shop", "customer"] });
 export const Small: S = { ...story("CSV, smallest window", "dark", CSV), ...inSmallWindow };
 /** A DELETE … RETURNING's result: All rows would run the DELETE again, so it is off (its ⓘ says why) and Loaded is picked */
+/** A long memo cut in the grid (row 2): Loaded is off, its ⓘ says why, and All rows (which reads it whole) is picked; the
+ *  selection (phone, zip) holds no cut value */
+export const CutValues = story("A cut value: All rows only", "dark", CSV, { ...req, grid: { ...grid!, cut: [[1, 5]] } });
 export const ChangeResult: S = story("DELETE … RETURNING: loaded rows only", "dark", CSV, { ...req, sql: "delete from shop.customer where id < 5 returning *", kind: "postgres" });

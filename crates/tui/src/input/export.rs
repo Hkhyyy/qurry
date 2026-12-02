@@ -219,4 +219,28 @@ mod tests {
         assert_eq!(h.app.state.store.export_prefs().dir, dir.to_string_lossy(), "the folder is kept");
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    /// A value the grid holds cut (#243): Loaded is never offered and All rows is picked; a selection without it still is; with All
+    /// off too (a change's result), Enter says why and writes nothing
+    #[tokio::test]
+    async fn cut_values_leave_all_rows_only() {
+        let mut h = customers().await;
+        let g = h.app.grid_mut().unwrap();
+        g.cut.insert((2, 1));
+        (g.row, g.col, g.anchor) = (1, 2, Some((0, 1)));
+        h.key("x");
+        assert_eq!(form(&mut h).scope, Scope::All);
+        assert_eq!(form(&mut h).scopes(), [Scope::All, Scope::Selection], "the selection (rows 1–2) holds no cut value");
+        focus(&mut h, Field::Rows);
+        assert_eq!(form(&mut h).info(), qurry_shared::guard::CUT_NOT_WHOLE);
+        h.key("Esc");
+        // A binary value cut at 64 bytes in the selection counts too
+        h.app.grid_mut().unwrap().result.rows[0][1] = serde_json::json!("0x00FF…");
+        h.key("x");
+        assert_eq!(form(&mut h).scopes(), [Scope::All]);
+        form(&mut h).rerun = false;
+        form(&mut h).scope = Scope::Loaded;
+        h.key("Enter");
+        assert_eq!(form(&mut h).message.as_deref(), Some(qurry_shared::guard::CUT_NOT_WHOLE));
+    }
 }

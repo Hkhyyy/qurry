@@ -1185,6 +1185,14 @@ pub fn reruns_as_read(sql: &str, kind: DbKind) -> bool {
 /// Why All rows isn't offered (the GUI's ⓘ, the TUI's line, and core's refusal when it is asked anyway)
 pub const RERUN_NOT_READ: &str = "All rows would run it again, and it isn't a plain read. Export the loaded rows, or run a SELECT.";
 
+/// Why Loaded or Selection isn't offered (#243): the grid holds the start of some of their values only
+pub const CUT_NOT_WHOLE: &str = "Some values are cut in the grid (text past Settings › Data grid's Long values, binary past 64 bytes): export All rows, which reads them whole.";
+
+/// A binary value as the grid holds it when it is longer than 64 bytes: its start in hex, then … (db::pg_value, mysql::value)
+pub fn cut_binary(s: &str) -> bool {
+    s.strip_prefix("0x").and_then(|h| h.strip_suffix('…')).is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// `f` holds for the text under every way the server may read its quotes once there is a backslash (see is_read)
 fn every_reading(sql: &str, kind: DbKind, f: impl Fn(Scan) -> bool) -> bool {
     let backslash = crate::sql::quotes_vary(sql, kind);
@@ -1897,6 +1905,12 @@ mod tests {
     }
 
     /// Reads that lock their rows (loading more after a reconnect won't run them again)
+    #[test]
+    fn a_cut_binary_value_is_its_start_and_an_ellipsis() {
+        assert!(cut_binary("0x00FF…") && cut_binary("0x…"));
+        assert!(!cut_binary("0x00FF") && !cut_binary("0xZZ…") && !cut_binary("text…"));
+    }
+
     #[test]
     fn only_a_plain_read_reruns_for_export() {
         for (sql, ok) in [

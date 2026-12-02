@@ -588,8 +588,13 @@ impl ExportSpec {
 }
 
 impl crate::app::AppState {
-    /// Exports rows already read (the grid's loaded rows or its selection), without running anything
-    pub async fn export_rows(&self, id: &str, cols: &[ColumnInfo], rows: &[Vec<Value>], spec: ExportSpec, job_id: String) -> AppResult<Exported> {
+    /// Exports rows already read (the grid's loaded rows or its selection), without running anything. `cut`: the cells of `rows`
+    /// the grid holds cut ([row, column], QueryResult.cut); with any of them, or a binary value cut at 64 bytes, nothing is written
+    /// (#243): the file would hold the start of the value only
+    pub async fn export_rows(&self, id: &str, cols: &[ColumnInfo], rows: &[Vec<Value>], cut: &[[usize; 2]], spec: ExportSpec, job_id: String) -> AppResult<Exported> {
+        if !cut.is_empty() || rows.iter().flatten().any(|v| v.as_str().is_some_and(qurry_shared::guard::cut_binary)) {
+            return Err(AppError::Msg(qurry_shared::guard::CUT_NOT_WHOLE.into()));
+        }
         let job = self.job(&job_id).unwrap_or_else(|| self.start_job(&job_id));
         job.total.store(rows.len() as u64, Ordering::Relaxed);
         let r = async {

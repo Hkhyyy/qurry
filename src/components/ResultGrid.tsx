@@ -305,7 +305,7 @@ export function ResultGrid(p: Props) {
   const selColSet = useMemo(() => new Set(selCols(sel)), [sel]);
   /** Data rows of every selected range, in grid order (the row-level edits: Delete Row, Revert Selected) */
   const selRows = (): number[] => rowsOf(sel).map(dataIndex);
-  const exportData = () => p.onExport({ columns: p.result.columns, rows: p.result.rows, pick: hasSel ? { rows: selRows(), cols: selCols(sel).map((c) => view[c]) } : null });
+  const exportData = () => p.onExport({ columns: p.result.columns, rows: p.result.rows, pick: hasSel ? { rows: selRows(), cols: selCols(sel).map((c) => view[c]) } : null, cut: p.result.cut ?? [] });
   /** Every selected cell once, in data coordinates: the one path the cell edits (Set NULL, Revert Selected, …) take */
   const forSelected = (fn: (r: number, c: number) => void | false) => forEachCell(sel, (d, c) => fn(dataIndex(d), view[c]));
   const selectCell = (pos: Pos, ext: boolean) => setSel((s) => (ext ? extend(s, pos) : single(pos)));

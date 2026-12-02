@@ -111,3 +111,12 @@ export function rerunNotRead(): string {
     return "All rows would run it again, and it isn't a plain read. Export the loaded rows, or run a SELECT.";
   }
 }
+
+/** Why Loaded or Selection isn't offered: a value they'd write is cut in the grid (qurry_shared::guard::CUT_NOT_WHOLE) */
+export function cutNotWhole(): string {
+  try {
+    return shared().cutNotWhole();
+  } catch {
+    return "Some values are cut in the grid (text past Settings › Data grid's Long values, binary past 64 bytes): export All rows, which reads them whole.";
+  }
+}
