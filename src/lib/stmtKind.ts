@@ -90,3 +90,24 @@ export function impactLine(kind: DbKind, sql: string, count: { Ok: number | null
     return { value: `${n.toLocaleString("en-US")} row${n === 1 ? "" : "s"}`, tone: n >= 100 ? "danger" : n > 0 ? "warn" : undefined };
   }
 }
+
+/**
+ * Export Data's All rows may run the statement again: a plain read (qurry_shared::guard::reruns_as_read; core refuses the rest too).
+ * Without the WASM module it can't be checked, so not
+ */
+export function rerunsAsRead(kind: DbKind, sql: string): boolean {
+  try {
+    return shared().rerunsAsRead(sql, kind);
+  } catch {
+    return false;
+  }
+}
+
+/** Why All rows isn't offered (qurry_shared::guard::RERUN_NOT_READ) */
+export function rerunNotRead(): string {
+  try {
+    return shared().rerunNotRead();
+  } catch {
+    return "All rows would run it again, and it isn't a plain read. Export the loaded rows, or run a SELECT.";
+  }
+}

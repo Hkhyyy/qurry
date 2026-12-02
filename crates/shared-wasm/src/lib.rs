@@ -51,6 +51,18 @@ pub fn is_read(sql: &str, kind: JsValue) -> Result<bool, JsError> {
     Ok(qurry_shared::guard::is_read(sql, parse_kind(kind)?))
 }
 
+/// UI only (core refuses it too): Export Data's All rows may run the statement again (a plain read)
+#[wasm_bindgen(js_name = rerunsAsRead)]
+pub fn reruns_as_read(sql: &str, kind: JsValue) -> Result<bool, JsError> {
+    Ok(qurry_shared::guard::reruns_as_read(sql, parse_kind(kind)?))
+}
+
+/// Why All rows isn't offered (qurry_shared::guard::RERUN_NOT_READ)
+#[wasm_bindgen(js_name = rerunNotRead)]
+pub fn rerun_not_read() -> String {
+    qurry_shared::guard::RERUN_NOT_READ.into()
+}
+
 /// UI only: why Explain Analyse asks before it runs the statement, or undefined (the TUI asks with the same words)
 #[wasm_bindgen(js_name = explainAnalyzeAsk)]
 pub fn explain_analyze_ask(sql: &str, kind: JsValue) -> Result<Option<String>, JsError> {

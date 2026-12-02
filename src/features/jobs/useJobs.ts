@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { api } from "../../lib/api";
+import { api, type DbKind } from "../../lib/api";
 import type { TransferJob } from "../../components/Transfer";
 import type { ExportChoice } from "../../components/ExportDialog";
 import type { GridRows } from "../../lib/exportRows";
@@ -58,9 +58,9 @@ export function useJobs({ setStatus }: { setStatus: (s: string) => void }) {
   };
 
   /** Export Data… of a tab's result: its query, and from the grid its loaded rows and selection */
-  const exportCsv = (tab: Tab | null, grid?: GridRows) => {
+  const exportCsv = (tab: Tab | null, grid?: GridRows, kind?: DbKind) => {
     if (!tab?.lastSql) return;
-    setExportReq({ target: tab.target, sql: tab.lastSql, name: tab.kind === "table" ? tab.title : "result", table: tab.edit ? [tab.edit.schema, tab.edit.table] : null, grid });
+    setExportReq({ target: tab.target, sql: tab.lastSql, name: tab.kind === "table" ? tab.title : "result", table: tab.edit ? [tab.edit.schema, tab.edit.table] : null, grid, kind });
   };
   return { jobs, runJob, startExport, startImport, exportCsv };
 }

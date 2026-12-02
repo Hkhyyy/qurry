@@ -301,8 +301,12 @@ impl AppState {
             if spec.format == Format::Xlsx && matches!(spec.dest, Dest::Clipboard) {
                 return Err(crate::export::xlsx_to_clipboard());
             }
-            self.check_read_only(&id, &sql)?;
             let kind = self.kind_of(&id)?;
+            self.check_read_only(&id, &sql)?;
+            // All rows runs the statement again: only a plain read, never a change the Production confirm let through once (#241)
+            if !qurry_shared::guard::reruns_as_read(&sql, kind) {
+                return Err(AppError::Msg(qurry_shared::guard::RERUN_NOT_READ.into()));
+            }
             let pool = checked_pool(self, &id).await?;
             if let Some(n) = dispatch!(pool, b => b.estimate_rows(&sql).await) {
                 job.total.store(n, Ordering::Relaxed);
@@ -314,7 +318,7 @@ impl AppState {
         .await;
         self.end_job(&job_id);
         if let (Err(_), Dest::File(p)) = (&r, &spec.dest) {
-            let _ = std::fs::remove_file(p);
+            let _ = std::fs::remove_file(crate::export::partial(p));
         }
         r
     }

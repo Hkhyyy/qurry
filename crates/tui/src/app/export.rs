@@ -60,8 +60,10 @@ pub struct ExportForm {
     pub path: String,
     pub scope: Scope,
     pub sel: usize,
-    /// Why the preview couldn't be read
+    /// Why the preview couldn't be read, or the export can't start (its one line above the keys, ⌃d its Details)
     pub message: Option<String>,
+    /// The statement is a plain read, so All rows may run it again (qurry_shared::guard::reruns_as_read)
+    pub rerun: bool,
 }
 
 impl ExportForm {
@@ -146,7 +148,7 @@ impl ExportForm {
 
     /// The scopes this export has: all; loaded from a grid; selection when the grid has one
     fn scopes(&self) -> Vec<Scope> {
-        let mut s = vec![Scope::All];
+        let mut s = if self.rerun { vec![Scope::All] } else { vec![] };
         if let Some((_, pick)) = &self.grid {
             s.push(Scope::Loaded);
             if pick.is_some() {
@@ -206,6 +208,7 @@ impl ExportForm {
             Field::Header if self.format() == Format::Xlsx => "Bold, and stays in view while scrolling.",
             Field::Pretty => "Indented, one key per line. Off: one row per line, smaller.",
             Field::MultiRow => "One INSERT for up to 1,000 rows: faster to run, harder to edit by hand.",
+            Field::Rows if !self.rerun => qurry_shared::guard::RERUN_NOT_READ,
             Field::Rows => "All rows runs the query again; loaded: the rows the grid holds; selection: the selected cells' rows and columns.",
             Field::To => "Clipboard: up to 64 MB (over SSH through the terminal). Excel is always a file; to paste into a sheet, copy TSV.",
             _ => "",
@@ -233,6 +236,9 @@ impl ExportForm {
             Field::MultiRow => self.set(|o| o.multi_row = !o.multi_row),
             Field::Rows => {
                 let s = self.scopes();
+                if s.is_empty() {
+                    return;
+                }
                 let i = s.iter().position(|x| *x == self.scope).unwrap_or(0);
                 self.scope = s[step(s.len(), i)];
             }
@@ -298,7 +304,10 @@ impl App {
         let path = prefs.file(&name, prefs.format);
         let explorer = grid.is_none();
         let (target, sql) = (src.0.clone(), src.1.clone());
-        self.popup = Some(Popup::Export(Box::new(ExportForm { src, kind, grid, sample: None, prefs, path, scope: Scope::All, sel: 0, message: None })));
+        // A change (DELETE … RETURNING) or a locking read: only the rows the grid holds, never All rows
+        let rerun = qurry_shared::guard::reruns_as_read(&sql, kind);
+        let scope = if rerun || explorer { Scope::All } else { Scope::Loaded };
+        self.popup = Some(Popup::Export(Box::new(ExportForm { src, kind, grid, sample: None, prefs, path, scope, sel: 0, message: None, rerun })));
         if explorer {
             let st = self.state.clone();
             self.spawn(async move { st.export_sample(target, sql).await.map_err(|e| e.to_string()) }, |a, r| {
@@ -312,27 +321,35 @@ impl App {
         }
     }
 
-    /// Enter: export, asking first when the file is there already
-    pub fn export_submit(&mut self, form: Box<ExportForm>) {
-        let file = (!form.clipboard()).then(|| form.path.trim().to_string());
-        match file {
-            Some(p) if p.is_empty() => {
-                self.status = "Type the file to export to".into();
+    /// Enter: export to a full path with the format's extension (core's export::checked_path), asking first when the file is
+    /// there already; a path it refuses stays in the form with why
+    pub fn export_submit(&mut self, mut form: Box<ExportForm>) {
+        let file = match (!form.clipboard()).then(|| export::checked_path(&form.path, form.format())).transpose() {
+            Ok(f) => f,
+            Err(e) => {
+                form.message = Some(e.to_string());
                 self.popup = Some(Popup::Export(form));
+                return;
             }
-            Some(p) if export::expand_path(&p).exists() => {
-                let name = std::path::Path::new(&p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(p);
-                self.popup = Some(Popup::Confirm { text: format!("{name} already exists. Replace it?"), sql: None, on_yes: Box::new(move |a: &mut App| a.export_run(form)), opened: None });
+        };
+        match file {
+            Some(p) if p.exists() => {
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.popup = Some(Popup::Confirm { text: format!("{name} already exists. Replace it?"), sql: None, on_yes: Box::new(move |a: &mut App| a.export_run(form, Some(p))), opened: None });
             }
-            _ => self.export_run(form),
+            f => self.export_run(form, f),
         }
     }
 
-    fn export_run(&mut self, form: Box<ExportForm>) {
-        let ExportForm { src: (target, sql, name, table), prefs, path, .. } = &*form;
-        let clipboard = form.clipboard();
-        let dest = if clipboard { Dest::Clipboard } else { Dest::File(export::expand_path(path)) };
-        let saved = ExportPrefs { dir: if clipboard { prefs.dir.clone() } else { export::dir_of(path) }, ..prefs.clone() };
+    fn export_run(&mut self, form: Box<ExportForm>, file: Option<std::path::PathBuf>) {
+        let ExportForm { src: (target, sql, name, table), prefs, .. } = &*form;
+        let clipboard = file.is_none();
+        let dest = file.map_or(Dest::Clipboard, Dest::File);
+        let dir = match &dest {
+            Dest::File(p) => export::dir_of(&p.to_string_lossy()),
+            Dest::Clipboard => None,
+        };
+        let saved = ExportPrefs { dir: dir.unwrap_or_else(|| prefs.dir.clone()), ..prefs.clone() };
         let unsaved = self.state.store.set_export_prefs(&saved).err().map(|e| format!(" (settings not saved: {e})")).unwrap_or_default();
         let spec = ExportSpec { format: form.format(), options: form.options(), dest: dest.clone(), table: table.clone(), name: name.clone() };
         let (label, open) = (format!("Export {name}"), prefs.open_after && !clipboard);
@@ -353,6 +370,10 @@ impl App {
                 a.end_job(&job);
                 match r {
                     Ok(e) => match e.text {
+                        // Over SSH the text goes through the terminal (OSC 52), which takes about 1 MB at most
+                        Some(text) if over_ssh() && text.len() > OSC52_MAX => {
+                            a.status = format!("Not copied: {} KB is more than the terminal's clipboard takes over SSH (1 MB). Export to a file instead.", qurry_core::format::thousands(text.len() as u64 / 1024));
+                        }
                         Some(text) => {
                             crate::input::copy(a, &text);
                             a.status = format!("Copied {} rows ({} KB) to the clipboard", qurry_core::format::thousands(e.rows), qurry_core::format::thousands(text.len() as u64 / 1024));
@@ -374,9 +395,17 @@ impl App {
     }
 }
 
-/// Open after export: the file in its app (`open` / `xdg-open`, fixed argv, no shell). Over SSH (and in tests) nothing opens
+/// Text the clipboard takes over SSH: OSC 52 goes through the terminal, and terminals cut or drop more than about this
+const OSC52_MAX: usize = 1 << 20;
+
+fn over_ssh() -> bool {
+    std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some()
+}
+
+/// Open after export: the file checked_path let through, in its app (`open` / `xdg-open`, fixed argv, no shell). Over SSH (and in
+/// tests) nothing opens
 fn open_file(p: &std::path::Path) -> std::io::Result<()> {
-    if cfg!(test) || std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some() {
+    if cfg!(test) || over_ssh() {
         return Ok(());
     }
     let null = std::process::Stdio::null;

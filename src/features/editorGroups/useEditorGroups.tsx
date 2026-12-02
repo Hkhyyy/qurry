@@ -451,7 +451,7 @@ export function useEditorGroups({
                         const e = t.results.find((r) => r.id === entryId);
                         if (e) void executeConsole(t.id, [{ sql: e.sql, stmt: e.stmt, into: e.id }]);
                       })}
-                      onExport={(sql, g) => exportCsv({ ...t, lastSql: sql }, g)}
+                      onExport={(sql, g) => exportCsv({ ...t, lastSql: sql }, g, conns.find((x) => x.id === t.connId)?.kind)}
                       onHistory={() => (setHistoryTab("history"), setHistoryFor(t.id))}
                       onTxMode={(manual) => setTxMode(t, manual)}
                       onCommit={() => txEnd(t, "commit")}
@@ -601,7 +601,7 @@ export function useEditorGroups({
                     onStopCount={() => stopCount(t)}
                     onFetchFull={(cells) => fetchFull(t.id, undefined, cells)}
                     onSubmit={(st) => submitEdits(t, st)}
-                    onExportCsv={(g) => exportCsv(t, g)}
+                    onExportCsv={(g) => exportCsv(t, g, conns.find((x) => x.id === t.connId)?.kind)}
                     onDdl={() => {
                       const c = conns.find((x) => x.id === t.connId);
                       if (c && t.edit) openDdl({ kind: (t.objKind ?? "table") as NodeInfo["kind"], conn: c, db: t.database, schema: t.edit.schema, name: t.edit.table });

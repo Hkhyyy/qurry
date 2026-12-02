@@ -102,3 +102,16 @@ test("a file that is there is replaced only when confirmed; Choose… picks with
   await expect(dialog(page)).toHaveCount(0);
   expect((await exported(page)).path).toBe("~/Documents/exists.csv");
 });
+
+test("a path the export refuses stays in the dialog with why; a failure after it closed says why in the status bar", async ({ page }) => {
+  await openExport(page);
+  await file(page).fill("report.csv");
+  await dialog(page).getByRole("button", { name: "Export", exact: true }).click();
+  await expect(dialog(page)).toContainText("Type a full path or ~/…");
+  // Changing the path answers it
+  await file(page).fill("~/denied/users.csv");
+  await expect(dialog(page)).not.toContainText("Type a full path or ~/…");
+  await dialog(page).getByRole("button", { name: "Export", exact: true }).click();
+  await expect(dialog(page)).toHaveCount(0);
+  await expect(page.locator(".statusbar")).toContainText("Permission denied");
+});

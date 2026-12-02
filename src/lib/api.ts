@@ -391,7 +391,8 @@ export const api = {
   exportSample: (id: string, sql: string) => invoke<QueryResult>("export_sample", { id, sql }),
   /** Choose…: the save dialog → the path, null if closed */
   pickExportPath: (path: string, format: DataFormat) => invoke<string | null>("pick_export_path", { path, format }),
-  exportPathExists: (path: string) => invoke<boolean>("export_path_exists", { path }),
+  /** Whether the file the export would write is there already; rejects a path the export refuses (not a full path or ~/…) */
+  exportPathExists: (path: string, format: DataFormat) => invoke<boolean>("export_path_exists", { path, format }),
   cancelJob: (job: string) => invoke<void>("cancel_job", { job }),
   /** Pick a file to import → (path, preview). The backend remembers the picked file */
   pickDataFile: () => invoke<[string, DataPreview] | null>("pick_data_file"),

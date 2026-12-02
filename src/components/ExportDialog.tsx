@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
-import { api, type ExportOptions, type ExportPrefs, type ExportPreview, type ExportRows } from "../lib/api";
+import { api, type DbKind, type ExportOptions, type ExportPrefs, type ExportPreview, type ExportRows } from "../lib/api";
 import { dirOf, scopedRows, withExt, type GridRows, type RowsScope } from "../lib/exportRows";
+import { rerunNotRead, rerunsAsRead } from "../lib/stmtKind";
 import { formatOf, FORMATS, type DataFormat } from "../lib/transfer";
 import { Button, Checkbox, CodeBlock, confirm, FormGrid, FormSection, Modal, Named, RadioGroup, Select, Table, Td, Text, TextInput, Th } from "../ui";
 import { ErrorText } from "./ErrorText";
@@ -12,6 +13,8 @@ export interface ExportReq {
   name: string;
   table: [string, string] | null;
   grid?: GridRows;
+  /** The data source's kind, to tell whether All rows may run the statement again (none: the explorer's own SELECT) */
+  kind?: DbKind;
 }
 
 /** The dialog's answer: format and options, the file (null = the clipboard), open it after, and the rows (null = run the query again) */
@@ -180,7 +183,9 @@ export function ExportDialog({ req, onExport, onClose }: { req: ExportReq; onExp
   const [path, setPath] = useState("");
   // Picked with Choose…: the save dialog asked about replacing it already
   const [chosen, setChosen] = useState<string | null>(null);
-  const [scope, setScope] = useState<RowsScope>("all");
+  // A change (DELETE … RETURNING) or a locking read: All rows would run it again, so only the rows the grid holds
+  const [rerun] = useState(() => !req.kind || rerunsAsRead(req.kind, req.sql));
+  const [scope, setScope] = useState<RowsScope>(rerun || !req.grid ? "all" : "loaded");
   const [sample, setSample] = useState<ExportRows | null>(null);
   const [preview, setPreview] = useState<ExportPreview | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -214,8 +219,9 @@ export function ExportDialog({ req, onExport, onClose }: { req: ExportReq; onExp
 
   if (!prefs || !o) return null;
   const clipboard = prefs.clipboard && format !== "xlsx";
-  const setOpt = (p: Partial<ExportOptions>) => setPrefs({ ...prefs, formats: { ...prefs.formats, [format]: { ...o, ...p } } });
-  const setFormat = (f: DataFormat) => (setPrefs({ ...prefs, format: f }), setPath(withExt(path, formatOf(f).ext)));
+  // A change answers the error the dialog shows (a preview that failed is read again)
+  const setOpt = (p: Partial<ExportOptions>) => (setErr(null), setPrefs({ ...prefs, formats: { ...prefs.formats, [format]: { ...o, ...p } } }));
+  const setFormat = (f: DataFormat) => (setErr(null), setPrefs({ ...prefs, format: f }), setPath(withExt(path, formatOf(f).ext)));
   const pick = req.grid?.pick;
   const source = { table: req.table ? `${req.table[0] ? req.table[0] + "." : ""}${req.table[1]}` : "result", sheet: req.name };
 
@@ -226,11 +232,14 @@ export function ExportDialog({ req, onExport, onClose }: { req: ExportReq; onExp
   const go = async () => {
     const file = clipboard ? null : path.trim();
     if (!clipboard && !file) return;
-    if (file && file !== chosen && (await api.exportPathExists(file).catch(() => false))) {
+    // The core's check of the path (a full path or ~/…): a refused one stays in the dialog with why
+    const exists = file ? await api.exportPathExists(file, format).catch((e) => (setErr(String(e)), null)) : false;
+    if (exists === null) return;
+    if (file && exists && file !== chosen) {
       const name = file.split(/[\\/]/).pop();
       if (!(await confirm({ title: "Replace File", message: `${name} already exists. Replace it?`, okLabel: "Replace", danger: true }))) return;
     }
-    api.saveExportPrefs({ ...prefs, dir: file ? dirOf(file) : prefs.dir }).catch(() => {
+    api.saveExportPrefs({ ...prefs, dir: (file && dirOf(file)) || prefs.dir }).catch(() => {
       /* Export anyway even if saving fails */
     });
     onExport({ format, options: o, path: file, open: !!file && prefs.openAfter, rows: scopedRows(req.grid ?? null, scope) });
@@ -270,7 +279,7 @@ export function ExportDialog({ req, onExport, onClose }: { req: ExportReq; onExp
           <FormatFields format={format} o={o} set={setOpt} toExcel={() => setFormat("xlsx")} source={source} />
           <FormSection>Rows</FormSection>
           <label>
-            <Named about="Rows" info={ROWS_INFO}>
+            <Named about="Rows" info={rerun ? ROWS_INFO : [rerunNotRead(), ROWS_INFO[1]]}>
               Export
             </Named>
           </label>
@@ -280,7 +289,7 @@ export function ExportDialog({ req, onExport, onClose }: { req: ExportReq; onExp
             value={scope}
             onChange={setScope}
             options={[
-              { value: "all", label: "All rows" },
+              { value: "all", label: "All rows", disabled: !rerun },
               { value: "loaded", label: req.grid ? `Loaded · ${req.grid.rows.length.toLocaleString("en-US")}` : "Loaded", disabled: !req.grid },
               { value: "selection", label: pick ? `Selection · ${pick.rows.length} × ${pick.cols.length}` : "Selection", disabled: !pick },
             ]}
@@ -303,7 +312,7 @@ export function ExportDialog({ req, onExport, onClose }: { req: ExportReq; onExp
           />
           <label>File</label>
           <div className="export-path">
-            <TextInput full aria-label="File" value={path} disabled={clipboard} onChange={(e) => (setPath(e.target.value), setChosen(null))} />
+            <TextInput full aria-label="File" value={path} disabled={clipboard} onChange={(e) => (setErr(null), setPath(e.target.value), setChosen(null))} />
             <Button size="sm" disabled={clipboard} onClick={() => void choose()}>
               Choose…
             </Button>
