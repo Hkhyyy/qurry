@@ -52,7 +52,11 @@ fn fields_of(text: &str) -> ServerFields {
 #[serde(rename_all = "camelCase")]
 pub struct ErrorView {
     /// The one line: `[42P01] ERROR: relation "x" does not exist`, `[42S02][1146] Table 'x' doesn't exist`, or Qurry's first sentence
+    /// (cut at a clause when long: `head: reason`)
     pub summary: String,
+    /// What to do, kept after the summary while it fits (the GUI draws it dimmer): the message's first sentence that says to do
+    /// something ("Run it again on its own.", "Turn on …")
+    pub action: Option<String>,
     /// Qurry's first sentence whole, when the summary is Qurry's
     pub head: Option<String>,
     /// Qurry's words after its first sentence: what happened and what to do
@@ -114,6 +118,82 @@ fn first_sentence_end(line: &str) -> usize {
     line.len()
 }
 
+/// The sentences of `text`, each with its period and the space after it (they add up to the text)
+fn sentences(text: &str) -> Vec<&str> {
+    let mut out = vec![];
+    let mut rest = text;
+    while !rest.trim().is_empty() {
+        let end = first_sentence_end(rest);
+        let end = end + rest[end..].len() - rest[end..].trim_start().len();
+        out.push(&rest[..end]);
+        rest = &rest[end..];
+    }
+    out
+}
+
+/// Words a sentence that says what to do starts with
+const ACTIONS: &[&str] = &["Run", "Turn", "Set", "Check", "Open", "Install", "Try", "Select", "Ask", "Narrow", "Use", "Press", "Allow", "Choose", "Fix", "Connect", "Sign", "Update", "Restart", "Save", "Refresh", "Reconnect", "Trust", "Give", "Add"];
+
+fn is_action(sentence: &str) -> bool {
+    sentence.split(|c: char| !c.is_alphanumeric()).next().is_some_and(|w| ACTIONS.contains(&w))
+}
+
+/// The first sentence after the summary that says what to do (on the same line or the next ones)
+fn action_in(after: &str, more: &[&str]) -> Option<String> {
+    std::iter::once(after).chain(more.iter().copied()).flat_map(sentences).map(str::trim).find(|x| is_action(x)).map(str::to_string)
+}
+
+/// Where `s` has `pat` outside brackets and double quotes
+fn top_level_all(s: &str, pat: &str) -> Vec<usize> {
+    let (mut depth, mut quoted, mut at) = (0i32, false, vec![]);
+    for (b, c) in s.char_indices() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            '"' => quoted = !quoted,
+            _ if depth <= 0 && !quoted && s[b..].starts_with(pat) => at.push(b),
+            _ => {}
+        }
+    }
+    at
+}
+
+fn top_level(s: &str, pat: &str) -> Option<usize> {
+    top_level_all(s, pat).first().copied()
+}
+
+/// A long first sentence as one line that keeps `head: reason`: cut at its first clause (`, and ` `, so ` `; ` `, but `), then
+/// without its asides in brackets, and only then its head before `: `. Details have it whole
+fn shorten(s: &str) -> String {
+    let fits = |x: &str| x.chars().count() <= SUMMARY_MAX;
+    if fits(s) {
+        return s.to_string();
+    }
+    let cut = [", and ", ", so ", "; ", ", but "].iter().filter_map(|p| top_level(s, p)).min().map_or(s, |i| s[..i].trim_end());
+    if fits(cut) {
+        return cut.to_string();
+    }
+    let mut plain = String::new();
+    let mut depth = 0;
+    for c in cut.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' if depth > 0 => depth -= 1,
+            _ if depth == 0 => plain.push(c),
+            _ => {}
+        }
+    }
+    let plain = plain.split_whitespace().collect::<Vec<_>>().join(" ").replace(" ,", ",");
+    if fits(&plain) {
+        return plain;
+    }
+    // The longest `head: reason` before a later colon that fits ("Couldn't reconnect x through SSH: SSH connect timeout"), else the head
+    match top_level_all(s, ": ").into_iter().filter(|&i| fits(&s[..i])).max() {
+        Some(i) => s[..i].to_string(),
+        None => plain,
+    }
+}
+
 /// An error text (the core's, with or without fields, or one the app wrote) as its summary and Details. `statement`: what ran, when
 /// the place knows it and the text doesn't say
 pub fn error_view(text: &str, statement: Option<&str>) -> ErrorView {
@@ -135,21 +215,32 @@ pub fn error_view(text: &str, statement: Option<&str>) -> ErrorView {
         }
     }
     let first = rest.first().copied().unwrap_or_default();
-    let more = rest.iter().skip(1).copied().collect::<Vec<_>>().join("\n");
+    let more: Vec<&str> = rest.iter().skip(1).copied().filter(|l| f.detail.as_deref() != Some(l.trim())).collect();
     let position;
     if let Some(at) = first.find(FROM_DB) {
-        let (line, pos) = server_line(&first[at + FROM_DB.len()..], &f);
+        // The server's words up to a sentence of Qurry's that says what to do ("… — connection lost. Run it again to reconnect.")
+        let tail = &first[at + FROM_DB.len()..];
+        let (msg, after) = match sentences(tail).iter().position(|x| is_action(x)) {
+            Some(i) if i > 0 => {
+                let cut = sentences(tail)[..i].iter().map(|x| x.len()).sum::<usize>();
+                (tail[..cut].trim_end().trim_end_matches('.'), tail[cut..].trim())
+            }
+            _ => (tail, ""),
+        };
+        let (line, pos) = server_line(msg, &f);
         position = pos;
         let before = first[..at].trim_end().trim_end_matches(':').trim_end();
         if before.is_empty() {
-            v.summary = line.clone();
+            // Words Qurry added after the server's ("… — connection lost; the open transaction was rolled back …") are cut as its own
+            v.summary = shorten(&line);
         } else {
             // Qurry's words before the server's ("Couldn't load more rows: error returned from database: …")
             v.summary = format!("{before}: {line}");
             v.head = Some(before.to_string());
         }
         v.server = Some(line);
-        v.explanation = Some(more).filter(|m| !m.is_empty());
+        v.action = action_in(after, &more);
+        v.explanation = Some([after.to_string(), more.join("\n")].into_iter().filter(|w| !w.is_empty()).collect::<Vec<_>>().join("\n")).filter(|m| !m.is_empty());
     } else {
         // The position the core adds goes to the fields (a driver's error that came without the prefix)
         let without = crate::errors::without_position(first);
@@ -157,20 +248,11 @@ pub fn error_view(text: &str, statement: Option<&str>) -> ErrorView {
         let first = without;
         let end = first_sentence_end(first);
         let (sentence, after) = (first[..end].trim(), first[end..].trim());
-        let mut summary = sentence.strip_suffix('.').unwrap_or(sentence).to_string();
-        let mut head = sentence.to_string();
-        let mut words = vec![after.to_string()];
-        if summary.chars().count() > SUMMARY_MAX
-            && let Some((short, _)) = summary.split_once(": ")
-            && short.chars().count() <= SUMMARY_MAX
-        {
-            words.insert(0, sentence[short.len() + 2..].to_string());
-            (summary, head) = (short.to_string(), short.to_string());
-        }
-        words.push(more);
-        v.summary = summary;
-        v.head = Some(head);
-        v.explanation = Some(words.into_iter().filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ").replace(" \n", "\n")).filter(|w| !w.is_empty());
+        v.summary = shorten(sentence.strip_suffix('.').unwrap_or(sentence));
+        v.head = Some(sentence.to_string());
+        v.action = action_in(after, &more);
+        let words = [after.to_string(), more.join("\n")];
+        v.explanation = Some(words.into_iter().filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")).filter(|w| !w.is_empty());
         // Only a server's message has a position: it is the server line, under which the position shows
         if position.is_some() && v.server.is_none() {
             (v.server, v.head) = (Some(v.summary.clone()), None);
@@ -189,14 +271,42 @@ pub fn error_view(text: &str, statement: Option<&str>) -> ErrorView {
 /// What Details shows and Copy copies (an error_view's `details`): Qurry's sentence and explanation, the server's message with its fields, the statement
 pub fn details_text(v: &ErrorView) -> String {
     let server = v.server.as_ref().map(|s| std::iter::once(s.clone()).chain(v.fields.iter().map(|(k, x)| format!("  {k}: {x}"))).collect::<Vec<_>>().join("\n"));
-    let blocks = [v.head.clone(), v.explanation.clone(), server, v.statement.as_ref().map(|s| format!("Statement:\n{s}"))];
-    blocks.into_iter().flatten().filter(|b| !b.is_empty()).collect::<Vec<_>>().join("\n\n")
+    // The server's line first when it is the summary, else Qurry's words first
+    let blocks = match &v.head {
+        Some(_) => [v.head.clone(), v.explanation.clone(), server],
+        None => [server, v.explanation.clone(), None],
+    };
+    let blocks = blocks.into_iter().chain([v.statement.as_ref().map(|s| format!("Statement:\n{s}"))]);
+    blocks.flatten().filter(|b| !b.is_empty()).collect::<Vec<_>>().join("\n\n")
 }
 
 /// What a status line shows of a message: an error's summary when it has fields or several lines, else the text as it is
 pub fn status_text(text: &str) -> String {
     let p = plain(text);
-    if text.contains(MARK) || p.trim().contains('\n') || p.trim_start().starts_with(FROM_DB) { error_view(text, None).summary } else { p.to_string() }
+    let long = text.contains(MARK) || p.trim().contains('\n') || p.trim_start().starts_with(FROM_DB);
+    if long { one_line(&error_view(text, None)) } else { p.to_string() }
+}
+
+/// The summary and, after it, what to do: the status line's text
+pub fn one_line(v: &ErrorView) -> String {
+    match &v.action {
+        Some(a) => format!("{}. {a}", v.summary),
+        None => v.summary.clone(),
+    }
+}
+
+/// `text` (an error as the apps get it) with `f` applied to its words, its database fields kept after them: a prefix, a suffix,
+/// a fix appended must not end up after the fields (they would show, and the words after them would be lost)
+pub fn wrap(text: &str, f: impl FnOnce(&str) -> String) -> String {
+    match text.split_once(MARK) {
+        Some((words, fields)) => format!("{}{MARK}{fields}", f(words)),
+        None => f(text),
+    }
+}
+
+/// `text` with `extra` after its words (wrap)
+pub fn append(text: &str, extra: &str) -> String {
+    wrap(text, |w| format!("{w}{extra}"))
 }
 
 #[cfg(test)]
@@ -243,7 +353,7 @@ mod tests {
     fn qurry_message_first_sentence_and_explanation() {
         let v = error_view(&crate::errors::needs_tls_pg(), None);
         assert_eq!(v.summary, "The server didn't set up TLS, so Qurry didn't send the password");
-        assert!(v.explanation.as_deref().unwrap().starts_with("If it's an old server and the network is trusted"), "{v:?}");
+        assert!(v.explanation.as_deref().unwrap().starts_with("Turn on \"Allow unencrypted connection\"") && v.explanation.as_deref().unwrap().ends_with("It may be an old server."), "{v:?}");
         assert_eq!(v.server, None);
         // A short one is all summary
         let v = error_view("Give the table a name", None);
@@ -252,11 +362,67 @@ mod tests {
         assert_eq!(error_view("Use a host (e.g. an RDS endpoint) here. Then test.", None).summary, "Use a host (e.g. an RDS endpoint) here");
     }
 
+    /// The one line keeps the reason and what to do (#240 review): (text, summary, action), the core's messages as they read
     #[test]
-    fn a_long_first_sentence_is_cut_at_its_colon() {
-        let v = error_view(&crate::errors::more_rows_failed("The data source reconnected since this result was read (settings saved, disconnected, idle or connection lost), so a new connection wouldn't match. Run the query again to load more rows."), None);
-        assert_eq!(v.summary, "Couldn't load more rows");
-        assert!(v.explanation.as_deref().unwrap().starts_with("The data source reconnected since") && v.explanation.as_deref().unwrap().ends_with("to load more rows."), "{v:?}");
+    fn the_line_keeps_the_reason_and_the_action() {
+        let more = |m: &str| crate::errors::more_rows_failed(m);
+        let why = "A data source reconnects when its settings are saved, it is disconnected or dropped for being idle, or its connection is lost; the result's session ended with the old connection.";
+        let cases: Vec<(String, &str, Option<&str>)> = vec![
+            // Reopened after a reconnect (core pools::reopen_refused): Tx, Statement, Session, Other
+            (more(&format!("the data source reconnected and it was read in a transaction. Run the query again to load more rows. The transaction (Manual mode or BEGIN) ended with the old connection, so the next rows might not line up. {why}")), "Couldn't load more rows: the data source reconnected and it was read in a transaction", Some("Run the query again to load more rows.")),
+            (more(&format!("the data source reconnected and it isn't a plain read. Run it again yourself to load more rows. Loading more would run the statement again. {why}")), "Couldn't load more rows: the data source reconnected and it isn't a plain read", Some("Run it again yourself to load more rows.")),
+            (more(&format!("the data source reconnected and the old session had a setting (it ran SET). Run the query again to load more rows. A new connection doesn't have it. {why}")), "Couldn't load more rows: the data source reconnected and the old session had a setting (it ran SET)", Some("Run the query again to load more rows.")),
+            (more(&format!("the data source reconnected and its setup changed. Run the query again to load more rows. The data source's startup script, time zone or isolation level changed since it ran. {why}")), "Couldn't load more rows: the data source reconnected and its setup changed", Some("Run the query again to load more rows.")),
+            // A cursor a later statement ended (#239, kept::ended_refused), or that Commit closed (CURSOR_CLOSED)
+            (more("it was read in a transaction that changed data. Run it again on its own to load more rows. Its cursor ended when the next statement ran (COMMIT). Another connection doesn't see that transaction's changes."), "Couldn't load more rows: it was read in a transaction that changed data", Some("Run it again on its own to load more rows.")),
+            (more("a later statement changed data. Run it again on its own to load more rows. Its cursor was closed (Commit, Roll back, a Submit or a change of transaction mode). Its next rows read again wouldn't line up with the ones shown."), "Couldn't load more rows: a later statement changed data", Some("Run it again on its own to load more rows.")),
+            // Read whole (kept::not_paged)
+            (more("only a query's rows (SELECT, WITH, VALUES, TABLE) load in pages. Select the rest with a query. This statement would have to run again."), "Couldn't load more rows: only a query's rows (SELECT, WITH, VALUES, TABLE) load in pages", Some("Select the rest with a query.")),
+            // Count refusals (core count.rs)
+            ("Couldn't count the rows: it was read in a transaction that changed data. Run it on its own to count its rows. Another connection doesn't see that transaction's changes.".into(), "Couldn't count the rows: it was read in a transaction that changed data", Some("Run it on its own to count its rows.")),
+            ("Couldn't count the rows: this console's session has a setting a new connection doesn't (it ran SET). Run it in a new console to count its rows".into(), "Couldn't count the rows: this console's session has a setting a new connection doesn't (it ran SET)", Some("Run it in a new console to count its rows")),
+            // A reconnect that failed with a long reason: the head and the reason's own head
+            (crate::errors::reconnect_failed_error("[DEV] shop_app", false, "SSH connect timeout: bastion.example.com:22 didn't answer within 10s. Check the SSH server, then run it again."), "Couldn't reconnect [DEV] shop_app through SSH: SSH connect timeout", Some("Check the SSH server, then run it again.")),
+            // A lost connection (core pools::recover)
+            ("Connection reset by peer (os error 54) — connection lost through SSH. Run it again to reconnect.".into(), "Connection reset by peer (os error 54) — connection lost through SSH", Some("Run it again to reconnect.")),
+            ("error returned from database: terminating connection due to administrator command — connection lost; the open transaction was rolled back by the server. Run it again to reconnect.".into(), "terminating connection due to administrator command — connection lost", Some("Run it again to reconnect.")),
+            (crate::errors::db_list_failed("permission denied for database \"shop_app\""), "Couldn't list the databases: permission denied for database \"shop_app\"", Some("Set a default database you can connect to (GUI: Data Source Properties › General › Database · TUI: the data source form's Database field).")),
+            // After the server's refusal in a read-only transaction (core session::read_only_refused)
+            (format!("error returned from database: cannot execute UPDATE in a read-only transaction\n{}", crate::errors::READ_FIRST_WROTE), "cannot execute UPDATE in a read-only transaction", Some("Run BEGIN first, then run it again.")),
+            (more("error returned from database: cannot execute UPDATE in a read-only transaction\nNothing was changed: loading more ran it again in a read-only transaction and it tried to change data (a function that writes?). Run it again on its own to load more rows."), "Couldn't load more rows: cannot execute UPDATE in a read-only transaction", Some("Run it again on its own to load more rows.")),
+            (crate::errors::TX_LOST_NOTHING_SENT.into(), "The transaction is lost (the server rolls it back), and nothing was sent", Some("Run it again in a new session.")),
+            // TLS: the action stays
+            (crate::errors::needs_tls_pg(), "The server didn't set up TLS, so Qurry didn't send the password", Some("Turn on \"Allow unencrypted connection\" for this data source if the network is trusted (GUI: Options tab · TUI: data source form, \"Allow unencrypted\").")),
+            (crate::errors::DROPPED_TLS.into(), "The server closed the connection while setting up encryption", Some("Check the host, port and any proxy in between.")),
+        ];
+        for (text, summary, action) in cases {
+            let v = error_view(&text, None);
+            assert_eq!((v.summary.as_str(), v.action.as_deref()), (summary, action), "{text}");
+            assert!(v.summary.chars().count() <= SUMMARY_MAX, "{}", v.summary);
+            // Details have it all
+            assert!(v.details.contains(text.lines().last().unwrap().split(". ").last().unwrap()), "{}", v.details);
+        }
+    }
+
+    /// Text added to an error the apps got goes before its fields, which stay last and hidden (#240 review)
+    #[test]
+    fn append_and_wrap_keep_the_fields_last() {
+        let f = ServerFields { code: Some("42501".into()), severity: Some("ERROR".into()), ..Default::default() };
+        let e = with_fields("error returned from database: permission denied for database \"x\"", &f);
+        let t = append(&e, " — ⌃k › Switch Schema… picks one");
+        assert_eq!(plain(&t), "error returned from database: permission denied for database \"x\" — ⌃k › Switch Schema… picks one");
+        assert_eq!(fields_of(&t), f);
+        let d = crate::errors::db_list_failed(&e);
+        assert!(plain(&d).ends_with("the data source form's Database field).") && fields_of(&d) == f, "{d}");
+        assert_eq!(error_view(&d, None).summary, "Couldn't list the databases: [42501] ERROR: permission denied for database \"x\"");
+        assert_eq!(append("plain", "!"), "plain!");
+    }
+
+    #[test]
+    fn a_long_first_sentence_is_cut_at_a_clause_then_without_asides_then_at_its_colon() {
+        assert_eq!(shorten(&format!("Couldn't do it: {}, and so on", "x ".repeat(40))), format!("Couldn't do it: {}", "x ".repeat(40).trim_end()));
+        assert_eq!(shorten(&format!("Couldn't do it: a reason ({})", "y".repeat(90))), "Couldn't do it: a reason");
+        assert_eq!(shorten(&format!("Couldn't do it: {}", "z".repeat(120))), "Couldn't do it");
     }
 
     #[test]
