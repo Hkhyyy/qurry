@@ -106,7 +106,7 @@ impl App {
         let job = self.start_job(&label);
         let st = self.state.clone();
         let j2 = job.clone();
-        self.spawn(async move { st.export(target, q, f, dest, table, j2).await }, move |a, r| {
+        self.spawn(async move { st.export(target, q, qurry_core::transfer::ExportSpec::new(f, dest, table), j2).await }, move |a, r| {
             a.end_job(&job);
             match r {
                 Ok(e) => match e.text {

@@ -854,7 +854,7 @@ mod tests {
             source(err(st.execute_batch(id.clone(), vec![write.into()], false).await));
             source(err(st.execute_batch_prepared(id.clone(), vec![write.into()]).await));
             source(st.export_csv(id.clone(), write.into(), dir.join("x.csv").display().to_string()).await.unwrap_err().to_string());
-            let export = st.export(id.clone(), write.into(), crate::transfer::Format::Csv, crate::transfer::Dest::Clipboard, None, "job".into());
+            let export = st.export(id.clone(), write.into(), crate::transfer::ExportSpec::new(crate::transfer::Format::Csv, crate::transfer::Dest::Clipboard, None), "job".into());
             source(export.await.err().expect("refused").to_string());
             if kind == DbKind::Redis {
                 source(st.redis_exec_line(id.clone(), write.into()).await.unwrap_err().to_string());

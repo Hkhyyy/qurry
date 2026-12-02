@@ -9,10 +9,10 @@ use serde_json::Value;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-pub use crate::export::{Dest, Encoder, Exported, Exporter};
+pub use crate::export::{Dest, Encoder, ExportSpec, Exported, Exporter};
 pub(crate) use crate::export::sql_literal;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Format {
     Csv,
@@ -20,12 +20,13 @@ pub enum Format {
     Json,
     Sql,
     Markdown,
-    /// Import only: first sheet of Excel (.xlsx · .xlsm · .xls) · OpenDocument (.ods)
+    /// Export: an .xlsx workbook. Import: the first sheet of Excel (.xlsx · .xlsm · .xls) · OpenDocument (.ods)
     Xlsx,
 }
 
 impl Format {
-    pub const ALL: [Format; 5] = [Format::Csv, Format::Tsv, Format::Json, Format::Sql, Format::Markdown];
+    /// What export offers, in the order the dialog and the form list them
+    pub const ALL: [Format; 6] = [Format::Csv, Format::Tsv, Format::Xlsx, Format::Json, Format::Sql, Format::Markdown];
 
     pub fn ext(self) -> &'static str {
         match self {
@@ -291,34 +292,28 @@ impl AppState {
         self.jobs.lock().unwrap().get(job_id).cloned()
     }
 
-    /// Exports the full query result. table = target of SQL INSERT (schema, name). Deletes the partial file on failure · cancel
-    pub async fn export(&self, id: String, sql: String, format: Format, dest: Dest, table: Option<(String, String)>, job_id: String) -> AppResult<Exported> {
+    /// Exports the full query result (run again to the end). Deletes the partial file on failure · cancel
+    pub async fn export(&self, id: String, sql: String, spec: ExportSpec, job_id: String) -> AppResult<Exported> {
         let job = self.job(&job_id).unwrap_or_else(|| self.start_job(&job_id));
         // Its connections and tunnel are in use until it ends (in_use)
         let _running = self.job_running(&id);
         let r = async {
-            if format == Format::Xlsx {
-                return Err(AppError::Msg("Excel is for import only — export as CSV to open it in Excel".into()));
+            if spec.format == Format::Xlsx && matches!(spec.dest, Dest::Clipboard) {
+                return Err(crate::export::xlsx_to_clipboard());
             }
             self.check_read_only(&id, &sql)?;
             let kind = self.kind_of(&id)?;
             let pool = checked_pool(self, &id).await?;
-            let q = |s: &str| crate::sql::quote_ident(kind, s);
-            let table = match table {
-                Some((s, t)) if !s.is_empty() => format!("{}.{}", q(&s), q(&t)),
-                Some((_, t)) => q(&t),
-                None => "result".into(),
-            };
             if let Some(n) = dispatch!(pool, b => b.estimate_rows(&sql).await) {
                 job.total.store(n, Ordering::Relaxed);
             }
-            let mut out = Exporter::create(Encoder::new(format, kind, table), &dest, job.clone()).await?;
+            let mut out = Exporter::create(spec.encoder(kind), &spec.dest, job.clone()).await?;
             pool.export(&sql, &mut out).await?;
             out.finish().await
         }
         .await;
         self.end_job(&job_id);
-        if let (Err(_), Dest::File(p)) = (&r, &dest) {
+        if let (Err(_), Dest::File(p)) = (&r, &spec.dest) {
             let _ = std::fs::remove_file(p);
         }
         r
@@ -569,13 +564,13 @@ mod tests {
         sql("create table qurry_tr_dst (like qurry_tr_src)").await.unwrap();
 
         // Clipboard: returned as text
-        let e = st.export("t".into(), "select id, name from qurry_tr_src order by id limit 2".into(), Format::Markdown, Dest::Clipboard, None, "j0".into()).await.unwrap();
+        let e = st.export("t".into(), "select id, name from qurry_tr_src order by id limit 2".into(), crate::transfer::ExportSpec::new(Format::Markdown, Dest::Clipboard, None), "j0".into()).await.unwrap();
         assert_eq!(e.text.unwrap(), "| id | name |\n| --- | --- |\n| 1 | n1 |\n| 2 | n2 |\n");
 
         // Exporting to a file and importing again gives the same result for each format (CSV · TSV · JSON)
         for f in [Format::Csv, Format::Tsv, Format::Json] {
             let path = dir.join(format!("out.{}", f.ext()));
-            let e = st.export("t".into(), "select * from qurry_tr_src".into(), f, Dest::File(path.clone()), None, "j1".into()).await.unwrap();
+            let e = st.export("t".into(), "select * from qurry_tr_src".into(), crate::transfer::ExportSpec::new(f, Dest::File(path.clone()), None), "j1".into()).await.unwrap();
             assert_eq!(e.rows, 2500);
             sql("truncate qurry_tr_dst").await.unwrap();
             let pv = preview(&path, 3).unwrap();
@@ -587,7 +582,7 @@ mod tests {
 
         // SQL INSERT files can be run as is
         let path = dir.join("out.sql");
-        st.export("t".into(), "select * from qurry_tr_src where id <= 3".into(), Format::Sql, Dest::File(path.clone()), Some(("public".into(), "qurry_tr_dst".into())), "j3".into()).await.unwrap();
+        st.export("t".into(), "select * from qurry_tr_src where id <= 3".into(), crate::transfer::ExportSpec::new(Format::Sql, Dest::File(path.clone()), Some(("public".into(), "qurry_tr_dst".into()))), "j3".into()).await.unwrap();
         sql("truncate qurry_tr_dst").await.unwrap();
         for line in std::fs::read_to_string(&path).unwrap().lines() {
             sql(line).await.unwrap();
@@ -625,7 +620,7 @@ mod tests {
         let job = st.start_job("j6");
         job.cancel();
         let mut out = Exporter::create(Encoder::new(Format::Csv, DbKind::Postgres, ""), &Dest::File(path.clone()), job).await.unwrap();
-        out.header(&["a".into()]).await.unwrap();
+        out.header(&[crate::db::ColumnInfo { name: "a".into(), type_name: "TEXT".into() }]).await.unwrap();
         assert_eq!(out.row(&[Value::Null]).await.unwrap_err().to_string(), CANCELLED);
 
         let _ = sql("drop table if exists qurry_tr_src, qurry_tr_dst, qurry_tr_new").await;
@@ -650,7 +645,7 @@ mod tests {
         sql("create table tr_dst like tr_src").await.unwrap();
         for f in [Format::Csv, Format::Json] {
             let path = dir.join(format!("m.{}", f.ext()));
-            assert_eq!(st.export("m".into(), "select * from tr_src".into(), f, Dest::File(path.clone()), None, "a".into()).await.unwrap().rows, 2);
+            assert_eq!(st.export("m".into(), "select * from tr_src".into(), crate::transfer::ExportSpec::new(f, Dest::File(path.clone()), None), "a".into()).await.unwrap().rows, 2);
             sql("truncate tr_dst").await.unwrap();
             let cols = preview(&path, 1).unwrap().columns;
             let spec = ImportSpec { path: path.to_string_lossy().into(), schema: db.clone(), table: "tr_dst".into(), create: false, columns: cols.into_iter().enumerate().collect() };
@@ -660,7 +655,7 @@ mod tests {
         }
         // SQL INSERT (backslashes · single quotes · reserved-word columns)
         let path = dir.join("m.sql");
-        st.export("m".into(), "select * from tr_src".into(), Format::Sql, Dest::File(path.clone()), Some((db.clone(), "tr_dst".into())), "c".into()).await.unwrap();
+        st.export("m".into(), "select * from tr_src".into(), crate::transfer::ExportSpec::new(Format::Sql, Dest::File(path.clone()), Some((db.clone(), "tr_dst".into()))), "c".into()).await.unwrap();
         sql("truncate tr_dst").await.unwrap();
         for line in std::fs::read_to_string(&path).unwrap().lines() {
             sql(line).await.unwrap();

@@ -119,7 +119,7 @@ impl Backend for Arc<PluginConn> {
 
 /// A driver's whole result to the export
 async fn write_all(r: &QueryResult, out: &mut Exporter) -> AppResult<()> {
-    out.header(&r.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>()).await?;
+    out.header(&r.columns).await?;
     for row in &r.rows {
         out.row(row).await?;
     }

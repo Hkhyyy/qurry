@@ -3,7 +3,7 @@ use crate::app::{AppState, BatchResult, ConnectionView, ImportResult};
 use crate::db::QueryResult;
 use crate::error::AppResult;
 use crate::store::{ConnectionConfig, ImportPlan};
-use qurry_core::transfer::{Dest, Format, ImportSpec, Preview};
+use qurry_core::transfer::{ImportSpec, Preview};
 use tauri::State;
 use tauri_plugin_dialog::DialogExt;
 
@@ -295,7 +295,7 @@ pub async fn import_picked(state: State<'_, AppState>, pending: State<'_, Pendin
 pub struct PendingImport(pub std::sync::Mutex<Option<ImportPlan>>);
 
 /// The save dialog is opened here (backend): write only to the path the user picked, so the webview can't pass an arbitrary path to write
-fn save_dialog(app: &tauri::AppHandle, default_name: &str, filter: &str, exts: &[&str]) -> Option<String> {
+pub(crate) fn save_dialog(app: &tauri::AppHandle, default_name: &str, filter: &str, exts: &[&str]) -> Option<String> {
     app.dialog().file().set_file_name(default_name).add_filter(filter, exts).blocking_save_file().and_then(|p| p.into_path().ok()).map(|p| p.display().to_string())
 }
 
@@ -307,18 +307,8 @@ pub async fn save_text_file(app: tauri::AppHandle, default_name: String, text: S
     Ok(Some(path))
 }
 
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ExportDone {
-    rows: u64,
-    /// Path, if written to a file
-    path: Option<String>,
-    /// Text, if clipboard (the frontend puts it on the clipboard)
-    text: Option<String>,
-}
-
 /// Register the job and report progress while it runs ("transfer-progress": job, rows, done, total). Abort when finished
-fn report_progress(app: &tauri::AppHandle, state: &AppState, job: &str) -> tokio::task::JoinHandle<()> {
+pub(crate) fn report_progress(app: &tauri::AppHandle, state: &AppState, job: &str) -> tokio::task::JoinHandle<()> {
     use tauri::Emitter;
     let (app, job, j) = (app.clone(), job.to_string(), state.start_job(job));
     tokio::spawn(async move {
@@ -328,38 +318,6 @@ fn report_progress(app: &tauri::AppHandle, state: &AppState, job: &str) -> tokio
             let _ = app.emit("transfer-progress", (&job, rows, done, total));
         }
     })
-}
-
-/// Data export: pick a format, to a file (save dialog) or the clipboard. None if the save dialog is closed
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-pub async fn export_data(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    id: String,
-    sql: String,
-    format: Format,
-    clipboard: bool,
-    default_name: String,
-    table: Option<(String, String)>,
-    job: String,
-) -> AppResult<Option<ExportDone>> {
-    let dest = if clipboard {
-        Dest::Clipboard
-    } else {
-        let name = format!("{default_name}.{}", format.ext());
-        let Some(path) = save_dialog(&app, &name, format.label(), &[format.ext()]) else { return Ok(None) };
-        Dest::File(path.into())
-    };
-    let path = match &dest {
-        Dest::File(p) => Some(p.display().to_string()),
-        Dest::Clipboard => None,
-    };
-    let ticker = report_progress(&app, &state, &job);
-    let r = state.export(id, sql, format, dest, table, job).await;
-    ticker.abort();
-    let r = r?;
-    Ok(Some(ExportDone { rows: r.rows, path, text: r.text }))
 }
 
 // ───────── Query history·snippets (same files as the TUI) ─────────

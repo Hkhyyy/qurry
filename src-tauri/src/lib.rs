@@ -1,6 +1,7 @@
 #[cfg(target_os = "macos")]
 mod bundle;
 mod commands;
+mod export;
 mod fonts;
 mod window_frame;
 // The engine is qurry-core (shared with TUI and MCP)
@@ -123,7 +124,11 @@ pub fn run() {
             commands::disconnect,
             commands::run_query,
             commands::export_connections,
-            commands::export_data,
+            export::export_data,
+            export::export_prefs,
+            export::save_export_prefs,
+            export::export_preview,
+            export::export_sample,
             commands::cancel_job,
             commands::dba_reports,
             commands::driver_status,

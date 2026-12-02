@@ -177,8 +177,7 @@ pub async fn export_on(conn: &mut sqlx::MySqlConnection, sql: &str, out: &mut cr
     let mut stream = if prepared { conn.fetch(sqlx::query(sql)) } else { conn.fetch(sqlx::raw_sql(sql)) };
     while let Some(row) = stream.try_next().await? {
         if !out.has_header() {
-            let names: Vec<String> = row.columns().iter().map(|c| c.name().to_string()).collect();
-            out.header(&names).await?;
+            out.header(&columns_of(&row)).await?;
         }
         let vals: Vec<serde_json::Value> = (0..row.len()).map(|i| value(&row, i, prepared)).collect();
         out.row(&vals).await?;

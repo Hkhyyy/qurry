@@ -28,6 +28,8 @@ redis = { version = "1.7.1", features = ["tokio-comp", "connection-manager", "to
 dirs = "7"
 csv = "1"
 calamine = "=0.38.0"
+# Export to Excel (.xlsx): typed cells, rows streamed to temporary files (constant_memory). Its zip is calamine's
+rust_xlsxwriter = { version = "=0.105.0", features = ["constant_memory"] }
 regex = "1"
 minisign-verify = "0.3"
 # Order of releases and betas (0.3.1-beta.2 < 0.3.1), the same rules as the GUI updater

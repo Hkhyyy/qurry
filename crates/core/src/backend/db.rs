@@ -22,7 +22,7 @@ pub enum Pool {
     Plugin(std::sync::Arc<crate::plugin::PluginConn>),
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ColumnInfo {
     pub name: String,
@@ -448,8 +448,8 @@ pub async fn export_pg_on(conn: &mut sqlx::PgConnection, pool: &PgPool, sql: &st
     let mut stream = sqlx::query(sql).persistent(false).fetch(&mut *conn);
     while let Some(row) = stream.try_next().await? {
         if !out.has_header() {
-            let names: Vec<String> = row.columns().iter().map(|c| c.name().to_string()).collect();
-            out.header(&names).await?;
+            let cols: Vec<ColumnInfo> = row.columns().iter().map(|c| ColumnInfo { name: c.name().to_string(), type_name: c.type_info().name().to_string() }).collect();
+            out.header(&cols).await?;
             if row.columns().iter().any(|c| zoned(c.type_info().name())) {
                 zone = pool_zone(pool).await.unwrap_or(Zone::UTC);
             }
@@ -461,8 +461,8 @@ pub async fn export_pg_on(conn: &mut sqlx::PgConnection, pool: &PgPool, sql: &st
     if !out.has_header()
         && let Ok(desc) = (&mut *conn).describe(sql).await
     {
-        let names: Vec<String> = desc.columns().iter().map(|c| c.name().to_string()).collect();
-        out.header(&names).await?;
+        let cols: Vec<ColumnInfo> = desc.columns().iter().map(|c| ColumnInfo { name: c.name().to_string(), type_name: c.type_info().name().to_string() }).collect();
+        out.header(&cols).await?;
     }
     Ok(())
 }
