@@ -87,8 +87,10 @@ pub struct AppState {
     /// Tab id → its results with more rows to load, oldest first, at most KEPT_RESULTS (#239): they outlive the tab session, so
     /// loading more can reopen one on a new one, and the statements after one, so it can be read again on a connection of its own
     more: std::sync::Mutex<HashMap<String, Vec<Kept>>>,
-    /// Tab id → the data source and backend id of a load-more reading on a connection of its own (AppState::load_ended), for cancel_query
-    paging: std::sync::Mutex<HashMap<String, (String, i64)>>,
+    /// (tab id, result) → a load-more reading an earlier result on a connection of its own (AppState::load_ended), for cancel_query
+    paging: std::sync::Mutex<HashMap<(String, u64), std::sync::Arc<PageRead>>>,
+    /// Tab id → the connection reading an earlier result again, its cursor open for the next pages (AppState::load_ended)
+    rereads: std::sync::Mutex<HashMap<String, Reread>>,
     /// Tab id → its count of all rows under way (AppState::count_rows), for cancel_count
     counting: std::sync::Mutex<HashMap<String, Counting>>,
     /// Counts the console runs (Kept::run)
@@ -146,7 +148,7 @@ impl AppState {
     pub fn new(store: Store, secret_file: crate::secrets::SecretFile) -> Self {
         let history = crate::history::History::new(&store.dir());
         let audit = crate::audit::Audit::new(&store.dir());
-        Self { history, audit, store, pools: RwLock::new(HashMap::new()), sessions: RwLock::new(HashMap::new()), tunnels: RwLock::new(HashMap::new()), connecting: Default::default(), secret_file, last_used: Default::default(), last_ping: Default::default(), lost_tx: Default::default(), running: Default::default(), tab_manual: Default::default(), more: Default::default(), paging: Default::default(), counting: Default::default(), runs: Default::default(), jobs: Default::default(), mcp: false, cut_grids: false, temporary: Default::default(), command_passwords: Default::default(), reminded: Default::default(), clock: Default::default(), housekept: Default::default(), reconnecting: Default::default() }
+        Self { history, audit, store, pools: RwLock::new(HashMap::new()), sessions: RwLock::new(HashMap::new()), tunnels: RwLock::new(HashMap::new()), connecting: Default::default(), secret_file, last_used: Default::default(), last_ping: Default::default(), lost_tx: Default::default(), running: Default::default(), tab_manual: Default::default(), more: Default::default(), paging: Default::default(), rereads: Default::default(), counting: Default::default(), runs: Default::default(), jobs: Default::default(), mcp: false, cut_grids: false, temporary: Default::default(), command_passwords: Default::default(), reminded: Default::default(), clock: Default::default(), housekept: Default::default(), reconnecting: Default::default() }
     }
 }
 
@@ -236,6 +238,7 @@ pub async fn housekeeping(state: &AppState) -> Vec<(String, String)> {
     .await;
     // Not held below: closing a pool waits for its sessions' connections to come back
     drop(sessions);
+    state.close_idle_rereads().await;
     for base in bases {
         // A stopped tunnel's port is free for anyone on this machine: don't let the pools (keep-alive) connect to it again
         let cfg = state.store.get(&base).ok().flatten();

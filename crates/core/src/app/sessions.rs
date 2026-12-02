@@ -281,14 +281,11 @@ pub struct ClosedSession {
 
 impl AppState {
     pub async fn cancel_query(&self, tab_id: String) -> AppResult<bool> {
-        // A load-more of an earlier result reads on a connection of its own (load_ended): that is what runs
-        let paging = self.paging.lock().unwrap().get(&tab_id).cloned();
-        let (conn_id, pid) = match paging {
-            Some(p) => p,
-            None => match self.sessions.read().await.get(&tab_id) {
-                Some(e) => (e.conn_id.clone(), e.pid),
-                None => return Ok(false),
-            },
+        // A load-more of an earlier result reads on a connection of its own (load_ended): it stops too, with the console's statement
+        let paged = self.stop_pages(&tab_id).await;
+        let (conn_id, pid) = match self.sessions.read().await.get(&tab_id) {
+            Some(e) => (e.conn_id.clone(), e.pid),
+            None => return Ok(paged),
         };
         // A cancel opens a connection of its own and asks the server to stop the statement: it may run again. Through a tunnel that
         // carries nothing any more, the timeout closes it (drop_dead_tunnel), which ends the statement waiting there too
@@ -299,6 +296,7 @@ impl AppState {
         self.tab_manual.lock().unwrap().remove(&tab_id);
         self.lost_tx.lock().unwrap().remove(&tab_id);
         self.more.lock().unwrap().remove(&tab_id);
+        self.close_rereads(|t, _| t == tab_id).await;
         let _ = self.cancel_count(tab_id.clone()).await;
         // Cancel a running query first (otherwise the connection and cleanup stay tied up until it ends)
         let busy = self.sessions.read().await.get(&tab_id).is_some_and(|e| e.session.try_lock().is_err());

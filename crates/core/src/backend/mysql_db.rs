@@ -287,6 +287,10 @@ pub struct MySession {
     probe: bool,
     /// (SELECT statement, next OFFSET)
     more: Option<(String, usize)>,
+    /// Its pages read a result again after rows already read (reopen, #239): each in a read-only transaction. Until the next statement
+    reread: bool,
+    /// A connection of its own reading an earlier result again ran USE: closed when discarded, so the pool's connections keep their database
+    own_use: bool,
     /// Session::abandoned
     abandoned: bool,
     /// Characters of a long value a console page reads from now (store::grid_cut_chars, Session::set_cut), 0 = whole values
@@ -303,12 +307,15 @@ pub struct MySession {
     mariadb: bool,
 }
 
+/// Longer than InnoDB's 0.1 s cache of information_schema.innodb_trx (MySession::tx_wrote)
+const INNODB_TRX_FRESH: std::time::Duration = std::time::Duration::from_millis(150);
+
 impl MySession {
     pub async fn open(p: &MySqlPool) -> AppResult<Self> {
         let mut conn = p.acquire().await?;
         let (id, version): (u64, String) = sqlx::query_as("select connection_id(), cast(version() as char)").fetch_one(&mut *conn).await?;
         let mut s = Self {
-            conn, id: id as i64, manual: false, in_tx: false, changed: false, reads_outside_tx: false, ended: None, probe: true, more: None, abandoned: false,
+            conn, id: id as i64, manual: false, in_tx: false, changed: false, reads_outside_tx: false, ended: None, probe: true, more: None, reread: false, own_use: false, abandoned: false,
             cut: 0, cut_cols: Vec::new(), cut_at: 0, cut_list: "*".into(), row_bound: None, mariadb: version.contains("MariaDB"),
         };
         // Best effort: a MySQL-protocol server without transactions (ClickHouse, older StarRocks / Doris) still opens, without the probe
@@ -349,6 +356,9 @@ impl MySession {
     /// On tab close: roll back the open transaction and restore autocommit (so other pool users don't inherit it)
     pub async fn discard(&mut self) {
         self.more = None;
+        if self.own_use {
+            self.abandon();
+        }
         if self.manual || self.in_tx {
             let _ = self.conn.execute("ROLLBACK").await;
             self.in_tx = false;
@@ -488,6 +498,7 @@ impl MySession {
 
     async fn run_inner(&mut self, sql: &str, limit: usize) -> AppResult<QueryResult> {
         self.more = None;
+        self.reread = false;
         self.ended = None;
         if !self.in_tx {
             self.changed = false;
@@ -628,10 +639,23 @@ impl MySession {
 
     /// Open `m` on this new session after the rows its old session read, in the database it ran in (Session::reopen), with long
     /// values cut as this session cuts them
-    pub async fn reopen(&mut self, m: &crate::session::More, limit: usize) -> AppResult<QueryResult> {
+    /// Session::tx_wrote: the rows the session's open transaction changed (none listed: no transaction, so nothing written)
+    pub(crate) async fn tx_wrote(&mut self) -> Option<bool> {
+        // InnoDB serves the table from a cache refreshed when it is older than 0.1 s: after waiting longer than that since this
+        // session's last statement, the cache was refreshed after it (MySQL manual, "Persistence and Consistency of InnoDB
+        // Transaction and Locking Information")
+        tokio::time::sleep(INNODB_TRX_FRESH).await;
+        let sql = "select cast(trx_rows_modified as signed) from information_schema.innodb_trx where trx_mysql_thread_id = connection_id()";
+        let n: Option<i64> = sqlx::query_scalar(sql).persistent(false).fetch_optional(&mut *self.conn).await.ok()?;
+        Some(n.unwrap_or(0) > 0)
+    }
+
+    pub async fn reopen(&mut self, m: &crate::session::More, limit: usize, own: bool) -> AppResult<QueryResult> {
         if let Some(db) = m.schema.as_ref().filter(|d| !d.is_empty()) {
+            self.own_use |= own;
             self.conn.execute(format!("USE {}", qurry_shared::sql::quote_ident(crate::store::DbKind::Mysql, db)).as_str()).await?;
         }
+        self.reread = true;
         let columns = match self.wraps(&m.sql) {
             true => match describe(&mut self.conn, &m.sql).await {
                 Ok(c) => Some(c),
@@ -648,13 +672,14 @@ impl MySession {
     /// The next page of the result: up to `limit` rows, fewer when their values reach db::PAGE_BYTES first
     pub async fn fetch(&mut self, limit: usize) -> AppResult<QueryResult> {
         let Some((sql, offset)) = self.more.clone() else { return Err(AppError::Msg("No more rows".into())) };
-        // The page of a read outside the user's transaction (reading_first) runs as the read did
-        let read_first = self.reading_first() && self.begin_read().await;
+        // The page of a read outside the user's transaction (reading_first) runs as the read did; one read again (reread) read-only too
+        let first = self.reading_first();
+        let read_only = (first || self.reread) && !self.in_tx && self.begin_read().await;
         let r = self.read_page(&sql, offset, limit).await;
-        let mut r = match read_first {
+        let mut r = match read_only {
             true => {
                 self.end_read().await;
-                r.map_err(crate::session::read_first_refused)?
+                r.map_err(|e| if first { crate::session::read_first_refused(e) } else { crate::session::read_only_refused(e, crate::session::REREAD_WROTE) })?
             }
             false => r?,
         };
@@ -1476,7 +1501,7 @@ mod tests {
         assert_eq!(ids(&r), desc(250, 151));
         let m = crate::session::More { schema: s.database().await, ..s.more().unwrap() };
         let mut again = MySession::open(&p).await.unwrap();
-        assert_eq!(ids(&again.reopen(&m, 100).await.unwrap()), desc(150, 51));
+        assert_eq!(ids(&again.reopen(&m, 100, false).await.unwrap()), desc(150, 51));
         assert_eq!(ids(&again.fetch(100).await.unwrap()), desc(50, 1));
         s.run(&format!("drop table {table}"), 10).await.unwrap();
     }
