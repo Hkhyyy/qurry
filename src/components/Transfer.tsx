@@ -1,59 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { api, type BackupOptions, DataPreview, meta } from "../lib/api";
 import { useSharedReady } from "../lib/shared";
-import { autoMap, DataFormat, FORMATS, progressText } from "../lib/transfer";
-import { Button, Checkbox, Hint, IconButton, Modal, Named, Notice, ProgressBar, RadioGroup, SectionTitle, Select, StatusItem, Table, Td, Text, TextInput, Th } from "../ui";
-
-const LAST = "qurry.export";
-function lastChoice(): { format: DataFormat; clipboard: boolean } {
-  try {
-    const v = JSON.parse(localStorage.getItem(LAST) ?? "");
-    if (FORMATS.some((f) => f.id === v.format)) return { format: v.format, clipboard: !!v.clipboard };
-  } catch {
-    /* CSV file the first time */
-  }
-  return { format: "csv", clipboard: false };
-}
-
-/** Choose the format and target (file/clipboard) before exporting. The choice is remembered */
-export function ExportDialog({ what, onExport, onClose }: { what: string; onExport: (format: DataFormat, clipboard: boolean) => void; onClose: () => void }) {
-  const [c, setC] = useState(lastChoice);
-  const go = () => {
-    try {
-      localStorage.setItem(LAST, JSON.stringify(c));
-    } catch {
-      /* Export anyway even if saving fails */
-    }
-    onExport(c.format, c.clipboard);
-  };
-  return (
-    <Modal
-      title={<>Export {what}</>}
-      onClose={onClose}
-      onKeyDown={(e) => e.key === "Enter" && go()}
-      footer={
-        <>
-          <Button onClick={onClose}>Cancel</Button>
-          <Button variant="primary" autoFocus onClick={go}>
-            Export
-          </Button>
-        </>
-      }
-    >
-      <SectionTitle>Format</SectionTitle>
-      <RadioGroup value={c.format} onChange={(format) => setC({ ...c, format })} options={FORMATS.map((f) => ({ value: f.id, label: <b>{f.label}</b>, hint: f.hint }))} />
-      <SectionTitle>To</SectionTitle>
-      <RadioGroup
-        value={c.clipboard ? "clip" : "file"}
-        onChange={(v) => setC({ ...c, clipboard: v === "clip" })}
-        options={[
-          { value: "file", label: <b>File…</b>, hint: "all rows, choose where to save" },
-          { value: "clip", label: <b>Clipboard</b>, hint: "all rows, paste anywhere (up to 64 MB)" },
-        ]}
-      />
-    </Modal>
-  );
-}
+import { autoMap, progressText } from "../lib/transfer";
+import { Button, Checkbox, Hint, IconButton, Modal, Named, ProgressBar, RadioGroup, SectionTitle, Select, StatusItem, Table, Td, Text, TextInput, Th } from "../ui";
+import { ErrorText } from "./ErrorText";
 
 /** Import: pick file → preview → target column per file column (same names map automatically). Without table, a new table */
 export function ImportDialog({ target, schema, table, onImport, onClose }: {
@@ -177,7 +127,7 @@ export function ImportDialog({ target, schema, table, onImport, onClose }: {
           </Named>
         </Hint>
       )}
-      {err && <Notice tone="danger">{err}</Notice>}
+      {err && <ErrorText error={err} />}
     </Modal>
   );
 }

@@ -5,6 +5,7 @@ mod actions;
 mod columns;
 mod confirm;
 mod console;
+mod errors;
 mod explorer;
 mod keymap;
 mod marks;

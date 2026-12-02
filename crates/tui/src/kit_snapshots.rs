@@ -12,6 +12,8 @@ use ratatui::prelude::*;
 use ratatui::widgets::Paragraph;
 use serde_json::{json, Value};
 
+mod export;
+
 /// Terminal color → CSS (a common dark terminal palette, or a common light one for scenes in the light theme)
 fn css(c: Color, light: bool) -> Value {
     if light {
@@ -241,7 +243,7 @@ fn screens(h: &mut Harness, scenes: &mut Vec<Value>) {
         in_transaction: false,
         warning: None,
         editable: None,
-        notices: vec![], cut: vec![],
+        notices: vec![], cut: vec![], paging: Default::default(),
     };
     if let Some(crate::app::TabKind::Console(c)) = h.app.tabs.iter_mut().find(|t| t.id == id).map(|t| &mut t.kind) {
         c.results.ran(10, Some(0), None, String::new(), String::new(), "payment".into(), crate::grid::Grid::new(res));
@@ -262,7 +264,7 @@ fn screens(h: &mut Harness, scenes: &mut Vec<Value>) {
     scenes.push(app_scene(h, "Grid: loading more, NO_COLOR", "NO_COLOR=1: the same bar and words", 120, 26));
     h.app.color = crate::theme::ColorMode::TrueColor;
     // Loading more failed (#157): the reason wraps on the grid's last lines with the key that runs the result's statement again
-    let why = "Couldn't load more rows (F5 in the grid runs it again): The data source reconnected since this result was read (settings saved, disconnected, idle or connection lost), and the session was changed since (SET, RESET, USE or a statement that isn't a read), so a new connection wouldn't match. Run the query again to load more rows.";
+    let why = "Couldn't load more rows (F5 in the grid runs it again): the data source reconnected and the old session had a setting (it ran SET). Run the query again to load more rows. A new connection doesn't have it.";
     if let Some(g) = h.app.grid_mut() {
         (g.loading_more, g.more_error) = (false, Some(why.into()));
     }
@@ -270,8 +272,17 @@ fn screens(h: &mut Harness, scenes: &mut Vec<Value>) {
     h.app.focus = crate::app::Focus::Grid;
     scenes.push(app_scene(h, "Console: load more failed", "A load of more rows that failed keeps its reason on the grid's last lines, wrapped (here at 80 columns), with how to go on: the run key in the grid runs the result's statement again, not the editor's", 80, 26));
     (h.app.focus, h.app.status) = (crate::app::Focus::Editor, status);
+    // An earlier result of a run that can't load more (#239): the statement that ended its cursor says why at once, and the title
+    // has no count key (the same reason holds for counting)
+    let why = "Couldn't load more rows (F5 in the grid runs it again): it was read in a transaction that changed data. Run it again on its own to load more rows. Its cursor ended when the next statement ran (COMMIT). Another connection doesn't see that transaction's changes.";
     if let Some(g) = h.app.grid_mut() {
-        (g.result.truncated, g.more_error) = (false, None);
+        (g.result.truncated, g.more_session, g.more_error) = (true, Some("count".into()), Some(why.into()));
+    }
+    h.app.focus = crate::app::Focus::Grid;
+    scenes.push(app_scene(h, "Console: earlier result can't load more", "A result whose cursor a later statement of its run ended (here COMMIT after a change in the transaction) and that can't be read again: the reason on the grid's last lines right after the run, the `+` without the count key; the run key in the grid runs it on its own", 80, 26));
+    h.app.focus = crate::app::Focus::Editor;
+    if let Some(g) = h.app.grid_mut() {
+        (g.result.truncated, g.more_session, g.more_error) = (false, None, None);
     }
     // Count all rows (#233): the grid's title says which key counts them (the GUI's + on the row count); while it counts, the status
     // line shows it as a run (the Cancel key stops it on the server); then the total next to the loaded rows until the result runs again
@@ -307,7 +318,7 @@ fn screens(h: &mut Harness, scenes: &mut Vec<Value>) {
         in_transaction: false,
         warning: None,
         editable: None,
-        notices: vec![], cut: vec![],
+        notices: vec![], cut: vec![], paging: Default::default(),
     };
     if let Some(crate::app::TabKind::Console(c)) = h.app.tabs.iter_mut().find(|t| t.id == id).map(|t| &mut t.kind) {
         let mut g = crate::grid::Grid::new(wide);
@@ -359,7 +370,7 @@ fn screens(h: &mut Harness, scenes: &mut Vec<Value>) {
         in_transaction: false,
         warning: None,
         editable: Some(editable),
-        notices: vec![], cut: vec![],
+        notices: vec![], cut: vec![], paging: Default::default(),
     };
     let target = qurry_core::editable::EditTarget { schema: "public".into(), table: "users".into(), pk: vec!["id".into()], columns: vec!["id".into(), "user_name".into(), "email".into()] };
     if let Some(crate::app::TabKind::Console(c)) = h.app.tabs.iter_mut().find(|t| t.id == id).map(|t| &mut t.kind) {
@@ -530,7 +541,7 @@ fn screens(h: &mut Harness, scenes: &mut Vec<Value>) {
         in_transaction: false,
         warning: None,
         editable: None,
-        notices: vec![], cut: vec![],
+        notices: vec![], cut: vec![], paging: Default::default(),
     };
     if let Some(crate::app::TabKind::Console(c)) = h.app.tabs.iter_mut().find(|t| t.id == id).map(|t| &mut t.kind) {
         c.results.ran(10, Some(0), None, String::new(), String::new(), "payment_check".into(), crate::grid::Grid::new(res));
@@ -642,7 +653,7 @@ fn screens(h: &mut Harness, scenes: &mut Vec<Value>) {
         in_transaction: false,
         warning: None,
         editable: None,
-        notices: vec![], cut: vec![],
+        notices: vec![], cut: vec![], paging: Default::default(),
     };
     if let Some(crate::app::TabKind::Console(c)) = h.app.tabs.iter_mut().find(|t| t.id == id).map(|t| &mut t.kind) {
         c.results.ran(10, Some(0), None, String::new(), String::new(), "webhook_event".into(), crate::grid::Grid::new(res));
@@ -793,7 +804,7 @@ fn screens(h: &mut Harness, scenes: &mut Vec<Value>) {
         in_transaction: false,
         warning: None,
         editable: None,
-        notices: vec![], cut: vec![],
+        notices: vec![], cut: vec![], paging: Default::default(),
     };
     let timeout = "The report ran into its time limit (30 s, or a stricter one set on the server). The server may be busy or the statistics very large: try again later.\n(error returned from database: canceling statement due to statement timeout)";
     let info = |kind, id| qurry_core::dba::reports(kind).into_iter().find(|r| r.id == id);
@@ -1180,6 +1191,8 @@ async fn all_scenes() -> Vec<Value> {
     scenes.push(sequence_behind_scene().await);
     scenes.push(temporary_scene().await);
     search_scenes(&mut scenes).await;
+    export::export_scenes(&mut scenes).await;
+    error_scenes(&mut scenes).await;
     scenes
 }
 
@@ -1285,6 +1298,47 @@ async fn reconnect_scenes(scenes: &mut Vec<Value>) {
 }
 
 /// `qurry-tui --read-only postgres://…`: the temporary source at the top of the explorer, its mark before the long URL name
+/// Errors (#240): one line where they happen, i for Error Details (the GUI's Details… popover)
+async fn error_scenes(scenes: &mut Vec<Value>) {
+    use qurry_shared::error_text::{with_fields, ServerFields};
+    let mut h = Harness::new().await;
+    explorer(&mut h).await;
+    let drop = with_fields(
+        "error returned from database: cannot drop table users because other objects depend on it",
+        &ServerFields { code: Some("2BP01".into()), severity: Some("ERROR".into()), detail: Some("constraint orders_user_id_fkey on table orders depends on table users".into()), hint: Some("Use DROP ... CASCADE to drop the dependent objects too.".into()), ..Default::default() },
+    );
+    let id = h.console_with("-- clean up the test tables\ndrop table users;", 1, 17);
+    if let Some(crate::app::TabKind::Console(c)) = h.app.tabs.iter_mut().find(|t| t.id == id).map(|t| &mut t.kind) {
+        for (e, l) in [(false, "> select count(*) from orders".to_string()), (false, "1 row(s) retrieved in 4 ms".into()), (false, "> drop table users".into()), (true, drop.clone())] {
+            c.log(e, l);
+        }
+    }
+    (h.app.focus, h.app.status) = (crate::app::Focus::Grid, drop.clone());
+    scenes.push(app_scene(&mut h, "Errors: Output", "A failed statement in Output: one line, the server's message with its SQLSTATE in brackets as DataGrip writes it; i (Output focused) opens its Details. The status line says the line only", 120, 22));
+    h.key("i");
+    scenes.push(app_scene(&mut h, "Errors: Error Details", "i: Error Details, the whole text: the server's message with DETAIL and HINT (and WHERE, the position, the statement when there are); y copies it, Esc closes", 120, 22));
+    h.app.themes.theme = Some("light".into());
+    scenes.push(app_scene(&mut h, "Errors: Error Details (light)", "Theme Light: the same", 120, 22));
+    h.app.themes.theme = None;
+    h.key("Esc");
+    h.app.close_tab_now(h.app.active);
+    // The explorer: a load's error under its node, its first sentence only
+    h.app.tree.children.insert("prod|shop".into(), vec![crate::tree::Node::info("prod|shop", "prod", format!("⚠ {}", qurry_shared::errors::needs_tls_pg()))]);
+    h.app.tree.sel = 2;
+    (h.app.focus, h.app.status) = (crate::app::Focus::Tree, String::new());
+    scenes.push(app_scene(&mut h, "Errors: explorer", "A load that failed (here: no TLS): Qurry's first sentence under the node, cut at the explorer's edge; i on it opens the rest", 120, 22));
+    // The data source form: a failed test's line with ⌃d (i types into a field), the form's way on under it
+    let mut lan: ConnectionConfig = conn("lan", "LAN dev", "#28406e", false);
+    lan.host = "10.0.0.12".into();
+    h.app.conn_form(Some(lan));
+    if let Some(Popup::ConnForm(f)) = h.app.popup.as_mut() {
+        f.message = Some((false, format!("✕ {}\n(error communicating with database: TLS required)", qurry_shared::errors::needs_tls_pg())));
+        f.hint = Some("On a trusted network, Space turns on \"Allow unencrypted\" (selected), then ⌃t tests again.".into());
+    }
+    scenes.push(app_scene(&mut h, "Errors: data source form", "Test Connection failed: its line with ⌃d for the Details, then how to go on (Allow unencrypted); the form keeps its size", 120, 36));
+    h.app.popup = None;
+}
+
 async fn temporary_scene() -> Value {
     let mut h = Harness::new().await;
     explorer(&mut h).await;
@@ -1371,7 +1425,7 @@ fn shop_db(q: &str) -> Result<qurry_core::db::QueryResult, String> {
         in_transaction: false,
         warning: None,
         editable: None,
-        notices: vec![], cut: vec![],
+        notices: vec![], cut: vec![], paging: Default::default(),
     })
 }
 

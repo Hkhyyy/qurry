@@ -63,11 +63,11 @@ test("console result: the + counts its statement; ■ and ⌘F2 stop the count, 
   expect((await counted(page)).map((c: any) => c.table)).toEqual([null, null]);
 
   // A failure: why, in the status bar, and the + stays
-  const why = "Couldn't count the rows: counting runs it again, and it isn't a plain read (it calls a function with side effects such as nextval, or locks rows with FOR UPDATE, LOCK IN SHARE MODE …)";
+  const why = "Couldn't count the rows: it isn't a plain read. Counting runs it again, and it calls a function with side effects such as nextval, or locks rows with FOR UPDATE, LOCK IN SHARE MODE …";
   await setMock(page, "__mockCountDelay", 100);
   await setMock(page, "__mockCountError", why);
   await plus(page).click();
-  await expect(status(page)).toContainText("Couldn't count the rows: counting runs it again");
+  await expect(status(page)).toContainText("Couldn't count the rows: it isn't a plain read");
   await expect(info(page)).toHaveText("500+ rows");
   await expect(plus(page)).toBeVisible();
 

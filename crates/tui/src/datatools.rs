@@ -262,7 +262,7 @@ mod tests {
             in_transaction: false,
             warning: None,
             editable: None,
-            notices: vec![], cut: vec![],
+            notices: vec![], cut: vec![], paging: Default::default(),
         };
         let (title, text) = super::bar_chart(&r, 10, 30).unwrap();
         assert_eq!(title, "Chart: sum of amount by region");
@@ -292,7 +292,7 @@ mod tests {
             in_transaction: false,
             warning: None,
             editable: None,
-            notices: vec![], cut: vec![],
+            notices: vec![], cut: vec![], paging: Default::default(),
         };
         assert!(super::bar_chart(&r, 10, 30).is_none());
     }

@@ -21,7 +21,7 @@ pub fn redis_grid(d: &KeyDetail) -> Option<Grid> {
         in_transaction: false,
         warning: None,
         editable: None,
-        notices: vec![], cut: vec![],
+        notices: vec![], cut: vec![], paging: Default::default(),
     };
     Some(Grid::new(result))
 }
@@ -113,7 +113,7 @@ impl App {
         if reset {
             // The title's key count and d's list
             let (st, target) = (st.clone(), target.clone());
-            self.spawn_wait(&target.clone(), WaitFor::Redis(id), async move { st.redis_overview(target).await.map_err(err) }, move |a, r, seen| {
+            self.spawn_wait(&target.clone(), WaitFor::Redis(id), async move { st.redis_overview(target).await.map_err(app_err) }, move |a, r, seen| {
                 let Some(TabKind::Redis(t)) = a.tab_mut(id).map(|t| &mut t.kind) else { return };
                 match r {
                     Ok(o) => (t.dbs, t.counts_error) = (o.databases, None),
@@ -126,7 +126,7 @@ impl App {
             });
         }
         let asked = target.clone();
-        self.spawn_wait(&target.clone(), WaitFor::Redis(id), async move { st.redis_scan(target, cursor, pattern, 500, None).await.map_err(err) }, move |a, res, seen| {
+        self.spawn_wait(&target.clone(), WaitFor::Redis(id), async move { st.redis_scan(target, cursor, pattern, 500, None).await.map_err(app_err) }, move |a, res, seen| {
             // The tab switched databases meanwhile: these keys are the old one's
             let Some(t) = a.tab_mut(id).filter(|t| t.target == asked) else { return };
             let TabKind::Redis(r) = &mut t.kind else { return };
@@ -229,7 +229,7 @@ impl App {
         }
         let st = self.state.clone();
         let (k2, asked) = (key.clone(), target.clone());
-        self.spawn_wait(&target.clone(), WaitFor::Redis(id), async move { st.redis_key(target, k2, Some(1000)).await.map_err(err) }, move |a, res, seen| {
+        self.spawn_wait(&target.clone(), WaitFor::Redis(id), async move { st.redis_key(target, k2, Some(1000)).await.map_err(app_err) }, move |a, res, seen| {
             // A key of the database the tab showed before: its edits would go to the new one
             let Some(t) = a.tab_mut(id).filter(|t| t.target == asked) else { return };
             let TabKind::Redis(r) = &mut t.kind else { return };
@@ -384,7 +384,7 @@ impl App {
         };
         let st = self.state.clone();
         let shown = args.join(" ");
-        self.spawn_wait(&target.clone(), WaitFor::RedisRun(id), async move { st.redis_exec(target, args).await.map_err(err) }, move |a, res, seen| match res {
+        self.spawn_wait(&target.clone(), WaitFor::RedisRun(id), async move { st.redis_exec(target, args).await.map_err(app_err) }, move |a, res, seen| match res {
             Ok(v) => {
                 a.status = format!("{shown} → {}", crate::ui::format_reply(&v).lines().next().unwrap_or(""));
                 if rescan {

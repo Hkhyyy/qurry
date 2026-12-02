@@ -177,6 +177,7 @@ pub(super) fn draw_popup(f: &mut Frame, app: &mut App) {
             f.render_widget(List::new(items).block(panel(fit_hints(&hint, list.width.saturating_sub(2)), true)), list);
         }
         Popup::ConnForm(form) => draw_conn_form(f, area, form),
+        Popup::Export(form) => super::export::draw(f, area, form),
         Popup::Params { fields, sel, preview, kind, .. } => draw_params(f, area, fields, *sel, preview, *kind),
     }
 }
@@ -233,11 +234,20 @@ fn draw_scope(f: &mut Frame, area: Rect, name: String, e: &crate::scope::ScopeEd
 /// A message, sized by word wrap so a long line isn't cut off in a narrow terminal. Text taller than the window scrolls from row
 /// `scroll` with the keys on the last line; returns the scroll used and the rows of text shown
 fn draw_message(f: &mut Frame, area: Rect, title: &str, text: &str, scroll: u16) -> (u16, u16) {
-    let lines: Vec<Line<'static>> = text.lines().map(|l| Line::raw(l.to_string())).collect();
-    let r = centered(area, 90, (wrapped_height(&lines, 90u16.min(area.width.saturating_sub(4)).saturating_sub(2)) + 4).min(30));
+    // Error Details (#240): the server's lines in the error color, and y copies it all
+    let details = title == crate::app::ERROR_DETAILS;
+    let lines: Vec<Line<'static>> = text
+        .lines()
+        .map(|l| if details && l.starts_with('[') { Line::styled(l.to_string(), Style::default().fg(DANGER)) } else { Line::raw(l.to_string()) })
+        .collect();
+    let r = centered(area, 90, (wrapped_height(&lines, 90u16.min(area.width.saturating_sub(4)).saturating_sub(2)) + 4 + u16::from(details)).min(30));
     let mut body = popup(f, r, format!(" {} (Esc) ", disp(title)));
-    if wrapped_height(&lines, body.width) > body.height {
-        body = keys_at_bottom(f, body, key_hints(&[("↑↓ PgUp PgDn", "scroll"), ("Esc", "close")]));
+    let long = wrapped_height(&lines, body.width) > body.height.saturating_sub(u16::from(details));
+    match (details, long) {
+        (true, true) => body = keys_at_bottom(f, body, key_hints(&[("y", "copy"), ("↑↓ PgUp PgDn", "scroll"), ("Esc", "close")])),
+        (true, false) => body = keys_at_bottom(f, body, key_hints(&[("y", "copy"), ("Esc", "close")])),
+        (false, true) => body = keys_at_bottom(f, body, key_hints(&[("↑↓ PgUp PgDn", "scroll"), ("Esc", "close")])),
+        (false, false) => {}
     }
     (scrolled(f, body, lines, scroll), body.height)
 }

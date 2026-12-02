@@ -113,13 +113,18 @@ pub(super) fn draw_pane(f: &mut Frame, app: &mut App, idx: usize, body: Rect, fo
             }
             // The panel's title is the result tab strip: Output, then one tab per statement (click or ⌥. / ⌥, to pick)
             let tabs_hit = if c.results.grid().is_none() {
+                // An error is one line (#240); the last one names i (Error Details) while Output is focused
+                let last_err = c.output.iter().rposition(|(e, _)| *e).filter(|_| focus == Focus::Grid);
+                let width = res.width.saturating_sub(2);
                 let lines: Vec<Line> = c
                     .output
                     .iter()
-                    .rev()
-                    .take(res.height as usize)
-                    .rev()
-                    .map(|(e, s)| Line::styled(s.clone(), Style::default().fg(if *e { DANGER } else if s.starts_with(WARNING) || s.starts_with(SERVER_WARNING) { WARN } else if s.contains("> ") { ACCENT } else { Color::Gray })))
+                    .enumerate()
+                    .skip(c.output.len().saturating_sub(res.height as usize))
+                    .map(|(i, (e, s))| match e {
+                        true => error_line(s, (Some(i) == last_err).then_some("i"), &[], width),
+                        false => Line::styled(s.clone(), Style::default().fg(if s.starts_with(WARNING) || s.starts_with(SERVER_WARNING) { WARN } else if s.contains("> ") { ACCENT } else { Color::Gray })),
+                    })
                     .collect();
                 let block = panel("", focus == Focus::Grid);
                 let inner = block.inner(res);
@@ -172,8 +177,9 @@ pub(super) fn draw_pane(f: &mut Frame, app: &mut App, idx: usize, body: Rect, fo
                 if let Some(n) = tt.grid.as_ref().filter(|g| g.dirty()).map(|g| g.edits.len() + g.deleted.len() + g.added) {
                     hint.push(Span::styled(format!("   · {n} pending change(s) not saved yet ({k_submit} submit · {} revert)", disp("⌃z")), Style::default().fg(Color::Yellow)));
                 }
-                let first = e.lines().next().unwrap_or_default().to_string();
-                f.render_widget(Paragraph::new(vec![Line::styled(format!(" ✗ {first}"), Style::default().fg(DANGER)), Line::from(hint)]), msg);
+                // The error's one line (#240), i for its Details
+                let line = error_line(e, Some("i"), &[], msg.width.saturating_sub(1));
+                f.render_widget(Paragraph::new(vec![Line::from([vec![Span::raw(" ")], line.spans].concat()), Line::from(hint)]), msg);
                 rest
             } else {
                 grid
@@ -223,11 +229,11 @@ pub(super) fn draw_pane(f: &mut Frame, app: &mut App, idx: usize, body: Rect, fo
             // Where the grid is drawn (mouse hits): below the message when a refresh failed
             let mut area = grid;
             match (&mut d.grid, &d.error) {
-                (None, Some(e)) => f.render_widget(Paragraph::new(e.as_str()).style(Style::default().fg(DANGER)).wrap(Wrap { trim: false }).block(panel(" Error ", focus == Focus::Grid)), grid),
+                (None, Some(e)) => f.render_widget(Paragraph::new(error_line(e, Some("i"), &[], grid.width.saturating_sub(2))).block(panel(" Error ", focus == Focus::Grid)), grid),
                 (Some(g), Some(e)) => {
                     let [msg, rest] = Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).areas(grid);
                     let age = d.loaded.map(|t| format!(" from {} s ago", t.elapsed().as_secs())).unwrap_or_default();
-                    let text = format!(" Refresh failed, showing data{age}: {}", e.lines().next().unwrap_or(""));
+                    let text = format!(" Refresh failed, showing data{age}: {} (i: details)", qurry_shared::error_text::one_line(&qurry_shared::error_text::error_view(e, None)));
                     f.render_widget(Paragraph::new(text).style(Style::default().fg(WARN)).wrap(Wrap { trim: false }), msg);
                     g.render(f, rest, title, focus == Focus::Grid, color, &align);
                     area = rest;

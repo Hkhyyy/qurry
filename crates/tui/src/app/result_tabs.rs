@@ -271,7 +271,7 @@ mod tests {
             in_transaction: false,
             warning: None,
             editable: None,
-            notices: vec![], cut: vec![],
+            notices: vec![], cut: vec![], paging: Default::default(),
         })
     }
     const S3: [&str; 3] = ["select * from customers", "select * from orders where status = 'paid'", "select * from payments limit 5"];

@@ -159,7 +159,7 @@ test.describe("Explain on other kinds", () => {
 
 // The backend's message for a Commit cut off by a lost connection (app.rs: `{e} — {COMMIT_UNKNOWN_ERR}`), and one that just failed
 const commitLost =
-  "Connection reset by peer (os error 54) — connection lost while committing, so it is unknown whether the changes were committed. Check the data before you run them again (the next run reconnects).";
+  "Connection reset by peer (os error 54) — the commit's outcome is unknown: the connection was lost while committing. Check the data before you run them again (the next run reconnects).";
 for (const [msg, title] of [
   [commitLost, "Commit outcome unknown"],
   ["Session closed", "Commit failed"],
@@ -184,7 +184,9 @@ for (const [msg, title] of [
     await dialog(page).getByRole("button", { name: "OK" }).click();
     await expect(status(page)).toContainText(msg);
     await expect(resultTabs(page).first()).toHaveAttribute("aria-selected", "true");
-    await expect(page.locator(".work-layer:visible .output-log")).toContainText(msg);
+    // Output: its one line, Qurry's first sentence (#240)
+    // Its one line keeps the outcome and what to do (#240)
+    await expect(page.locator(".work-layer:visible .output-log .ui-err-text").last()).toContainText(msg === commitLost ? "Connection reset by peer — the commit's outcome is unknown: the connection was lost while committing. Check the data" : msg);
   });
 }
 
@@ -310,7 +312,7 @@ test("a console result's load-more is the grid's ■, not the console's: ▶ sta
   await expect(grid.getByRole("button", { name: /^Reload Page/ })).toHaveCount(0);
   // ■ cancels the fetch in flight: the 500 rows stay, the grid says why no more came, ↻ is back
   await grid.getByRole("button", { name: "Cancel (⌘F2)" }).click();
-  await expect(work(page).locator(".grid-more-error")).toHaveText("Couldn't load more rows: ERROR: canceling statement due to user request");
+  await expect(work(page).locator(".grid-more-error-row .ui-err-text")).toHaveText("Couldn't load more rows: ERROR: canceling statement due to user request");
   await expect(work(page).locator(".tb-info").first()).toHaveText("500+ rows");
   await expect(grid.getByRole("button", { name: "Reload Page (⌘r)" })).toBeVisible();
 });
@@ -351,7 +353,7 @@ test("a console result whose load-more fails keeps the reason in its grid (#80)"
   await page.keyboard.press("Meta+Enter");
   await expect(work(page).locator(".tb-info").first()).toHaveText("500+ rows");
   await work(page).locator(".grid-scroll").first().evaluate((el) => (el.scrollTop = el.scrollHeight));
-  await expect(work(page).locator(".grid-more-error")).toHaveText("Couldn't load more rows: Session closed");
+  await expect(work(page).locator(".grid-more-error-row .ui-err-text")).toHaveText("Couldn't load more rows: Session closed");
   await expect(work(page).getByRole("button", { name: "Run again" })).toBeVisible();
   await expect(work(page).locator(".tb-info").first()).toHaveText("500+ rows");
 });

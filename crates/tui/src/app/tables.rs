@@ -90,7 +90,7 @@ impl App {
                 let pk = cols.iter().filter(|c| c.is_pk).map(|c| c.name.clone()).collect::<Vec<_>>();
                 let names: Vec<(String, String)> = cols.iter().map(|c| (c.name.clone(), c.data_type.clone())).collect();
                 let loaded = (!cols.is_empty()).then(|| super::status_items::loaded(cols));
-                let r = r.map_err(err);
+                let r = r.map_err(app_err);
                 (pk, (names, loaded), r)
             },
             move |a, (pk, (cols, loaded), r), seen| {
@@ -148,7 +148,7 @@ impl App {
                                 Some(g) => g.result.columns.clone(),
                                 None => cols.into_iter().map(|(name, type_name)| qurry_core::db::ColumnInfo { name, type_name }).collect(),
                             };
-                            let empty = qurry_core::db::QueryResult { columns, rows: vec![], rows_affected: 0, truncated: false, elapsed_ms: 0, has_result_set: true, in_transaction: false, warning: None, editable: None, notices: vec![], cut: vec![] };
+                            let empty = qurry_core::db::QueryResult { columns, rows: vec![], rows_affected: 0, truncated: false, elapsed_ms: 0, has_result_set: true, in_transaction: false, warning: None, editable: None, notices: vec![], cut: vec![], paging: Default::default() };
                             let mut g = Grid::new(empty);
                             g.set_user_widths(widths);
                             g.set_layout(layout);
@@ -256,7 +256,7 @@ impl App {
         let Some((schema, table)) = tt.ddl_of.clone().filter(|_| tt.has_structure()) else { return };
         tt.structure = None;
         let st = self.state.clone();
-        self.spawn(async move { st.table_structure(target, schema, table).await.map_err(err) }, move |a, r| {
+        self.spawn(async move { st.table_structure(target, schema, table).await.map_err(app_err) }, move |a, r| {
             if let Some(TabKind::Text(tt)) = a.tab_mut(id).map(|t| &mut t.kind) {
                 tt.structure = Some(r);
             }
@@ -473,7 +473,7 @@ impl App {
                 let r = match fake {
                     // Tests: the stand-in database gets the statements, in order
                     Some(f) => stmts.iter().try_fold(0, |n, s| f(s).map(|r| n + r.rows_affected)).map(|rows| qurry_core::app::BatchResult { rows, warning: None }),
-                    None => st.submit_edits(target.clone(), tab.clone(), stmts).await.map_err(err),
+                    None => st.submit_edits(target.clone(), tab.clone(), stmts).await.map_err(app_err),
                 };
                 // Pending now, or ended by the failure (a deadlock, a lost connection)
                 let in_tx = match &tab {
@@ -484,7 +484,7 @@ impl App {
                     (Err(e), Some(s)) => s.fix(&st, target, e, filled).await,
                     _ => None,
                 };
-                (r.map_err(|e| match fix { Some(f) => format!("{e}\n\n{}\n{}", f.text, f.sql), None => e }), in_tx)
+                (r.map_err(|e| match fix { Some(f) => qurry_shared::error_text::append(&e, &format!("\n\n{}\n{}", f.text, f.sql)), None => e }), in_tx)
             },
             move |a, (r, in_tx)| {
                 if let Some(TabKind::Console(c)) = a.tab_mut(id).map(|t| &mut t.kind) {
@@ -511,7 +511,8 @@ impl App {
                             a.notice("Submitted, with a warning".into(), w);
                         }
                     }
-                    Err(e) => a.notice("Submit failed".into(), e),
+                    // The whole text, the database's fields read (#240)
+                    Err(e) => a.notice("Submit failed".into(), qurry_shared::error_text::error_view(&e, None).details),
                 }
             },
         );

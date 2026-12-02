@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
-import { Button, IconButton, Notice, Text } from "../ui";
+import { Button, IconButton, Text } from "../ui";
 import { IcStop } from "../ui/icons";
 import { keyTitle } from "../lib/shortcuts";
 import type { RedisLoad } from "../features/redis/useRedisLoad";
 import { elapsedText } from "./RunningBar";
+import { ErrorText } from "./ErrorText";
 
 /** Past this the time shows beside Loading… (a quick load never flickers a number) */
 const SHOW_TIME_MS = 1000;
@@ -36,14 +37,18 @@ function Loading({ since, label = "Loading", onCancel }: { since: number; label?
 /** The Terminal's line on its way (a reconnect it waits on has Cancel in the toast) */
 export const Running = ({ since }: { since: number }) => <Loading since={since} label="Running" />;
 
-/** A failed load: its reason in full and Retry (the status bar says it too) */
+/** A failed load: its reason in one line (the rest in Details) and Retry */
 export const LoadFailed = ({ error, onRetry }: { error: string; onRetry: () => void }) => (
-  <Notice tone="danger" className="rd-load-error">
-    <span className="rd-load-why">{error}</span>
-    <Button size="sm" onClick={onRetry}>
-      Retry
-    </Button>
-  </Notice>
+  <ErrorText
+    error={error}
+    look="bar"
+    className="rd-load-error"
+    actions={
+      <Button size="sm" onClick={onRetry}>
+        Retry
+      </Button>
+    }
+  />
 );
 
 /** Where a Redis browser load's result goes, while it isn't there: Loading… with ■, or the failure with Retry; nothing when idle */

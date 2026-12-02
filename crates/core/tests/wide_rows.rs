@@ -135,7 +135,7 @@ async fn wide_rows_through_a_slow_link() {
         for _ in 0..3 {
             let mark = wire.down.load(Relaxed);
             let t = Instant::now();
-            let m = st.fetch_more(tab.clone(), None).await.unwrap();
+            let m = st.fetch_more(tab.clone(), None, None).await.unwrap();
             pages.push(t.elapsed().as_secs_f64());
             bytes.push(wire.down.load(Relaxed) - mark);
             assert!(m.rows.len() == 500 || (cut == 0 && (1..500).contains(&m.rows.len())), "cut {cut}: {} rows", m.rows.len());

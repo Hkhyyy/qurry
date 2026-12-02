@@ -22,11 +22,18 @@ pub enum Pool {
     Plugin(std::sync::Arc<crate::plugin::PluginConn>),
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ColumnInfo {
     pub name: String,
     pub type_name: String,
+}
+
+/// A column known by its name only (its type unknown: values are written as they are)
+impl From<&str> for ColumnInfo {
+    fn from(name: &str) -> Self {
+        ColumnInfo { name: name.into(), type_name: String::new() }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -55,10 +62,36 @@ pub struct QueryResult {
     /// mysql::cut_projection); AppState::fetch_values reads the whole value
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cut: Vec<[usize; 2]>,
+    /// A console result's rows after the first page (#239): how to load them, or why they can't be. Boxed: the apps keep many
+    /// results (a TUI tab's grid holds one inline)
+    #[serde(flatten)]
+    pub paging: Box<Paging>,
+}
+
+/// A console result's rows after the first page (AppState::run_query; the apps' grids follow it)
+#[derive(Debug, Default, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Paging {
+    /// It has more rows to load: AppState::fetch_more and count_rows find it by this id, also after later statements ran
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_id: Option<u64>,
+    /// It has more rows (truncated), but they can't be loaded: why, and what to do
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_more: Option<String>,
+    /// This statement ended the cursor of an earlier result of the tab, and that one can't load more any more
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended: Option<Ended>,
+}
+
+/// An earlier result that can't load more (Paging::ended): its Paging::result_id, and why
+#[derive(Debug, Clone, Serialize)]
+pub struct Ended {
+    pub id: u64,
+    pub why: String,
 }
 
 pub(crate) fn query_result(columns: Vec<ColumnInfo>, rows: Vec<Vec<Value>>, rows_affected: u64, truncated: bool, start: Instant, has_result_set: bool) -> QueryResult {
-    QueryResult { columns, rows, rows_affected, truncated, elapsed_ms: start.elapsed().as_millis() as u64, has_result_set, in_transaction: false, warning: None, editable: None, notices: vec![], cut: vec![] }
+    QueryResult { columns, rows, rows_affected, truncated, elapsed_ms: start.elapsed().as_millis() as u64, has_result_set, in_transaction: false, warning: None, editable: None, notices: vec![], cut: vec![], paging: Default::default() }
 }
 
 /// Max connections per DB (number of tabs + metadata queries such as the tree and autocomplete)
@@ -388,7 +421,7 @@ pub(crate) async fn run_pg_on(conn: &mut sqlx::PgConnection, sql: &str, limit: u
         in_transaction: false,
         warning: None,
         editable: None,
-        notices: vec![], cut: vec![],
+        notices: vec![], cut: vec![], paging: Default::default(),
     })
 }
 
@@ -412,7 +445,7 @@ pub async fn run_on(conn: &mut sqlx::PgConnection, sql: &str, limit: usize) -> A
         }
     }
     let rows = pg_values(conn, &columns, &rows, &mut None).await;
-    Ok(QueryResult { columns, rows, rows_affected: 0, truncated, elapsed_ms: start.elapsed().as_millis() as u64, has_result_set: true, in_transaction: false, warning: None, editable: None, notices: vec![], cut: vec![] })
+    Ok(QueryResult { columns, rows, rows_affected: 0, truncated, elapsed_ms: start.elapsed().as_millis() as u64, has_result_set: true, in_transaction: false, warning: None, editable: None, notices: vec![], cut: vec![], paging: Default::default() })
 }
 
 /// Export on an already acquired connection of `pool` (possibly a read-only transaction). The time zone for timestamptz is read
@@ -422,23 +455,36 @@ pub async fn export_pg_on(conn: &mut sqlx::PgConnection, pool: &PgPool, sql: &st
     let mut stream = sqlx::query(sql).persistent(false).fetch(&mut *conn);
     while let Some(row) = stream.try_next().await? {
         if !out.has_header() {
-            let names: Vec<String> = row.columns().iter().map(|c| c.name().to_string()).collect();
-            out.header(&names).await?;
+            let cols: Vec<ColumnInfo> = row.columns().iter().map(|c| ColumnInfo { name: c.name().to_string(), type_name: c.type_info().name().to_string() }).collect();
+            out.header(&cols).await?;
             if row.columns().iter().any(|c| zoned(c.type_info().name())) {
                 zone = pool_zone(pool).await.unwrap_or(Zone::UTC);
             }
         }
-        let vals: Vec<Value> = (0..row.len()).map(|i| pg_value(&row, i, &zone)).collect();
+        let vals: Vec<Value> = (0..row.len()).map(|i| export_value(&row, i, &zone)).collect();
         out.row(&vals).await?;
     }
     drop(stream);
     if !out.has_header()
         && let Ok(desc) = (&mut *conn).describe(sql).await
     {
-        let names: Vec<String> = desc.columns().iter().map(|c| c.name().to_string()).collect();
-        out.header(&names).await?;
+        let cols: Vec<ColumnInfo> = desc.columns().iter().map(|c| ColumnInfo { name: c.name().to_string(), type_name: c.type_info().name().to_string() }).collect();
+        out.header(&cols).await?;
     }
     Ok(())
+}
+
+/// A value as an export writes it: pg_value, but a bytea whole (the grid shows its first 64 bytes), so SQL INSERT writes it back
+fn export_value(row: &PgRow, i: usize, zone: &Zone) -> Value {
+    if row.columns()[i].type_info().name() == "BYTEA" {
+        return row.try_get::<Option<Vec<u8>>, _>(i).ok().flatten().map_or(Value::Null, |b| Value::from(hex_value(&b)));
+    }
+    pg_value(row, i, zone)
+}
+
+/// Bytes as the grid writes them, whole: 0x and upper-case hex
+pub(crate) fn hex_value(b: &[u8]) -> String {
+    format!("0x{}", b.iter().map(|x| format!("{x:02X}")).collect::<String>())
 }
 
 pub(crate) fn cell_text(v: &Value) -> String {

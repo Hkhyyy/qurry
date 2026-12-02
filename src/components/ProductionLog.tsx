@@ -3,6 +3,7 @@ import { AuditEntry, auditLog, DbKind } from "../lib/api";
 import { shared } from "../lib/shared";
 import { Badge, Button, List, ListItem, Modal, Named, Notice, SearchField, SectionTitle, Text } from "../ui";
 import { SqlBlock } from "./SqlBlock";
+import { ErrorText } from "./ErrorText";
 
 type Tone = "neutral" | "warn" | "danger" | "accent";
 /** Tone of each result word qurry-shared's audit::status gives */
@@ -86,7 +87,7 @@ export function ProductionLog({ connId, kindOf, onOpenUndo, onClose }: { connId:
       }
     >
       <SearchField autoFocus className="hist-filter" placeholder="Type to filter" value={q} onChange={(e) => (setQ(e.target.value), setIdx(0))} />
-      {err && <Notice tone="danger">{err}</Notice>}
+      {err && <ErrorText error={err} />}
       <div className="hist-body">
         <List boxed className="hist-list" empty="Nothing yet. Changes you run on a Production data source show up here.">
           {list.map((e, i) => {
@@ -123,7 +124,7 @@ export function ProductionLog({ connId, kindOf, onOpenUndo, onClose }: { connId:
                   {cur.error && ` (${cur.error})`}
                 </Notice>
               ) : (
-                cur.error && <Notice tone="danger">{cur.error}</Notice>
+                cur.error && <ErrorText error={cur.error} />
               )}
               <SectionTitle>Undo</SectionTitle>
               {cur.undo ? <SqlBlock className="audit-undo" sql={cur.undo} kind={kindOf(cur.connId)} /> : <Text tone="muted">{(!unknown && cur.note) || "No undo for this statement."}</Text>}

@@ -303,6 +303,12 @@ pub(super) fn popup_key(app: &mut App, k: KeyEvent) {
                     });
                 }
                 KeyCode::Char('t') if k.modifiers.contains(KeyModifiers::CONTROL) => test_form(app, &mut form),
+                // A failed test's Details (#240; i would type into the field)
+                KeyCode::Char('d') if k.modifiers.contains(KeyModifiers::CONTROL) && form.message.as_ref().is_some_and(|m| !m.0) => {
+                    let text = form.message.as_ref().map(|m| m.1.trim_start_matches("✕ ").to_string()).unwrap_or_default();
+                    app.popup = Some(Popup::ConnForm(form));
+                    return app.error_details(&text, None);
+                }
                 KeyCode::Char('s') if k.modifiers.contains(KeyModifiers::CONTROL) => return save_form(app, form),
                 KeyCode::Enter => return save_form(app, form),
                 // A disabled field (ConnForm::disabled) doesn't change
@@ -359,6 +365,7 @@ pub(super) fn popup_key(app: &mut App, k: KeyEvent) {
             app.popup = Some(Popup::ConnForm(form));
         }
         p @ Popup::Params { .. } => params_key(app, p, k),
+        Popup::Export(form) => super::export::key(app, form, k),
     }
 }
 
@@ -366,6 +373,14 @@ pub(super) fn popup_key(app: &mut App, k: KeyEvent) {
 /// the scroll in range). A Note closing goes back to what it was opened from; a question under it comes up quiet, so a second
 /// press meant for the notice (or typing that goes on) doesn't answer it
 fn message_key(app: &mut App, p: Popup, k: KeyEvent) {
+    // Error Details (#240): y copies the whole text and the popup stays
+    if let (KeyCode::Char('y'), Popup::Message { title, text } | Popup::Note { title, text, .. }) = (k.code, &p)
+        && title == crate::app::ERROR_DETAILS
+    {
+        let text = text.clone();
+        app.popup = Some(p);
+        return super::clipboard::copy(app, &text);
+    }
     let page = app.hits.popup_page.max(1);
     let s = app.popup_scroll;
     app.popup_scroll = match k.code {
@@ -531,27 +546,6 @@ mod tests {
         assert!(saved.read_only, "read_only reverted");
         assert_eq!(saved.host, "db.internal");
         assert_eq!(saved.scope.databases, Some(vec!["shop".to_string(), "@default".to_string()]));
-    }
-
-    /// Export (x): format → file/clipboard → path (extension follows the format)
-    #[tokio::test]
-    async fn export_asks_format_then_destination() {
-        let mut h = Harness::new().await;
-        h.table_tab("users", &["id"], &[&["1"]], &["id"]);
-        h.key("x");
-        let labels = |h: &Harness| match &h.app.popup {
-            Some(crate::app::Popup::Palette(p)) => p.items.iter().map(|i| i.label.clone()).collect::<Vec<_>>(),
-            _ => panic!("no chooser"),
-        };
-        assert_eq!(labels(&h), ["CSV", "TSV", "JSON", "SQL INSERT", "Markdown"]);
-        h.key("Down");
-        h.key("Down");
-        h.key("Enter");
-        assert_eq!(labels(&h), ["File…", "Clipboard"]);
-        h.key("Enter");
-        let Some(crate::app::Popup::Input { title, input, .. }) = &h.app.popup else { panic!("no path input") };
-        assert_eq!(title, "Export JSON to file");
-        assert!(input.lines()[0].ends_with("/Downloads/users.json"), "{:?}", input.lines());
     }
 
     /// Import: read the file, match columns by name, show what goes in, and ask

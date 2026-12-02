@@ -79,6 +79,7 @@ export const ScreenGridLoadingMore = { ...by("Grid: loading more"), name: "Scree
 export const ScreenGridLoadingMoreNoColor = { ...by("Grid: loading more, NO_COLOR"), name: "Screen · Grid: loading more, NO_COLOR" };
 // #157: a failed load keeps its reason on the grid, wrapped, with the run key that runs the result's statement again
 export const ScreenConsoleLoadMoreFailed = { ...by("Console: load more failed"), name: "Small · Console: load more failed (80 columns)" };
+export const ScreenConsoleEarlierCantLoadMore = { ...by("Console: earlier result can't load more"), name: "Small · Console: earlier result can't load more (80 columns)" };
 export const ScreenGridCountRows = { ...by("Grid: count rows"), name: "Screen · Grid: count rows (#)" };
 export const ScreenGridCountingRows = { ...by("Grid: counting rows"), name: "Screen · Grid: counting rows" };
 export const ScreenGridRowsCounted = { ...by("Grid: rows counted"), name: "Screen · Grid: rows counted" };
@@ -157,3 +158,18 @@ export const ThemeDracula = { ...by("Theme: Dracula"), name: "Theme · Dracula" 
 export const ThemeOneDark = { ...by("Theme: One Dark"), name: "Theme · One Dark" };
 export const ThemeSolarizedDark = { ...by("Theme: Solarized Dark"), name: "Theme · Solarized Dark" };
 export const ThemeSolarizedLight = { ...by("Theme: Solarized Light"), name: "Theme · Solarized Light" };
+// Export Data (x, #241): one form with the format's options, rows and output, and the preview (the GUI's: GUI › Export Data)
+export const ExportCsv = { ...by("Export form: CSV"), name: "Export · CSV" };
+export const ExportCsvLight = { ...by("Export form: CSV (light)"), name: "Export · CSV (light)" };
+export const ExportCsvSmall = { ...by("Export form: CSV, 80×24"), name: "Export · CSV (80×24)" };
+export const ExportExcel = { ...by("Export form: Excel"), name: "Export · Excel" };
+export const ExportExcelLight = { ...by("Export form: Excel (light)"), name: "Export · Excel (light)" };
+export const ExportSql = { ...by("Export form: SQL INSERT"), name: "Export · SQL INSERT" };
+export const ExportJson = { ...by("Export form: JSON"), name: "Export · JSON" };
+export const ExportClipboard = { ...by("Export form: TSV selection to clipboard"), name: "Export · TSV selection to the clipboard" };
+// #240: an error is one line where it happens; i opens Error Details (the GUI's Details… popover)
+export const ErrorsOutput = { ...by("Errors: Output"), name: "Screen · Errors: Output (one line, i details)" };
+export const ErrorsDetails = { ...by("Errors: Error Details"), name: "Screen · Errors: Error Details (i)" };
+export const ErrorsDetailsLight = { ...by("Errors: Error Details (light)"), name: "Light · Errors: Error Details (i)" };
+export const ErrorsExplorer = { ...by("Errors: explorer"), name: "Screen · Errors: explorer" };
+export const ErrorsForm = { ...by("Errors: data source form"), name: "Screen · Errors: data source form (⌃d)" };

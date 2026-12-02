@@ -7,7 +7,7 @@ test("switching reports drops the previous report's error while the new one load
   await treeNode(page, "[DEV] shop_app").click({ button: "right" });
   await menuItem(page, "Tools").hover();
   await menuItem(page, "Users & Privileges").click();
-  const error = page.locator(".dba .ui-notice", { hasText: "permission denied" });
+  const error = page.locator(".dba .ui-err", { hasText: "permission denied" });
   await expect(error).toBeVisible();
   // The toolbar names the denied report, not the list's first one
   await expect(page.locator(".dba-report")).toHaveValue("roles");
@@ -20,7 +20,7 @@ test("switching reports drops the previous report's error while the new one load
   // Counted once inside the loading window: an auto-retrying assertion would also pass once the load ends
   expect(await error.count(), "the denied report's error stays on the next report while it loads: reset error and loadedAt with the result in DbaReport's report-switch effect").toBe(0);
   await expect(page.locator(".dba-bar").getByRole("button", { name: "Refresh" })).toBeVisible();
-  await expect(page.locator(".dba .ui-notice")).toHaveCount(0);
+  await expect(page.locator(".dba .ui-err")).toHaveCount(0);
 });
 
 const openReport = async (page: Page, node: string, report: string) => {
@@ -83,7 +83,7 @@ test("the picker lists through the report's database, and says what to do when i
   // The error isn't an option (a native select is as wide as its longest option): it shows above the report and as the tooltip
   const why = /^Couldn't list the databases: permission denied for database "shop_app"[\s\S]*Data Source Properties › General › Database/;
   await expect(db.locator("option")).toHaveText(["shop_app"]);
-  await expect(page.locator(".work-layer:visible .dba-dbs-error")).toHaveText(why);
+  await expect(page.locator(".work-layer:visible .dba-dbs-error .ui-err-text")).toHaveText(why);
   await expect(db).toHaveAttribute("title", why);
 });
 
@@ -96,13 +96,13 @@ test("picking a database the account can't connect to keeps the list and the sel
   const db = page.locator(".work-layer:visible .dba-db");
   await expect(db.locator("option")).toHaveText(["shop_app", "postgres", "shop_app_test"]);
   await db.selectOption("shop_app_test");
-  await expect(page.locator(".work-layer:visible .dba .ui-notice")).toContainText("Couldn't connect to database shop_app_test");
+  await expect(page.locator(".work-layer:visible .dba .ui-err")).toContainText("Couldn't connect to database shop_app_test");
   await db.focus();
   await expect(db.locator("option")).toHaveText(["shop_app_test", "postgres", "shop_app"]);
   await expect(page.locator(".work-layer:visible .dba-dbs-error")).toHaveCount(0);
   expect((await db.boundingBox())!.width).toBeLessThanOrEqual(240);
   await db.selectOption("postgres");
-  await expect(page.locator(".work-layer:visible .dba .ui-notice")).toHaveCount(0);
+  await expect(page.locator(".work-layer:visible .dba .ui-err")).toHaveCount(0);
 });
 
 test("the database picker lists once the report is shown: its first click opens the whole list", async ({ page }) => {

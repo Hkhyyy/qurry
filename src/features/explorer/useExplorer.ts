@@ -22,6 +22,7 @@ import type { Group } from "../tabs/types";
 import type { useTabs } from "../tabs/useTabs";
 import { useWorkspacesStore } from "../workspaces/store";
 import type { useWorkspaces } from "../workspaces/useWorkspaces";
+import { errorView } from "../../lib/errorText";
 
 type Deps = {
   setStatus: (s: string) => void;
@@ -281,7 +282,7 @@ export function useExplorer({ setStatus, refresh, setTabMenu, activate, addTab, 
     try {
       setQuickDoc({ title: fqn(info), text: await ddlText(info), kind: info.conn.kind });
     } catch (e) {
-      setQuickDoc({ title: fqn(info), text: String(e) });
+      setQuickDoc({ title: fqn(info), text: errorView(e).details });
     }
   };
   /** Jump to Query Console…: this data source's consoles + New Query Console */

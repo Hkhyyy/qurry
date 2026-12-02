@@ -865,7 +865,7 @@ pub async fn key_ddl(m: &RedisConn, key: &str) -> AppResult<String> {
 
 pub async fn export(m: &RedisConn, line: &str, out: &mut crate::transfer::Exporter) -> AppResult<()> {
     let r = run(m, line, 1_000_000).await?;
-    out.header(&r.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>()).await?;
+    out.header(&r.columns).await?;
     for row in &r.rows {
         out.row(row).await?;
     }

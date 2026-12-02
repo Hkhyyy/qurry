@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { ConnectionView, fake, FakePreview, subset, SubsetPlan, SubsetSpec } from "../lib/api";
 import { ask, notice } from "../lib/dialogs";
 import { Badge, Button, Checkbox, Field, Hint, Modal, Named, Notice, SectionTitle, Select, Table, Td, Text, TextInput, Th } from "../ui";
+import { ErrorText } from "./ErrorText";
 
 const MAX_ROWS = 100_000;
 
@@ -63,7 +64,7 @@ export function GenerateDataDialog({ target, schema, table, production, onDone, 
         <TextInput className="w-port" autoFocus value={rows} onChange={(e) => setRows(e.target.value)} onKeyDown={(e) => e.key === "Enter" && valid && pv && !busy && run()} />
         <Text tone="muted">up to {MAX_ROWS.toLocaleString("en-US")}</Text>
       </div>
-      {err && <Notice tone="danger">{err}</Notice>}
+      {err && <ErrorText error={err} />}
       {pv?.warnings.map((w) => (
         <Notice key={w} tone="warn">
           {w}
@@ -220,7 +221,7 @@ export function CopyRowsDialog({ source, schema, table, conn, conns, onDone, onC
           Mask personal data (email, phone, people's names, address, ID / card numbers, passwords, birth dates, IP)
         </Checkbox>
       </Named>
-      {err && <Notice tone="danger">{err}</Notice>}
+      {err && <ErrorText error={err} />}
       {plan && (
         <>
           <SectionTitle>{plan.total.toLocaleString("en-US")} rows from {plan.tables.length} tables (in insert order)</SectionTitle>

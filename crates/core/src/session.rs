@@ -59,6 +59,12 @@ pub struct PgSession {
     /// How the open cursor reads each column (cut_projection), empty when it reads whole values; cut_at = the cut it was declared with
     cut_cols: Vec<CutAs>,
     cut_at: usize,
+    /// The cursor reads a result again after rows already read (reopen, #239): in a read-only transaction, so a function in it that
+    /// writes can't change anything again. Until the next statement
+    reread: bool,
+    /// A connection of its own reading an earlier result again (Session::reread `own`): the search_path to set back before it goes
+    /// back to the pool
+    restore_path: Option<String>,
 }
 
 /// How a cursor wrapped by cut_projection reads a column
@@ -138,7 +144,9 @@ pub(crate) fn cut_cells(rows: &mut [Vec<Value>], how: &[CutAs], at: usize) -> Ve
 }
 
 /// Why loading more needs a new session: saving the source's settings, Disconnect and the idle drop close the tab sessions (app::drop_pool)
-pub const RECONNECTED: &str = "The data source reconnected since this result was read (settings saved, disconnected, idle or connection lost)";
+pub const RECONNECTED: &str = "the data source reconnected";
+/// Why a data source reconnects: after RECONNECTED's reason and action, for Details
+pub const RECONNECTED_WHY: &str = "A data source reconnects when its settings are saved, it is disconnected or dropped for being idle, or its connection is lost; the result's session ended with the old connection.";
 
 /// A result with more rows to load, kept outside its session so loading more can reopen it on a new one after the session was
 /// closed (AppState::fetch_more)
@@ -220,9 +228,28 @@ pub fn sets_session(sql: &str, kind: crate::store::DbKind) -> bool {
     })
 }
 
-/// Whether the text leaves the session in a state a new connection lacks, so a result can't go on there (AppState::fetch_more):
-/// sets_session, or anything that isn't a read (a temp table, set_config(), SELECT … INTO a variable). Not transaction control
-/// (More::tx covers it), nor a statement that only picks the schema (SET search_path, USE), which Session::reopen sets again
+/// The kind of the first statement in the text that leaves the session with state a new connection lacks (its first word: SET,
+/// CREATE for a temporary table, SELECT for set_config(), CALL …), which then holds for as long as the session (SessionEntry::changed):
+/// sets_session, and anything that is neither a read nor a plain change of data or schema. Not transaction control (SET
+/// TRANSACTION too: a transaction's own reads and writes are asked of the server, Session::tx_wrote), a statement that only picks
+/// the schema (SET search_path, USE: Session::reopen sets it again), a read, a row change or DDL on a table that isn't temporary
+/// (the data, not the session), or EXPLAIN
+pub(crate) fn session_state(sql: &str, kind: crate::store::DbKind) -> Option<String> {
+    crate::sql::split_statements(sql, kind).into_iter().find_map(|(a, b)| {
+        let one = &sql[a..b];
+        let s = strip_comments_lead(one);
+        let mut words = s.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty());
+        let (first, second) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+        let tx = ["begin", "start", "commit", "rollback", "end", "abort", "savepoint", "release"].contains(&first) || (first == "set" && second == "transaction");
+        let temporary = s.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w == "temp" || w == "temporary");
+        let data = ["insert", "update", "delete", "merge", "replace", "truncate", "copy", "comment", "grant", "revoke", "analyze", "vacuum", "refresh", "cluster", "reindex", "alter", "drop", "create", "explain"].contains(&first) && !temporary;
+        let state = !first.is_empty() && !tx && !picks_schema(one) && (sets_session(one, kind) || (!data && !crate::guard::is_read(one, kind)));
+        state.then(|| first.to_uppercase())
+    })
+}
+
+/// Whether the text changes data or the session (anything not a read), so an earlier result's next rows read again wouldn't line
+/// up (Kept::later). Not transaction control, nor a statement that only picks the schema
 pub(crate) fn changes_session(sql: &str, kind: crate::store::DbKind) -> bool {
     crate::sql::split_statements(sql, kind).into_iter().any(|(a, b)| {
         let one = &sql[a..b];
@@ -254,12 +281,20 @@ pub(crate) fn plain_read(sql: &str, kind: crate::store::DbKind) -> bool {
 /// A read run outside the console's transaction (Session::set_reads_outside_tx) runs in a read-only one, so a function in it that
 /// writes can't commit by itself: the server refuses it (PostgreSQL 25006, MySQL 1792), and the error says how to run it
 pub(crate) fn read_first_refused(e: AppError) -> AppError {
+    read_only_refused(e, qurry_shared::errors::READ_FIRST_WROTE)
+}
+
+/// What a result read again after its rows (reopen, #239) says when the statement tried to write in its read-only transaction
+pub(crate) const REREAD_WROTE: &str = "Nothing was changed: loading more ran it again in a read-only transaction and it tried to change data (a function that writes?). Run it again on its own to load more rows.";
+
+/// A statement refused in a read-only transaction (PostgreSQL 25006, MySQL 1792), with `why` after the server's words
+pub(crate) fn read_only_refused(e: AppError, why: &str) -> AppError {
     let code = match &e {
         AppError::Db(sqlx::Error::Database(d)) => d.code().map(|c| c.to_string()),
         _ => None,
     };
     if code.as_deref() == Some("25006") || crate::mysql::error_number(&e) == Some(1792) {
-        AppError::Msg(format!("{e}\n{}", qurry_shared::errors::READ_FIRST_WROTE))
+        e.wrapped(format!("{e}\n{why}"))
     } else {
         e
     }
@@ -280,7 +315,7 @@ impl PgSession {
     pub async fn open(pool: &PgPool) -> AppResult<Self> {
         let mut conn = pool.acquire().await?;
         let pid: i32 = sqlx::query_scalar("select pg_backend_pid()").fetch_one(&mut *conn).await?;
-        Ok(Self { conn, pid, cursor_open: false, cursor_sql: String::new(), columns: Vec::new(), origins: Vec::new(), manual: false, in_tx: false, changed: false, reads_outside_tx: false, cursor_used: std::time::SystemTime::now(), idle_closed: false, fetched: 0, zone: None, zone_set: false, abandoned: false, cut: 0, cut_cols: Vec::new(), cut_at: 0 })
+        Ok(Self { conn, pid, cursor_open: false, cursor_sql: String::new(), columns: Vec::new(), origins: Vec::new(), manual: false, in_tx: false, changed: false, reads_outside_tx: false, cursor_used: std::time::SystemTime::now(), idle_closed: false, fetched: 0, zone: None, zone_set: false, abandoned: false, cut: 0, cut_cols: Vec::new(), cut_at: 0, reread: false, restore_path: None })
     }
 
     /// keep-alive: so idle session connections are not dropped
@@ -323,6 +358,20 @@ impl PgSession {
         if self.manual || self.in_tx {
             let _ = self.conn.execute("ROLLBACK").await;
             self.in_tx = false;
+        }
+        if let Some(path) = self.restore_path.take()
+            && sqlx::query("select pg_catalog.set_config('search_path', $1, false)").bind(&path).persistent(false).execute(&mut *self.conn).await.is_err()
+        {
+            self.conn.close_on_drop();
+        }
+    }
+
+    /// A read-only refusal said as reading_first or reread has it
+    fn refused(&self, e: AppError) -> AppError {
+        match (self.reading_first(), self.reread) {
+            (true, _) => read_first_refused(e),
+            (false, true) => read_only_refused(e, REREAD_WROTE),
+            _ => e,
         }
     }
 
@@ -441,6 +490,7 @@ impl PgSession {
 
     async fn run_inner(&mut self, sql: &str, limit: usize, read_first: bool) -> AppResult<QueryResult> {
         self.close_cursor().await;
+        self.reread = false;
         self.idle_closed = false;
         self.origins.clear();
         let start = Instant::now();
@@ -499,7 +549,7 @@ impl PgSession {
     fn cursor_tx(&self) -> &'static str {
         if self.user_tx() {
             "SAVEPOINT dbtool_sp"
-        } else if self.reading_first() {
+        } else if self.reading_first() || self.reread {
             "BEGIN READ ONLY"
         } else {
             "BEGIN"
@@ -633,16 +683,21 @@ impl PgSession {
         (self.cursor_open || self.idle_closed).then(|| More { sql: self.cursor_sql.clone(), fetched: self.fetched, tx: self.user_tx(), schema: None })
     }
 
-    /// Open `m` on this new session after the rows its old session read, and fetch the next `limit` rows (Session::reopen)
-    async fn reopen(&mut self, m: &More, limit: usize) -> AppResult<QueryResult> {
+    /// Open `m` on this new session after the rows its old session read, and fetch the next `limit` rows (Session::reread), in a
+    /// read-only transaction. own = a connection of its own, whose search_path is set back when it is discarded
+    async fn reopen(&mut self, m: &More, limit: usize, own: bool) -> AppResult<QueryResult> {
         if let Some(path) = &m.schema {
+            if own && self.restore_path.is_none() {
+                self.restore_path = Some(sqlx::query_scalar("select current_setting('search_path')").persistent(false).fetch_one(&mut *self.conn).await?);
+            }
             sqlx::query("select pg_catalog.set_config('search_path', $1, false)").bind(path).persistent(false).execute(&mut *self.conn).await?;
         }
+        self.reread = true;
         (self.cursor_sql, self.fetched) = (m.sql.clone(), m.fetched);
         self.columns.clear();
         if let Err(e) = self.declare(&self.after_fetched()).await {
             self.rollback().await;
-            return Err(e);
+            return Err(self.refused(e));
         }
         self.fetch(limit).await
     }
@@ -699,7 +754,7 @@ impl PgSession {
             Ok(r) => r,
             Err(e) => {
                 self.rollback().await;
-                return Err(if self.reading_first() { read_first_refused(e.into()) } else { e.into() });
+                return Err(self.refused(e.into()));
             }
         };
         if self.columns.is_empty() {
@@ -906,14 +961,15 @@ impl Session {
         }
     }
     /// The current result if it has more rows to load. schema: also read the console's schema (search_path · database()), which
-    /// costs a round trip, so only once per result
+    /// costs a round trip, so only once per result. Read in a transaction too: one in which only reads ran can be read again
+    /// elsewhere (app::pools::refusal)
     pub async fn more(&mut self, schema: bool) -> Option<More> {
         let mut m = match self {
             Session::Pg(s) => s.more(),
             Session::My(s) => s.more(),
             Session::Redis(_) | Session::Plugin(_) => None,
         }?;
-        if schema && !m.tx {
+        if schema {
             m.schema = match self {
                 Session::Pg(s) => sqlx::query_scalar("select current_setting('search_path')").persistent(false).fetch_one(&mut *s.conn).await.ok(),
                 Session::My(s) => s.database().await,
@@ -922,17 +978,33 @@ impl Session {
         }
         Some(m)
     }
+    /// Whether the open transaction wrote anything, as the server says (#239): PostgreSQL gives a transaction an id at its first
+    /// write (txid_current_if_assigned, 12+), MySQL counts the rows it changed (information_schema.innodb_trx, which needs the
+    /// PROCESS privilege). None: it can't tell, and a result read in it is then taken as read in a transaction that wrote
+    pub async fn tx_wrote(&mut self) -> Option<bool> {
+        match self {
+            Session::Pg(s) => sqlx::query_scalar::<_, bool>("select txid_current_if_assigned() is not null").persistent(false).fetch_one(&mut *s.conn).await.ok(),
+            Session::My(s) => s.tx_wrote().await,
+            Session::Redis(_) | Session::Plugin(_) => None,
+        }
+    }
     /// Open a result whose session was closed (Session::more of it) on this new session, after the rows already read
     pub async fn reopen(&mut self, m: &More, limit: usize) -> AppResult<QueryResult> {
-        let r = match self {
-            Session::Pg(s) => s.reopen(m, limit).await,
-            Session::My(s) => s.reopen(m, limit).await,
-            Session::Redis(_) | Session::Plugin(_) => Err(AppError::Msg("No more rows".into())),
-        };
-        r.map_err(|e| AppError::Quoted {
-            text: format!("{RECONNECTED}, and reopening the result on the new connection failed ({e}). Run the query again to load more rows."),
+        self.reread(m, limit, false).await.map_err(|e| AppError::Quoted {
+            text: format!("{RECONNECTED} and reopening the result on the new connection failed. Run the query again to load more rows. {RECONNECTED_WHY} The error: {e}"),
             log: format!("reopening the result on a new connection failed: {}", crate::logfile::error_kind(&e)),
         })
+    }
+    /// Read `m` on this session after the rows already read (reopen, and an earlier result's load-more on a connection of its
+    /// own: AppState::load_ended), with the server's error as it is
+    /// In a read-only transaction (a function in it that writes is refused). own = a connection of its own (AppState::load_ended):
+    /// its schema is set back (PostgreSQL) or it is closed (MySQL USE) when discarded, so the pool's connections keep their own
+    pub async fn reread(&mut self, m: &More, limit: usize, own: bool) -> AppResult<QueryResult> {
+        match self {
+            Session::Pg(s) => s.reopen(m, limit, own).await,
+            Session::My(s) => s.reopen(m, limit, own).await,
+            Session::Redis(_) | Session::Plugin(_) => Err(AppError::Msg("No more rows".into())),
+        }
     }
     pub async fn set_manual(&mut self, manual: bool) -> AppResult<()> {
         match self {
@@ -1562,3 +1634,4 @@ mod tests {
         failed_snapshot_keeps_the_change(connect(&s.cfg, s.password.as_deref()).await.unwrap(), "create database if not exists audit_hardening_s", "drop database audit_hardening_s").await;
     }
 }
+

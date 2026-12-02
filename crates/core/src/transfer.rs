@@ -9,7 +9,10 @@ use serde_json::Value;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub use crate::export::{Dest, Encoder, ExportSpec, Exported, Exporter};
+pub(crate) use crate::export::sql_literal;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Format {
     Csv,
@@ -17,12 +20,13 @@ pub enum Format {
     Json,
     Sql,
     Markdown,
-    /// Import only: first sheet of Excel (.xlsx · .xlsm · .xls) · OpenDocument (.ods)
+    /// Export: an .xlsx workbook. Import: the first sheet of Excel (.xlsx · .xlsm · .xls) · OpenDocument (.ods)
     Xlsx,
 }
 
 impl Format {
-    pub const ALL: [Format; 5] = [Format::Csv, Format::Tsv, Format::Json, Format::Sql, Format::Markdown];
+    /// What export offers, in the order the dialog and the form list them
+    pub const ALL: [Format; 6] = [Format::Csv, Format::Tsv, Format::Xlsx, Format::Json, Format::Sql, Format::Markdown];
 
     pub fn ext(self) -> &'static str {
         match self {
@@ -83,222 +87,12 @@ impl Job {
     pub fn progress(&self) -> (u64, u64, u64) {
         (self.rows.load(Ordering::Relaxed), self.done.load(Ordering::Relaxed), self.total.load(Ordering::Relaxed))
     }
-    fn check(&self) -> AppResult<()> {
+    pub(crate) fn check(&self) -> AppResult<()> {
         if self.cancelled() { Err(AppError::Msg(CANCELLED.into())) } else { Ok(()) }
     }
 }
 
 pub const CANCELLED: &str = "Cancelled";
-
-// ───────── Export: text per format ─────────
-
-/// Builds lines per format. table = target of SQL INSERT (quoted name)
-pub struct Encoder {
-    pub format: Format,
-    pub kind: DbKind,
-    pub table: String,
-    cols: Vec<String>,
-    rows: u64,
-}
-
-impl Encoder {
-    pub fn new(format: Format, kind: DbKind, table: impl Into<String>) -> Self {
-        Encoder { format, kind, table: table.into(), cols: vec![], rows: 0 }
-    }
-
-    pub fn header(&mut self, cols: &[String]) -> String {
-        self.cols = cols.to_vec();
-        match self.format {
-            // Excel is import only (export blocks it)
-            Format::Csv | Format::Tsv | Format::Xlsx => self.delimited(cols.iter().map(|c| c.as_str())),
-            Format::Json => "[".into(),
-            Format::Sql => String::new(),
-            Format::Markdown => {
-                let names: Vec<String> = cols.iter().map(|c| md_cell(c)).collect();
-                format!("| {} |\n|{}\n", names.join(" | "), " --- |".repeat(cols.len()))
-            }
-        }
-    }
-
-    pub fn row(&mut self, vals: &[Value]) -> String {
-        self.rows += 1;
-        match self.format {
-            Format::Csv | Format::Tsv | Format::Xlsx => {
-                let cells: Vec<String> = vals.iter().map(crate::db::cell_text).collect();
-                self.delimited(cells.iter().map(|c| c.as_str()))
-            }
-            Format::Json => {
-                let obj: serde_json::Map<String, Value> = self.cols.iter().cloned().zip(vals.iter().cloned()).collect();
-                format!("{}  {}", if self.rows == 1 { "\n" } else { ",\n" }, Value::Object(obj))
-            }
-            Format::Sql => {
-                let cols: Vec<String> = self.cols.iter().map(|c| crate::sql::quote_ident(self.kind, c)).collect();
-                let vals: Vec<String> = vals.iter().map(|v| sql_literal(self.kind, v)).collect();
-                format!("INSERT INTO {} ({}) VALUES ({});\n", self.table, cols.join(", "), vals.join(", "))
-            }
-            Format::Markdown => {
-                let cells: Vec<String> = vals.iter().map(|v| md_cell(&crate::db::cell_text(v))).collect();
-                format!("| {} |\n", cells.join(" | "))
-            }
-        }
-    }
-
-    pub fn footer(&self) -> String {
-        match self.format {
-            Format::Json if self.rows == 0 => "]\n".into(),
-            Format::Json => "\n]\n".into(),
-            _ => String::new(),
-        }
-    }
-
-    pub fn rows(&self) -> u64 {
-        self.rows
-    }
-
-    fn delimited<'a>(&self, cells: impl Iterator<Item = &'a str>) -> String {
-        let d = if self.format == Format::Tsv { '\t' } else { ',' };
-        let mut line = cells
-            .map(|c| if c.contains([d, '"', '\n', '\r']) { format!("\"{}\"", c.replace('"', "\"\"")) } else { c.to_string() })
-            .collect::<Vec<_>>()
-            .join(&d.to_string());
-        line.push('\n');
-        line
-    }
-}
-
-/// SQL value: NULL · numbers · TRUE/FALSE as is, the rest quoted (MySQL also escapes backslashes)
-pub(crate) fn sql_literal(kind: DbKind, v: &Value) -> String {
-    match v {
-        Value::Null => "NULL".into(),
-        Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
-        Value::Number(n) => n.to_string(),
-        other => {
-            let mut s = crate::db::cell_text(other).replace('\'', "''");
-            if kind == DbKind::Mysql {
-                s = s.replace('\\', "\\\\");
-            }
-            format!("'{s}'")
-        }
-    }
-}
-
-/// Markdown table cell: keep | and newlines from breaking the table
-fn md_cell(s: &str) -> String {
-    s.replace('|', "\\|").replace("\r\n", "<br>").replace('\n', "<br>")
-}
-
-
-// ───────── Export: file / clipboard ─────────
-
-/// Where to: a file, or text for the clipboard (in memory)
-#[derive(Clone, Debug)]
-pub enum Dest {
-    File(std::path::PathBuf),
-    Clipboard,
-}
-
-/// Up to this much for the clipboard (larger goes to a file)
-const CLIPBOARD_MAX: usize = 64 << 20;
-
-enum Out {
-    File(tokio::io::BufWriter<tokio::fs::File>),
-    Mem(Vec<u8>),
-}
-
-/// Writes rows in the given format. Bumps job progress per row and stops if cancelled
-pub struct Exporter {
-    enc: Encoder,
-    out: Out,
-    job: Arc<Job>,
-    header: bool,
-    /// Bytes that may be written to the file (MCP export). None = no limit
-    max_bytes: Option<u64>,
-    written: u64,
-}
-
-/// Finished export: row count and text (for the clipboard)
-pub struct Exported {
-    pub rows: u64,
-    pub text: Option<String>,
-}
-
-impl Exporter {
-    pub async fn create(enc: Encoder, dest: &Dest, job: Arc<Job>) -> AppResult<Self> {
-        let out = match dest {
-            Dest::File(p) => {
-                let mut f = tokio::io::BufWriter::new(tokio::fs::File::create(p).await?);
-                // CSV files get a BOM (so Excel doesn't garble non-ASCII text)
-                if enc.format == Format::Csv {
-                    tokio::io::AsyncWriteExt::write_all(&mut f, "\u{FEFF}".as_bytes()).await?;
-                }
-                Out::File(f)
-            }
-            Dest::Clipboard => Out::Mem(vec![]),
-        };
-        Ok(Exporter { enc, out, job, header: false, max_bytes: None, written: 0 })
-    }
-
-    /// To a CSV file (MCP · old API)
-    pub async fn csv_file(path: &std::path::Path) -> AppResult<Self> {
-        Self::create(Encoder::new(Format::Csv, DbKind::Postgres, ""), &Dest::File(path.into()), Job::new()).await
-    }
-
-    /// Sets the writable size (stops with an error when exceeded)
-    pub fn max_bytes(mut self, n: u64) -> Self {
-        self.max_bytes = Some(n);
-        self
-    }
-
-    async fn write(&mut self, s: String) -> AppResult<()> {
-        self.written += s.len() as u64;
-        if let Some(m) = self.max_bytes.filter(|m| self.written > *m) {
-            return Err(AppError::Msg(format!("The export is over {} MB — narrow the query", m >> 20)));
-        }
-        match &mut self.out {
-            Out::File(f) => tokio::io::AsyncWriteExt::write_all(f, s.as_bytes()).await?,
-            Out::Mem(v) => {
-                if v.len() + s.len() > CLIPBOARD_MAX {
-                    return Err(AppError::Msg(format!("Too large for the clipboard (over {} MB). Export to a file instead.", CLIPBOARD_MAX >> 20)));
-                }
-                v.extend_from_slice(s.as_bytes())
-            }
-        }
-        Ok(())
-    }
-
-    pub fn has_header(&self) -> bool {
-        self.header
-    }
-
-    pub async fn header(&mut self, cols: &[String]) -> AppResult<()> {
-        self.header = true;
-        let s = self.enc.header(cols);
-        self.write(s).await
-    }
-
-    pub async fn row(&mut self, vals: &[Value]) -> AppResult<()> {
-        self.job.check()?;
-        let s = self.enc.row(vals);
-        self.write(s).await?;
-        self.job.rows.fetch_add(1, Ordering::Relaxed);
-        self.job.done.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    }
-
-    pub async fn finish(mut self) -> AppResult<Exported> {
-        let s = self.enc.footer();
-        self.write(s).await?;
-        let rows = self.enc.rows();
-        let text = match self.out {
-            Out::File(mut f) => {
-                tokio::io::AsyncWriteExt::flush(&mut f).await?;
-                None
-            }
-            Out::Mem(v) => Some(String::from_utf8_lossy(&v).into_owned()),
-        };
-        Ok(Exported { rows, text })
-    }
-}
 
 // ───────── Import: reading files ─────────
 
@@ -498,35 +292,33 @@ impl AppState {
         self.jobs.lock().unwrap().get(job_id).cloned()
     }
 
-    /// Exports the full query result. table = target of SQL INSERT (schema, name). Deletes the partial file on failure · cancel
-    pub async fn export(&self, id: String, sql: String, format: Format, dest: Dest, table: Option<(String, String)>, job_id: String) -> AppResult<Exported> {
+    /// Exports the full query result (run again to the end). Deletes the partial file on failure · cancel
+    pub async fn export(&self, id: String, sql: String, spec: ExportSpec, job_id: String) -> AppResult<Exported> {
         let job = self.job(&job_id).unwrap_or_else(|| self.start_job(&job_id));
         // Its connections and tunnel are in use until it ends (in_use)
         let _running = self.job_running(&id);
         let r = async {
-            if format == Format::Xlsx {
-                return Err(AppError::Msg("Excel is for import only — export as CSV to open it in Excel".into()));
+            if spec.format == Format::Xlsx && matches!(spec.dest, Dest::Clipboard) {
+                return Err(crate::export::xlsx_to_clipboard());
             }
-            self.check_read_only(&id, &sql)?;
             let kind = self.kind_of(&id)?;
+            self.check_read_only(&id, &sql)?;
+            // All rows runs the statement again: only a plain read, never a change the Production confirm let through once (#241)
+            if !qurry_shared::guard::reruns_as_read(&sql, kind) {
+                return Err(AppError::Msg(qurry_shared::guard::RERUN_NOT_READ.into()));
+            }
             let pool = checked_pool(self, &id).await?;
-            let q = |s: &str| crate::sql::quote_ident(kind, s);
-            let table = match table {
-                Some((s, t)) if !s.is_empty() => format!("{}.{}", q(&s), q(&t)),
-                Some((_, t)) => q(&t),
-                None => "result".into(),
-            };
             if let Some(n) = dispatch!(pool, b => b.estimate_rows(&sql).await) {
                 job.total.store(n, Ordering::Relaxed);
             }
-            let mut out = Exporter::create(Encoder::new(format, kind, table), &dest, job.clone()).await?;
+            let mut out = Exporter::create(spec.encoder(kind), &spec.dest, job.clone()).await?;
             pool.export(&sql, &mut out).await?;
             out.finish().await
         }
         .await;
         self.end_job(&job_id);
-        if let (Err(_), Dest::File(p)) = (&r, &dest) {
-            let _ = std::fs::remove_file(p);
+        if let (Err(_), Dest::File(p)) = (&r, &spec.dest) {
+            let _ = std::fs::remove_file(crate::export::partial(p));
         }
         r
     }
@@ -776,13 +568,13 @@ mod tests {
         sql("create table qurry_tr_dst (like qurry_tr_src)").await.unwrap();
 
         // Clipboard: returned as text
-        let e = st.export("t".into(), "select id, name from qurry_tr_src order by id limit 2".into(), Format::Markdown, Dest::Clipboard, None, "j0".into()).await.unwrap();
+        let e = st.export("t".into(), "select id, name from qurry_tr_src order by id limit 2".into(), crate::transfer::ExportSpec::new(Format::Markdown, Dest::Clipboard, None), "j0".into()).await.unwrap();
         assert_eq!(e.text.unwrap(), "| id | name |\n| --- | --- |\n| 1 | n1 |\n| 2 | n2 |\n");
 
         // Exporting to a file and importing again gives the same result for each format (CSV · TSV · JSON)
         for f in [Format::Csv, Format::Tsv, Format::Json] {
             let path = dir.join(format!("out.{}", f.ext()));
-            let e = st.export("t".into(), "select * from qurry_tr_src".into(), f, Dest::File(path.clone()), None, "j1".into()).await.unwrap();
+            let e = st.export("t".into(), "select * from qurry_tr_src".into(), crate::transfer::ExportSpec::new(f, Dest::File(path.clone()), None), "j1".into()).await.unwrap();
             assert_eq!(e.rows, 2500);
             sql("truncate qurry_tr_dst").await.unwrap();
             let pv = preview(&path, 3).unwrap();
@@ -794,7 +586,7 @@ mod tests {
 
         // SQL INSERT files can be run as is
         let path = dir.join("out.sql");
-        st.export("t".into(), "select * from qurry_tr_src where id <= 3".into(), Format::Sql, Dest::File(path.clone()), Some(("public".into(), "qurry_tr_dst".into())), "j3".into()).await.unwrap();
+        st.export("t".into(), "select * from qurry_tr_src where id <= 3".into(), crate::transfer::ExportSpec::new(Format::Sql, Dest::File(path.clone()), Some(("public".into(), "qurry_tr_dst".into()))), "j3".into()).await.unwrap();
         sql("truncate qurry_tr_dst").await.unwrap();
         for line in std::fs::read_to_string(&path).unwrap().lines() {
             sql(line).await.unwrap();
@@ -832,7 +624,7 @@ mod tests {
         let job = st.start_job("j6");
         job.cancel();
         let mut out = Exporter::create(Encoder::new(Format::Csv, DbKind::Postgres, ""), &Dest::File(path.clone()), job).await.unwrap();
-        out.header(&["a".into()]).await.unwrap();
+        out.header(&[crate::db::ColumnInfo { name: "a".into(), type_name: "TEXT".into() }]).await.unwrap();
         assert_eq!(out.row(&[Value::Null]).await.unwrap_err().to_string(), CANCELLED);
 
         let _ = sql("drop table if exists qurry_tr_src, qurry_tr_dst, qurry_tr_new").await;
@@ -857,7 +649,7 @@ mod tests {
         sql("create table tr_dst like tr_src").await.unwrap();
         for f in [Format::Csv, Format::Json] {
             let path = dir.join(format!("m.{}", f.ext()));
-            assert_eq!(st.export("m".into(), "select * from tr_src".into(), f, Dest::File(path.clone()), None, "a".into()).await.unwrap().rows, 2);
+            assert_eq!(st.export("m".into(), "select * from tr_src".into(), crate::transfer::ExportSpec::new(f, Dest::File(path.clone()), None), "a".into()).await.unwrap().rows, 2);
             sql("truncate tr_dst").await.unwrap();
             let cols = preview(&path, 1).unwrap().columns;
             let spec = ImportSpec { path: path.to_string_lossy().into(), schema: db.clone(), table: "tr_dst".into(), create: false, columns: cols.into_iter().enumerate().collect() };
@@ -867,7 +659,7 @@ mod tests {
         }
         // SQL INSERT (backslashes · single quotes · reserved-word columns)
         let path = dir.join("m.sql");
-        st.export("m".into(), "select * from tr_src".into(), Format::Sql, Dest::File(path.clone()), Some((db.clone(), "tr_dst".into())), "c".into()).await.unwrap();
+        st.export("m".into(), "select * from tr_src".into(), crate::transfer::ExportSpec::new(Format::Sql, Dest::File(path.clone()), Some((db.clone(), "tr_dst".into()))), "c".into()).await.unwrap();
         sql("truncate tr_dst").await.unwrap();
         for line in std::fs::read_to_string(&path).unwrap().lines() {
             sql(line).await.unwrap();

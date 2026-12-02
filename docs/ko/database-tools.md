@@ -55,6 +55,15 @@ DataGrip 처럼: 우클릭 › **New ▸** Table… / View… / Materialized Vie
 - TUI 에서는 한 줄을 SQL 처럼 씁니다: 컬럼 `email varchar(100) not null default 'x' auto pk comment 'login'`, 인덱스 `users_email_idx (email) unique`, 외래 키 `orders_user_fk (user_id) -> users (id) on delete cascade`. 키: `a` 컬럼 · `i` 인덱스 · `f` 외래 키 · `↩` 고치기 · `d` 지우기 · `p` PK · `n` 이름 · `c` 설명 · `F5` 실행 · `o` 콘솔로 열기.
 - PostgreSQL 은 한 트랜잭션으로 실행하고 (한 문장이라도 실패하면 아무것도 안 바뀜), MySQL 은 문장마다 바로 반영됩니다. Production Data Source 는 먼저 묻고, 운영 작업 기록에 남습니다. **Open in Console** 은 실행하는 대신 SQL 을 콘솔에 넣습니다.
 
+## 데이터 내보내기 (CSV, TSV, Excel, JSON, SQL INSERT, Markdown)
+
+DataGrip 의 Export Data 처럼: 결과 그리드의 Export Data… (또는 테이블 우클릭 › Import/Export › Export Table Data…) · TUI: 그리드나 탐색기의 테이블에서 `x`. 목록에서 형식을 고르면 그 형식의 설정이 옆에 나오고, 형식마다 다음 내보내기를 위해 기억합니다 (GUI 와 TUI 가 같이 씁니다):
+- **CSV / TSV**: 구분자 (CSV), 값 따옴표 필요할 때 · 항상, 줄 바꿈 LF · CRLF, 컬럼 헤더, NULL 텍스트, UTF-8 BOM (CSV 는 켜짐: Excel 이 한글을 제대로 읽도록) 그리고 **Keep leading zeros for Excel**. 이 옵션은 0 으로 시작하는 숫자만으로 된 값 (전화번호 `01012341234`, 우편번호 `01234`) 을 `="01012341234"` 로 써서 Excel 이 텍스트로 두게 하고, Excel 이 수식으로 받을 텍스트 (`=`, `+`, `-`, `@`, 탭, CR 로 시작) 앞에는 `'` 를 붙입니다. 다른 프로그램은 둘 다 그대로 읽으므로 기본은 꺼져 있고, Excel 로만 열 파일이면 Excel 로 내보내는 게 낫습니다.
+- **Excel (.xlsx)**: 텍스트 컬럼은 텍스트로 써서 앞자리 0 이 남고, 숫자 · 날짜 · 타임스탬프 · 불리언은 그 타입으로 씁니다 (15 자리 넘는 숫자, 시간대가 있는 타임스탬프, Excel 이 못 쓰는 연도는 텍스트). 헤더 줄은 굵게, 스크롤해도 보이게 고정되고, NULL 은 빈 칸, 1,048,576 행이 넘으면 나머지는 다음 시트 (`customer (2)` …) 로 갑니다. 파일로만.
+- **JSON** (기본은 한 행 한 줄, 또는 보기 좋게. 키는 컬럼 순서, 결과에 같은 컬럼 이름이 또 나오면 `_2`, `_3` …), **SQL INSERT** (테이블: 기본은 원본, 행마다 INSERT 하나 · 여러 행 INSERT 는 문장 하나에 1,000 행까지, PostgreSQL `bytea` 와 MySQL `BLOB` / `BINARY` 값은 바이너리로 통째로), **Markdown** (NULL 텍스트).
+
+**Rows**: All rows 는 쿼리를 끝까지 다시 실행하므로 단순 읽기일 때만 고를 수 있습니다. 변경의 결과 (`DELETE … RETURNING`) 나 행을 잠그는 읽기 (`FOR UPDATE`) 는 그리드에 읽어 둔 행만 내보냅니다. 그리드에서 열면 **Loaded** 는 그리드에 읽어 둔 행을, **Selection** 은 고른 셀의 행과 컬럼을 아무것도 실행하지 않고 씁니다. 다만 쓸 값 중 그리드에서 잘린 값 (Settings › Data grid 의 Long values 를 넘는 텍스트, 64 바이트를 넘는 바이너리) 이 있으면 파일에 앞부분만 들어가므로 고를 수 없습니다: All rows 는 통째로 읽습니다. **To** 파일 또는 클립보드 (64 MB 까지, TUI 에서 SSH 로 접속했으면 터미널이 넘기는 1 MB 정도까지), **Open after export** 로 다 쓴 파일을 엽니다. 파일은 전체 경로나 `~/…` 로 적고 (마지막에 쓴 폴더, Choose… 는 저장 창), 형식의 확장자가 없으면 붙이며, 심볼릭 링크는 거절합니다. 이미 있는 파일은 확인한 뒤에만, 그리고 내보내기가 끝날 때에만 바뀝니다: 그때까지는 옆에 `<이름>.qurry-partial` 로 쓰므로, 실패하거나 취소하면 원래 파일이 그대로 남습니다. 미리보기에는 쓰일 모양 그대로 첫 행들이 나옵니다. MCP 의 `export_csv` 는 그대로입니다.
+
 ## 데이터 가져오기 (CSV, TSV, JSON, Excel)
 
 테이블 우클릭 › Import/Export › Import Data from File… (또는 스키마 › Import Data into New Table…) · TUI: `⌃k` › Import Data from File…. `.csv`, `.tsv`, `.json` (객체 배열), Excel `.xlsx` / `.xls` / `.ods` (첫 시트, 첫 줄이 컬럼 이름) 를 읽습니다. 파일 컬럼을 테이블 컬럼에 짝지으면 전부 트랜잭션 하나로 넣습니다 — 한 행이라도 실패하면 아무것도 들어가지 않습니다. Excel 날짜는 `YYYY-MM-DD [HH:MM:SS]`, 정수는 `.0` 없이, 빈 칸은 NULL 로 들어갑니다.

@@ -226,6 +226,7 @@ impl App {
             edit,
             sel: 0,
             message: None,
+            hint: None,
             testing: None,
         }));
     }

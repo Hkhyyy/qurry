@@ -17,6 +17,24 @@ export interface PingResponse {
   chars: number;
 }
 
+/** An error as the apps show it (qurry_shared::error_text::ErrorView, with details_text) */
+export interface ErrorView {
+  /** The one line: `[42P01] ERROR: …`, `[42S02][1146] …`, or Qurry's first sentence (cut at a clause when long) */
+  summary: string;
+  /** What to do, kept after the summary while it fits */
+  action?: string | null;
+  /** Qurry's first sentence whole, when the summary is Qurry's */
+  head?: string | null;
+  explanation?: string | null;
+  /** The server's message line with its codes */
+  server?: string | null;
+  /** Detail, Hint, Where, Position */
+  fields: [string, string][];
+  statement?: string | null;
+  /** What Details shows and Copy copies */
+  details: string;
+}
+
 /** qurry_shared::sql::SplitOptions: editor rules where the GUI splits differently from the server (absent = the server's rule) */
 export interface SplitOptions {
   dollarAfterName?: boolean;
@@ -282,6 +300,10 @@ const api = {
   dbListFailed: (msg: string): string => wasm.dbListFailed(msg),
   /** Result word of a Production log entry ("outcome unknown", "failed", "committed" …), or undefined when its rows say it */
   auditStatus: (started: boolean, sql: string, failed: boolean): string | undefined => wasm.auditStatus(started, sql, failed),
+  /** An error as the apps show it: its one line, Details' parts and text (qurry_shared::error_text, the TUI's) */
+  errorView: (text: string, statement?: string): ErrorView => wasm.errorView(text, statement),
+  /** What the status bar shows of a message: an error's summary (qurry_shared::error_text::status_text) */
+  statusText: (text: string): string => wasm.statusText(text),
   /** The data source form's hint for a local Host with AWS SSM, or undefined (qurry_shared::errors::ssm_local_host, the TUI's words) */
   ssmLocalHost: (host: string): string | undefined => wasm.ssmLocalHost(host),
   /** The connect error is one where "Allow unencrypted connection" for the source is the way forward (qurry_shared::errors::tls_opt_in) */
@@ -298,6 +320,10 @@ const api = {
   askedStatements: (stmts: string[], kind: DbKind, explain: boolean): string[] => wasm.askedStatements(stmts, kind, explain),
   impactLine: (sql: string, kind: DbKind, count: { Ok: number | null } | { Err: string }): [string, "none" | "warn" | "danger"] => wasm.impactLine(sql, kind, count),
   explainAnalyzeAsk: (sql: string, kind: DbKind): string | undefined => wasm.explainAnalyzeAsk(sql, kind),
+  rerunsAsRead: (sql: string, kind: DbKind): boolean => wasm.rerunsAsRead(sql, kind),
+  rerunNotRead: (): string => wasm.rerunNotRead(),
+  cutBinary: (s: string): boolean => wasm.cutBinary(s),
+  cutNotWhole: (): string => wasm.cutNotWhole(),
   /** [warn, text after "Explain Analyse "] */
   explainAnalyzeNote: (sql: string, kind: DbKind): [boolean, string] | undefined => wasm.explainAnalyzeNote(sql, kind),
   /** The Explain statement for the kind (qurry_shared::explain::explain_sql), or why the kind has none */

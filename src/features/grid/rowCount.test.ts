@@ -28,7 +28,7 @@ describe("counting all rows (#233)", () => {
     setTabs([tab]);
     const status: string[] = [];
     const done = countRows(tab, (s) => status.push(s));
-    expect(asked).toEqual([[tab.id, { schema: "public", table: "users", filter: "name = 'O''Brien'" }]]);
+    expect(asked).toEqual([[tab.id, { schema: "public", table: "users", filter: "name = 'O''Brien'" }, undefined]]);
     expect(counting(tabNow(tab.id))).toBe(true);
     // Asked again while it counts: nothing more
     void countRows(tabNow(tab.id), () => {});
@@ -40,13 +40,13 @@ describe("counting all rows (#233)", () => {
     expect(status).toEqual(["1,234,567 rows counted"]);
   });
 
-  it("a console's result with the open cursor: its statement (no table); a failure says why and clears the count", async () => {
-    const r = page(true);
-    const tab = { ...buildTab(conn, "console", {}, 0, "console"), results: [{ id: "e1", kind: "result" as const, sql: "select * from users", result: r }], cursorEntry: "e1" };
+  it("a console's shown result: its statement by its id (no table); a failure says why and clears the count", async () => {
+    const r = { ...page(true), resultId: 7 };
+    const tab = { ...buildTab(conn, "console", {}, 0, "console"), results: [{ id: "e1", kind: "result" as const, sql: "select * from users", result: r }], activeResult: "e1" };
     setTabs([tab as never]);
     const status: string[] = [];
     const done = countRows(tabNow(tab.id), (s) => status.push(s));
-    expect(asked).toEqual([[tab.id, undefined]]);
+    expect(asked).toEqual([[tab.id, undefined, 7]]);
     answer.reject("Couldn't count the rows: counting runs it again, and it isn't a plain read");
     await done;
     expect(tabNow(tab.id).results[0].result?.count).toBeUndefined();
@@ -82,5 +82,17 @@ describe("counting all rows (#233)", () => {
     expect(asked).toEqual([]);
     const more = { ...tab, result: page(true) };
     expect([countable(more, "postgres"), countable(more, "sqlite"), countable(tab, "postgres"), countable({ ...more, result: { ...page(true), count: { total: 3 } } }, "mysql")]).toEqual([true, false, false, false]);
+  });
+
+  it("a console result the core keeps, any of its result tabs; not one that says why it can't load more (#239)", () => {
+    const entry = (id: string, result: QueryResult) => ({ id, kind: "result" as const, sql: "select * from users", result });
+    const kept = { ...page(true), resultId: 1 };
+    const tab = { ...buildTab(conn, "console", {}, 0, "console"), results: [entry("a", kept), entry("b", { ...kept, resultId: 2 }), entry("c", page(true)), entry("d", { ...kept, moreError: "Couldn't load more rows: Its cursor ended …" })] };
+    const on = (activeResult: string) => countable({ ...tab, activeResult } as never, "postgres");
+    expect(["a", "b", "c", "d", "output"].map(on)).toEqual([true, true, false, false, false]);
+    // Counting one of them counts as the tab counting (⌘F2 stops it), whichever tab is shown
+    const busy = { ...tab, activeResult: "b", results: [entry("a", { ...kept, count: { since: 1 } }), ...tab.results.slice(1)] };
+    expect(counting(busy as never)).toBe(true);
+    expect(counting(tab as never)).toBe(false);
   });
 });

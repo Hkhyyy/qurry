@@ -1,4 +1,5 @@
 import { ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { GridRows } from "../lib/exportRows";
 import { Group, Panel, Separator, useDefaultLayout } from "react-resizable-panels";
 import { QueryResult, Dialect, DbKind, currentFirst } from "../lib/api";
 import { splitScript } from "../lib/sqlSplit";
@@ -15,6 +16,7 @@ import { planText } from "../lib/planText";
 import { explainSql } from "../lib/explain";
 import { IcClock, IcGear, IcReload, IcStop } from "../ui/icons";
 import { ThemeBackground } from "../features/settings/ThemeImages";
+import { ErrorText } from "./ErrorText";
 import { EmptyState, IconButton, Select, Spacer, TabItem, TabStrip, Table, Td, Th, ToolButton, Toolbar, ToolbarSep, TxPending } from "../ui";
 
 const SETTINGS_KEY = "dbtool.execSettings";
@@ -71,6 +73,8 @@ export interface OutputLine {
   level: "sql" | "info" | "warn" | "error";
   /** The echo line of a run statement: the id its gutter mark points to */
   stmt?: string;
+  /** An error line: the statement that failed, for its Details */
+  sql?: string;
 }
 
 /** The editor's API plus the ⌘↩ waiting for the WebAssembly module, which ⌘F2 cancels like a run */
@@ -125,7 +129,7 @@ interface Props {
   onPin: (id: string, pinned: boolean) => void;
   onCloseResult: (id: string) => void;
   onFetchMore: (entryId: string) => void;
-  /** The result tab whose rows can be counted (the one with the open cursor, on a kind that counts), its count and ■ */
+  /** The result tab whose rows can be counted now (the shown one, when rowCount's countable), its count and ■ */
   countEntry?: string;
   onCountRows?: () => void;
   onStopCount?: () => void;
@@ -133,7 +137,7 @@ interface Props {
   onFetchFull?: (entryId: string, cells: [number, number][]) => Promise<QueryResult | undefined>;
   /** Save a result's grid edits (the table tab's path), then run its statement again */
   onSubmit: (entryId: string, statements: string[]) => Promise<void>;
-  onExport: (sql: string) => void;
+  onExport: (sql: string, grid: GridRows) => void;
   onHistory: () => void;
   onTxMode: (manual: boolean) => void;
   onCommit: () => void;
@@ -532,7 +536,7 @@ export function ConsolePane(p: Props) {
                     {p.output.length === 0 && <EmptyState>Execute a statement{cmd("editor.run").shortcut ? ` (${cmd("editor.run").shortcut})` : ""} to see the output.</EmptyState>}
                     {p.output.map((l, i) => (
                       <div key={i} className={"ol " + l.level + (l.stmt && l.stmt === markedOut?.out ? " on" : "")}>
-                        <span className="ts">[{l.ts}]</span> {l.text}
+                        <span className="ts">[{l.ts}]</span> {l.level === "error" ? <ErrorText error={l.text} statement={l.sql} look="line" /> : l.text}
                       </div>
                     ))}
                     {p.errorAction}
@@ -558,7 +562,7 @@ export function ConsolePane(p: Props) {
                     onSubmit={(st) => p.onSubmit(active.id, st)}
                     onReload={() => execute([{ sql: active.sql, stmt: active.stmt, into: active.id }])}
                     onCancel={p.onCancel}
-                    onExport={() => p.onExport(active.sql)}
+                    onExport={(g) => p.onExport(active.sql, g)}
                     dialect={p.dialect}
                     widthsOf={active.id}
                     target={p.target}

@@ -1615,7 +1615,7 @@ pub(crate) mod tests {
         c.ssm = Some(cfg());
         let id = st.save_connection(c, server.password.clone(), None).await.unwrap().id;
         let q = |sql: &str, tab: &str| tokio::time::timeout(Duration::from_secs(40), st.run_query(id.clone(), sql.into(), Some(500), Some(tab.into())));
-        let more = |tab: &str| tokio::time::timeout(Duration::from_secs(40), st.fetch_more(tab.into(), Some(500)));
+        let more = |tab: &str| tokio::time::timeout(Duration::from_secs(40), st.fetch_more(tab.into(), None, Some(500)));
         q("drop table if exists qurry_t234_more", "setup").await.unwrap().unwrap();
         q("create table qurry_t234_more (n int primary key)", "setup").await.unwrap().unwrap();
         // No WITH RECURSIVE: MySQL 5.7

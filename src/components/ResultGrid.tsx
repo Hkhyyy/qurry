@@ -13,6 +13,7 @@ import { CELL_KIND } from "../lib/gridAlign";
 import { columnsLabel, headerColumns } from "../lib/columnLayout";
 import { type WidthsOf } from "../lib/columnWidths";
 import { jsonCell } from "../lib/jsonSpans";
+import type { GridRows } from "../lib/exportRows";
 import { contains, extend, forEachCell, type Pos, remapCols, selCols, selRows as rowsOf, type Selection, single, toggle } from "../lib/gridSelection";
 
 import { cmd, commandsFor, eventSpec, hit, keyTitle, runKey } from "../lib/shortcuts";
@@ -20,7 +21,7 @@ import { draftAt, toggleJsonLayout, type PanelDraft } from "../lib/valuePanel";
 import { ResultChart } from "./ResultChart";
 import { SqlBlock } from "./SqlBlock";
 import { ValuePanel } from "./ValuePanel";
-import { Button, CellEditor, CheckListPopover, FixSql, GridCell, GridHead, GridHeaderCell, GridHeaderRow, GridRow, IconButton, JsonText, Modal, Notice, RowCount, RowNumberCell, SearchField, Spacer, Text, ToolButton, Toolbar, ToolbarSep } from "../ui";
+import { Button, CellEditor, CheckListPopover, FixSql, GridCell, GridHead, GridHeaderCell, GridHeaderRow, GridRow, IconButton, JsonText, Modal, RowCount, RowNumberCell, SearchField, Spacer, Text, ToolButton, Toolbar, ToolbarSep } from "../ui";
 import {
   IcChart, IcClock, IcExport, IcGear, IcMinus, IcPlus, IcPreview, IcReload, IcRevert, IcSearch, IcStop, IcSubmit, IcTranspose, IcView,
 } from "../ui/icons";
@@ -34,6 +35,7 @@ import { useGridStatus } from "../features/grid/useGridStatus";
 import { useGridWidths } from "../features/grid/useGridWidths";
 import { useSortOrder } from "../features/grid/useSortOrder";
 import { useValuePanel } from "../features/grid/useValuePanel";
+import { ErrorText } from "./ErrorText";
 
 const ROW_H = 24;
 const HEADER_H = 26;
@@ -81,7 +83,8 @@ interface Props {
   /** A console's run again resolves when it ends (Run again then gives the keys to its new grid) */
   onReload: () => void | Promise<void>;
   onCancel: () => void;
-  onExport: () => void;
+  /** Export Data…: the loaded rows and the selection (data rows × result columns) go with it */
+  onExport: (grid: GridRows) => void;
   /** Table data: server-side sort (ORDER BY) */
   onServerSort?: (orderBy: string) => void;
   /** Table data: Filter by ▸ */
@@ -302,6 +305,7 @@ export function ResultGrid(p: Props) {
   const selColSet = useMemo(() => new Set(selCols(sel)), [sel]);
   /** Data rows of every selected range, in grid order (the row-level edits: Delete Row, Revert Selected) */
   const selRows = (): number[] => rowsOf(sel).map(dataIndex);
+  const exportData = () => p.onExport({ columns: p.result.columns, rows: p.result.rows, pick: hasSel ? { rows: selRows(), cols: selCols(sel).map((c) => view[c]) } : null, cut: p.result.cut ?? [] });
   /** Every selected cell once, in data coordinates: the one path the cell edits (Set NULL, Revert Selected, …) take */
   const forSelected = (fn: (r: number, c: number) => void | false) => forEachCell(sel, (d, c) => fn(dataIndex(d), view[c]));
   const selectCell = (pos: Pos, ext: boolean) => setSel((s) => (ext ? extend(s, pos) : single(pos)));
@@ -464,7 +468,7 @@ export function ResultGrid(p: Props) {
           ] as MenuItem[])
         : []),
       { separator: true },
-      { label: "Export Data…", ...cmd("grid.export"), action: p.onExport },
+      { label: "Export Data…", ...cmd("grid.export"), action: exportData },
       ...(p.onDdl ? ([{ label: "Go To DDL", ...cmd("grid.ddl"), action: p.onDdl }] as MenuItem[]) : []),
     ];
     return items;
@@ -507,7 +511,7 @@ export function ResultGrid(p: Props) {
     { label: "Submit", ...cmd("grid.submit"), action: submit, disabled: !pendingCount },
     ...(p.onDdl ? ([{ label: "Go to DDL", ...cmd("grid.ddl"), action: p.onDdl }] as MenuItem[]) : []),
     { label: "Find on Current Page", ...cmd("grid.find"), action: openFind },
-    { label: "Export Data…", ...cmd("grid.export"), action: p.onExport },
+    { label: "Export Data…", ...cmd("grid.export"), action: exportData },
     ...viewItems(),
     ...optionItems(),
     // The header menu's commands on the current column (the focused cell's, or the clicked header's); not in Transpose or Chart.
@@ -575,7 +579,7 @@ export function ResultGrid(p: Props) {
         <ToolButton title="Data Extractor (copy format)" onClick={(e) => dropdown(e, EXTRACTORS.map((x) => ({ label: (x === extractor ? "✓ " : "　") + x, action: () => setExtractor(x) })))}>
           {extractor} ▾
         </ToolButton>
-        <IconButton title={keyTitle("Export Data…", "grid.export")} onClick={p.onExport}><IcExport /></IconButton>
+        <IconButton title={keyTitle("Export Data…", "grid.export")} onClick={exportData}><IcExport /></IconButton>
         <IconButton active={transposed || chart}
           title="View as"
           onClick={(e) => dropdown(e, viewItems())}
@@ -801,13 +805,16 @@ export function ResultGrid(p: Props) {
           </>
         )}
       </Group>
-      {/* A failed load-more, below the rows (covering none), in full: why no more rows came (the status bar says it too), and
-          running the statement again starts over */}
+      {/* A failed load-more, below the rows (covering none): why no more rows came in one line, the rest in Details, and Run
+          again, which runs the statement again and starts over */}
       {!loadingMore && result.moreError && (
-        <Notice tone="danger" className="grid-more-error-row">
-          <span className="grid-more-error">{result.moreError}</span>
-          <Button size="sm" onClick={runAgain} disabled={p.running}>Run again</Button>
-        </Notice>
+        <ErrorText
+          error={result.moreError}
+          statement={p.query ?? undefined}
+          look="bar"
+          className="grid-more-error-row"
+          actions={<Button size="sm" onClick={runAgain} disabled={p.running}>Run again</Button>}
+        />
       )}
 
       {menu && <ContextMenu menu={menu} onClose={() => setMenu(null)} />}
@@ -852,7 +859,7 @@ export function ResultGrid(p: Props) {
           }
         >
           <SqlBlock className="sql-preview" sql={preview.sql.join("\n")} kind={D.quoting} />
-          {submitErr && <Notice tone="danger">{submitErr}</Notice>}
+          {submitErr && <ErrorText error={submitErr} />}
           {fix && <FixSql {...fix} />}
         </Modal>
       )}

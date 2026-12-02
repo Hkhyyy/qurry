@@ -8,6 +8,7 @@ use std::time::Instant;
 
 mod clipboard;
 mod editor;
+mod export;
 mod form;
 mod grid;
 mod mouse;
@@ -95,6 +96,7 @@ fn paste(app: &mut App, s: String) {
                 p.sel = 0;
             }
         }
+        Some(Popup::Export(form)) => export::paste(form, &one()),
         Some(Popup::ConnForm(form)) => {
             let f = &mut form.fields[form.sel];
             if matches!(f.kind, FieldKind::Text | FieldKind::Secret) {

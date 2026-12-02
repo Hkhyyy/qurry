@@ -31,7 +31,7 @@ import { editorApis, liveSql, setActiveIds, setFocused, setPanes, setTabs, useTa
 import { Group, snapKey, Tab, TabSnapshot } from "../tabs/types";
 import type { useTabs } from "../tabs/useTabs";
 import { setHistoryFor, setHistoryTab } from "../dialogs/store";
-import { countRows, countsRows, stopCount } from "../grid/rowCount";
+import { countable, countRows, stopCount } from "../grid/rowCount";
 import { setWorkspaces, useWorkspacesStore } from "../workspaces/store";
 import type { useWorkspaces } from "../workspaces/useWorkspaces";
 
@@ -442,7 +442,7 @@ export function useEditorGroups({
                         setTabs((ts) => ts.map((x) => (x.id === t.id ? { ...x, results: x.results.filter((r) => r.id !== id), activeResult: x.activeResult === id ? "output" : x.activeResult } : x)))
                       }
                       onFetchMore={(entryId) => fetchMoreEntry(t.id, entryId)}
-                      countEntry={countsRows(c?.kind) ? t.cursorEntry : undefined}
+                      countEntry={countable(t, c?.kind) ? t.activeResult : undefined}
                       onCountRows={() => countRows(t, setStatus)}
                       onStopCount={() => stopCount(t)}
                       onFetchFull={(entryId, cells) => fetchFull(t.id, entryId, cells)}
@@ -451,7 +451,7 @@ export function useEditorGroups({
                         const e = t.results.find((r) => r.id === entryId);
                         if (e) void executeConsole(t.id, [{ sql: e.sql, stmt: e.stmt, into: e.id }]);
                       })}
-                      onExport={(sql) => exportCsv({ ...t, lastSql: sql })}
+                      onExport={(sql, g) => exportCsv({ ...t, lastSql: sql }, g, conns.find((x) => x.id === t.connId)?.kind)}
                       onHistory={() => (setHistoryTab("history"), setHistoryFor(t.id))}
                       onTxMode={(manual) => setTxMode(t, manual)}
                       onCommit={() => txEnd(t, "commit")}
@@ -597,11 +597,11 @@ export function useEditorGroups({
                     onApply={(w, o) => applyTableFilter(t, w, o)}
                     onCancel={() => cancel(t)}
                     onFetchMore={() => fetchMore(t)}
-                    onCountRows={countsRows(conns.find((x) => x.id === t.connId)?.kind) ? () => countRows(t, setStatus) : undefined}
+                    onCountRows={countable(t, conns.find((x) => x.id === t.connId)?.kind) ? () => countRows(t, setStatus) : undefined}
                     onStopCount={() => stopCount(t)}
                     onFetchFull={(cells) => fetchFull(t.id, undefined, cells)}
                     onSubmit={(st) => submitEdits(t, st)}
-                    onExportCsv={() => exportCsv(t)}
+                    onExportCsv={(g) => exportCsv(t, g, conns.find((x) => x.id === t.connId)?.kind)}
                     onDdl={() => {
                       const c = conns.find((x) => x.id === t.connId);
                       if (c && t.edit) openDdl({ kind: (t.objKind ?? "table") as NodeInfo["kind"], conn: c, db: t.database, schema: t.edit.schema, name: t.edit.table });

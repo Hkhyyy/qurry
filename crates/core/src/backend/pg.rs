@@ -882,7 +882,8 @@ pub(crate) async fn connect(cfg: &ConnectionConfig, password: Option<&str>, host
             sqlx::Error::Tls(_) if cfg.active_ssl().is_none() => AppError::Msg(format!("{}\n({e})", qurry_shared::errors::needs_tls_pg())),
             // The server refused the login (class 28) while ~/.pgpass was skipped or PGPASSWORD is set: say why they weren't used
             sqlx::Error::Database(d) if d.code().is_some_and(|c| c.starts_with("28")) && pgpass_note.is_some() => {
-                AppError::Msg(format!("{e}\n{}", pgpass_note.unwrap_or_default()))
+                let text = format!("{e}\n{}", pgpass_note.unwrap_or_default());
+                AppError::from(e).wrapped(text)
             }
             _ => e.into(),
         })

@@ -24,7 +24,7 @@ impl App {
                 if let Some(TabKind::Console(c)) = a.tab_mut(id).map(|t| &mut t.kind) {
                     c.schema = None;
                 }
-                a.status = format!("{e} — {how}");
+                a.status = qurry_shared::error_text::append(&e, &format!(" — {how}"));
             }
         });
     }

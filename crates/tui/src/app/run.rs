@@ -39,7 +39,7 @@ fn editor_at(at: Option<usize>, sql: &str, lines: &[String], from: (usize, usize
 pub(super) async fn console_query(st: &AppState, fake: Option<FakeDb>, target: &str, q: String, limit: Option<usize>, session: &str) -> Result<QueryResult, String> {
     match fake {
         Some(f) => f(&q),
-        None => st.run_query(target.into(), q, limit, Some(session.into())).await.map_err(err),
+        None => st.run_query(target.into(), q, limit, Some(session.into())).await.map_err(app_err),
     }
 }
 
@@ -395,10 +395,6 @@ impl App {
         c.running = true;
         // While running, show Output (the SQL being run instead of the previous results)
         c.results.show(None);
-        // The session's open cursor (a result's load-more) goes with the next statement
-        for t in &mut c.results.tabs {
-            t.grid.more_session = None;
-        }
         // The last run's error mark goes; this run's statements are where run_marked found them, on the lines it saw
         c.run_error = None;
         let (spans, lines0) = std::mem::take(&mut c.run_spans);
@@ -435,6 +431,8 @@ impl App {
                     // back. Reads too: a function a SELECT calls may write
                     let dry = analyze && wraps;
                     let mut wrap = qurry_core::session::EXPLAIN_BEGIN;
+                    // The wrap's first statement is the one that ends an earlier result's cursor: what it said of that result (#239)
+                    let mut ended = None;
                     if dry {
                         let begun = match explain_wrap(&st, fake, &target, &session, in_tx0).await {
                             Ok(w) => {
@@ -443,16 +441,22 @@ impl App {
                             }
                             Err(e) => Err(e),
                         };
-                        if let Err(e) = begun {
-                            mark(i, MarkState::Err);
-                            out.push((s, Err(e), false, None));
-                            break;
+                        match begun {
+                            Ok(b) => ended = b.paging.ended,
+                            Err(e) => {
+                                mark(i, MarkState::Err);
+                                out.push((s, Err(e), false, None));
+                                break;
+                            }
                         }
                     }
                     let r = console_query(&st, fake, &target, q.clone(), Some(500), &session).await;
                     let r = if dry {
                         match console_query(&st, fake, &target, wrap[1].into(), None, &session).await {
-                            Ok(back) => r.map(|res| qurry_core::db::QueryResult { in_transaction: back.in_transaction, ..res }),
+                            Ok(back) => r.map(|mut res| {
+                                res.paging.ended = res.paging.ended.or(ended);
+                                qurry_core::db::QueryResult { in_transaction: back.in_transaction, ..res }
+                            }),
                             Err(e) => Err(format!("Roll back after Explain Analyze failed: {e}")),
                         }
                     } else {
@@ -470,6 +474,8 @@ impl App {
                 out
             },
             move |a, out| {
+                // A result that can't load more says so on its grid's last lines at once (#239), as a failed load-more does
+                let again = a.more_again(true);
                 let Some(t) = a.tab_mut(id) else { return };
                 let TabKind::Console(c) = &mut t.kind else { return };
                 c.running = false;
@@ -492,8 +498,14 @@ impl App {
                     match r {
                         Ok(mut res) => {
                             let notices = std::mem::take(&mut res.notices);
+                            // It ended the cursor of an earlier result that can't be read again: that grid says why (#239)
+                            if let Some(e) = res.paging.ended.take()
+                                && let Some(g) = c.results.tabs.iter_mut().map(|t| &mut t.grid).find(|g| g.result.paging.result_id == Some(e.id))
+                            {
+                                g.more_error = Some(more_failed(&e.why, &again));
+                            }
                             // PG execution plan: indented operations · share (%) · warnings table
-                            let res = match (explain && kind == DbKind::Postgres, res.rows.first().and_then(|r| r.first())) {
+                            let mut res = match (explain && kind == DbKind::Postgres, res.rows.first().and_then(|r| r.first())) {
                                 (true, Some(v)) => match qurry_core::plan::parse_pg(&crate::grid::raw_text(v).unwrap_or_default()) {
                                     Ok(p) => qurry_core::db::QueryResult { elapsed_ms: res.elapsed_ms, in_transaction: res.in_transaction, ..qurry_core::plan::to_result(&p) },
                                     Err(_) => res,
@@ -518,11 +530,10 @@ impl App {
                                 let msg = format!("{}{} row(s) retrieved in {} ms", res.rows.len(), if res.truncated { "+" } else { "" }, res.elapsed_ms);
                                 c.log(false, msg.clone());
                                 status = msg;
-                                for t in &mut c.results.tabs {
-                                    t.grid.more_session = None;
-                                }
+                                let no_more = res.paging.no_more.take();
                                 let mut g = Grid::new(res);
                                 g.more_session = Some(c.session.clone());
+                                g.more_error = no_more.map(|why| more_failed(&why, &again));
                                 let title = result_tabs::title(&s, i + 1);
                                 let at = places.get(i);
                                 let follow = at.map_or_else(|| s.clone(), |x| x.sql.clone());
@@ -631,7 +642,16 @@ impl App {
         true
     }
 
+    /// How a grid that can't load more says to go on: the console's run key in the grid (App::rerun_result), a table tab's r
+    pub(crate) fn more_again(&self, console: bool) -> String {
+        match console {
+            true => format!("{} in the grid runs it again", self.keys.keys(Action::Execute).first().map_or_else(|| "—".into(), |k| crate::keys::disp(k))),
+            false => "r runs it again".into(),
+        }
+    }
+
     pub fn fetch_more(&mut self) {
+        let again = self.more_again(matches!(self.tabs.get(self.active).map(|t| &t.kind), Some(TabKind::Console(_))));
         let Some(t) = self.tabs.get_mut(self.active) else { return };
         let id = t.id;
         // A run in the tab is replacing the result: a load-more now would be answered for the old one
@@ -646,18 +666,13 @@ impl App {
         }
         g.loading_more = true;
         let sent = g.id;
-        let session = g.more_session.clone().unwrap();
-        // How to run it again when it fails: the console's run key in the grid (App::rerun_result), a table tab's r
-        let again = match t.kind {
-            TabKind::Console(_) => format!("{} in the grid runs it again", self.keys.keys(Action::Execute).first().map_or_else(|| "—".into(), |k| crate::keys::disp(k))),
-            _ => "r runs it again".into(),
-        };
+        let (session, result) = (g.more_session.clone().unwrap(), g.result.paging.result_id);
         let st = self.state.clone();
         #[cfg(test)]
         let fake = self.fake_more;
         #[cfg(not(test))]
         let fake: Option<FakeDb> = None;
-        self.spawn(async move { match fake { Some(f) => f(&session), None => st.fetch_more(session, Some(500)).await.map_err(err) } }, move |a, r| {
+        self.spawn(async move { match fake { Some(f) => f(&result.map(|r| r.to_string()).unwrap_or_default()), None => st.fetch_more(session, result, Some(500)).await.map_err(app_err) } }, move |a, r| {
             let Some(t) = a.tab_mut(id) else { return };
             let g = match &mut t.kind {
                 // The result tab asked for, shown or not
@@ -679,7 +694,7 @@ impl App {
                 }
                 Err(e) => {
                     // The result isn't complete: keep its "+" and say why no more rows came (status line, and the grid's bottom edge)
-                    let why = qurry_shared::errors::more_rows_failed(&e).replacen(':', &format!(" ({again}):"), 1);
+                    let why = more_failed(&e, &again);
                     g.more_error = Some(why.clone());
                     a.status = why;
                 }
@@ -742,7 +757,7 @@ impl App {
             Action::Commit | Action::Rollback => {
                 let commit = what == Action::Commit;
                 self.spawn(
-                    async move { if commit { st.commit_tx(session).await } else { st.rollback_tx(session).await }.map_err(err) },
+                    async move { if commit { st.commit_tx(session).await } else { st.rollback_tx(session).await }.map_err(app_err) },
                     move |a, r| match r {
                         Ok(warning) => {
                             let done = if commit { "Committed" } else { "Rolled back" };
@@ -767,7 +782,7 @@ impl App {
                             // A failed COMMIT gets a notice to acknowledge, as in the GUI (not saved, or outcome unknown). A slow one
                             // can return while another popup is open: the notice goes over it
                             if commit {
-                                a.notice(qurry_core::audit::commit_failed_title(&e).into(), e.clone());
+                                a.notice(qurry_core::audit::commit_failed_title(&e).into(), qurry_shared::error_text::error_view(&e, None).details);
                             }
                             a.status = e;
                             a.sync_tx(id);
@@ -785,4 +800,10 @@ impl App {
             self.notice("Ran, with a warning".into(), w);
         }
     }
+}
+
+/// The line a grid keeps when it can't load more rows (a failed load-more, or a result that can't: #239): why, with how to go on
+/// (App::more_again)
+pub(crate) fn more_failed(why: &str, again: &str) -> String {
+    qurry_shared::errors::more_rows_failed(why).replacen(':', &format!(" ({again}):"), 1)
 }

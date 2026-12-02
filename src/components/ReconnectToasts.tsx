@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { Button, Text, Toast, Toasts } from "../ui";
 import { cancelReconnect, dismissReconnect, RECONNECT_SLOW_MS, retryReconnect, useReconnect, type ReconnectToast } from "../lib/reconnect";
 import { elapsedText } from "./RunningBar";
+import { ErrorText } from "./ErrorText";
 
 /** One data source's toast (#135): while a load waits on its reconnect, what and how long with Cancel (past 10 s, why it may take a
  *  while); a failure keeps the reason and Retry; Cancel leaves what it cancelled. `now`: the clock (stories hold it still) */
@@ -25,9 +26,7 @@ export function ReconnectToastView({ t, now, onCancel, onRetry, onClose }: { t: 
     return (
       <Toast tone="danger" onClose={onClose} actions={<Button size="sm" variant="primary" onClick={onRetry}>Retry</Button>}>
         <Text strong>{t.title}</Text>
-        <Text size="sm" mono tone="muted" className="reconnect-reason">
-          {t.reason}
-        </Text>
+        <ErrorText error={t.reason} look="line" className="reconnect-reason" />
       </Toast>
     );
   return (

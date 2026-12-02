@@ -32,7 +32,8 @@ import { SearchEverywhere, type SeTab } from "../../components/SearchEverywhere"
 import { TableEditor } from "../../components/TableEditor";
 import { TableStructureView } from "../../components/TableStructure";
 import { Switcher } from "../../components/Switcher";
-import { BackupDialog, ExportDialog, ImportDialog } from "../../components/Transfer";
+import { ExportDialog } from "../../components/ExportDialog";
+import { BackupDialog, ImportDialog } from "../../components/Transfer";
 import { TextDialog } from "../../components/TextDialog";
 import { UpdateDialog } from "../../components/UpdateDialog";
 import { WorkspaceBar } from "../../components/WorkspaceBar";
@@ -699,7 +700,7 @@ export const GridLoadMoreFailed: S = {
           ...mixed,
           truncated: true,
           moreError:
-            "Couldn't load more rows: The data source reconnected since this result was read (settings saved, disconnected, idle or connection lost), and the session was changed since (SET, RESET, USE or a statement that isn't a read), so a new connection wouldn't match. Run the query again to load more rows.",
+            "Couldn't load more rows: the data source reconnected and the old session had a setting (it ran SET). Run the query again to load more rows. A new connection doesn't have it. A data source reconnects when its settings are saved, it is disconnected or dropped for being idle, or its connection is lost; the result's session ended with the old connection.",
         }}
         running={false}
         loadingMore={false}
@@ -713,6 +714,27 @@ export const GridLoadMoreFailed: S = {
     </div>
   ),
 };
+
+/** A result that can't load more any more (#239): a later statement of its run ended its cursor and the core can't read it again
+ * (here: read in a transaction that had changed something), or it was read whole (RETURNING, SHOW, a Redis reply). It says why at
+ * once, as a failed load-more does; its + stays but isn't the Count Rows button (the same reason holds for counting) */
+const cantLoadMore = (moreError: string) => (
+  <div style={{ position: "relative", height: 260, width: 640, border: "1px solid var(--ui-border)" }}>
+    <ResultGrid result={{ ...mixed, truncated: true, moreError }} running={false} loadingMore={false} query="select * from payment_check" onFetchMore={noop} onSubmit={async () => {}} onReload={noop} onCancel={noop} onExport={noop} />
+  </div>
+);
+export const GridCantLoadMore: S = {
+  name: "Result Grid — can't load more (earlier result · read whole)",
+  render: () => (
+    <div style={{ display: "flex", flexDirection: "column", gap: 6, padding: 12 }}>
+      <Text size="sm" tone="muted">An earlier result of `BEGIN; UPDATE …; SELECT …; COMMIT`: the COMMIT ended its cursor</Text>
+      {cantLoadMore("Couldn't load more rows: it was read in a transaction that changed data. Run it again on its own to load more rows. Its cursor ended when the next statement ran (COMMIT). Another connection doesn't see that transaction's changes.")}
+      <Text size="sm" tone="muted">An `INSERT … RETURNING` cut at the page size</Text>
+      {cantLoadMore("Couldn't load more rows: only a query's rows (SELECT, WITH, VALUES, TABLE) load in pages. Select the rest with a query. This statement would have to run again.")}
+    </div>
+  ),
+};
+export const GridCantLoadMoreLight: S = { ...GridCantLoadMore, name: "Result Grid — can't load more (light)", globals: { theme: "light" } };
 
 /** Value Editor panel (⇧↩): beside the grid, not over it; follows the current cell (↑↓ keep moving the grid), jsonb pretty-printed and highlighted */
 export const GridValuePanel: S = {
@@ -882,7 +904,7 @@ export const SwitcherStory: S = {
 };
 export const Keymap: S = { name: "Keymap Reference (⇧⌘/)", render: () => <KeymapDialog onClose={noop} onEdit={noop} /> };
 
-export const Export: S = { name: "Export Data", render: () => <ExportDialog what="public.users" onExport={noop} onClose={noop} /> };
+export const Export: S = { name: "Export Data", render: () => <ExportDialog req={{ target: "dev", sql: "select * from public.users", name: "users", table: ["public", "users"] }} onExport={noop} onClose={noop} /> };
 export const Import: S = { name: "Import Data", render: () => <ImportDialog target="dev" schema="public" table="users" onImport={noop} onClose={noop} /> };
 export const Backup: S = { name: "Back Up Database", render: () => <BackupDialog what="shop_app" pg onRun={noop} onClose={noop} /> };
 export const BackupMysql: S = { name: "Back Up Database (MySQL)", render: () => <BackupDialog what="shop_app" pg={false} onRun={noop} onClose={noop} /> };

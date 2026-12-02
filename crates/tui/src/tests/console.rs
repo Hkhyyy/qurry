@@ -19,7 +19,7 @@ fn fake(q: &str) -> Result<QueryResult, String> {
         in_transaction: false,
         warning: None,
         editable: None,
-        notices: vec![], cut: vec![],
+        notices: vec![], cut: vec![], paging: Default::default(),
     })
 }
 
@@ -168,7 +168,7 @@ async fn production_confirm_shows_counted_rows() {
             return fake(q);
         }
         let n: serde_json::Value = if q.contains("id = 4") { 1.into() } else { "12408".into() };
-        Ok(QueryResult { columns: vec![ColumnInfo { name: "count".into(), type_name: "int8".into() }], rows: vec![vec![n]], rows_affected: 0, truncated: false, elapsed_ms: 1, has_result_set: true, in_transaction: false, warning: None, editable: None, notices: vec![], cut: vec![] })
+        Ok(QueryResult { columns: vec![ColumnInfo { name: "count".into(), type_name: "int8".into() }], rows: vec![vec![n]], rows_affected: 0, truncated: false, elapsed_ms: 1, has_result_set: true, in_transaction: false, warning: None, editable: None, notices: vec![], cut: vec![], paging: Default::default() })
     }
     let mut h = Harness::new().await;
     let mut cfg: qurry_core::store::ConnectionConfig = serde_json::from_value(serde_json::json!({
@@ -223,7 +223,7 @@ async fn production_confirm_lists_commented_statements_by_their_sql() {
             in_transaction: false,
             warning: None,
             editable: None,
-            notices: vec![], cut: vec![],
+            notices: vec![], cut: vec![], paging: Default::default(),
         })
     }
     let mut h = Harness::new().await;
@@ -575,7 +575,8 @@ async fn output_shows_the_last_wrapped_line() {
         for i in 0..20 {
             c.log(false, format!("[DEV] shop> update orders set note = '{}' where id = {i}", "x".repeat(150)));
         }
-        c.log(true, format!("ERROR: {} newest-line-end", "y".repeat(150)));
+        // Not an error: an error is one line (#240)
+        c.log(false, format!("ERROR: {} newest-line-end", "y".repeat(150)));
     }
     let s = h.screen(80, 20);
     let rows: Vec<&str> = s.lines().collect();
@@ -598,7 +599,7 @@ fn users(q: &str) -> Result<QueryResult, String> {
     } else {
         None
     };
-    Ok(QueryResult { columns: vec![col("id"), col("name")], rows: vec![vec!["1".into(), "kim".into()], vec!["2".into(), "lee".into()]], rows_affected: 0, truncated: false, elapsed_ms: 1, has_result_set: true, in_transaction: false, warning: None, editable, notices: vec![], cut: vec![] })
+    Ok(QueryResult { columns: vec![col("id"), col("name")], rows: vec![vec!["1".into(), "kim".into()], vec!["2".into(), "lee".into()]], rows_affected: 0, truncated: false, elapsed_ms: 1, has_result_set: true, in_transaction: false, warning: None, editable, notices: vec![], cut: vec![], paging: Default::default() })
 }
 
 /// #102's join, as the backend reports it: voc (idx, status) left join users (idx, role, and a computed column); voc 2 has no user
@@ -612,7 +613,7 @@ fn voc_join(_: &str) -> Result<QueryResult, String> {
         columns: vec![to(0, "idx"), to(0, "status"), to(1, "idx"), to(1, "role"), ColumnEdit::ReadOnly { read_only: qurry_shared::errors::edit_computed("shout") }],
     };
     let rows = vec![vec!["1".into(), "open".into(), "10".into(), "member".into(), "MEMBER".into()], vec!["2".into(), "new".into(), Value::Null, Value::Null, Value::Null]];
-    Ok(QueryResult { columns: ["idx", "status", "idx", "role", "shout"].map(col).to_vec(), rows, rows_affected: 0, truncated: false, elapsed_ms: 1, has_result_set: true, in_transaction: false, warning: None, editable: Some(Editable::Join(j)), notices: vec![], cut: vec![] })
+    Ok(QueryResult { columns: ["idx", "status", "idx", "role", "shout"].map(col).to_vec(), rows, rows_affected: 0, truncated: false, elapsed_ms: 1, has_result_set: true, in_transaction: false, warning: None, editable: Some(Editable::Join(j)), notices: vec![], cut: vec![], paging: Default::default() })
 }
 
 /// A Production console whose result is shown, with the grid focused
@@ -1198,9 +1199,9 @@ async fn run_key_in_the_grid_after_a_failed_load_runs_the_results_statement() {
     h.settle().await;
     let why = console(&h).results.grid().and_then(|g| g.more_error.clone()).expect("the load failed");
     assert_eq!(why, "Couldn't load more rows (F5 in the grid runs it again): Session closed");
-    // In a narrow grid the reason wraps on the grid's last lines, and its end still shows
+    // In a narrow grid the reason is one line on the grid's last row, cut with … (#240)
     let s = h.screen(60, 30);
-    assert!(s.contains("│✗ Couldn't load more rows (F5 in│") && s.contains("│the grid runs it again): Session│") && s.contains("│closed "), "{s}");
+    assert!(s.lines().any(|l| l.contains("✗ Couldn't load more rows") && l.contains("…")), "{s}");
     h.app.focus = crate::app::Focus::Grid;
     SEEN.lock().unwrap().clear();
     h.key("F5");
@@ -1599,7 +1600,7 @@ async fn switch_schema_keeps_the_transaction_shown() {
 async fn a_short_page_with_more_still_loads_the_next() {
     fn page(from: i64, more: bool) -> Result<QueryResult, String> {
         let rows = (from..from + 150).map(|i| vec![Value::from(i)]).collect();
-        Ok(QueryResult { columns: vec![ColumnInfo { name: "id".into(), type_name: "int4".into() }], rows, rows_affected: 0, truncated: more, elapsed_ms: 1, has_result_set: true, in_transaction: false, warning: None, editable: None, notices: vec![], cut: vec![] })
+        Ok(QueryResult { columns: vec![ColumnInfo { name: "id".into(), type_name: "int4".into() }], rows, rows_affected: 0, truncated: more, elapsed_ms: 1, has_result_set: true, in_transaction: false, warning: None, editable: None, notices: vec![], cut: vec![], paging: Default::default() })
     }
     static LOADS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
     let mut h = Harness::new().await;

@@ -40,44 +40,37 @@ pub(super) struct Kept {
     pub(super) conn_id: String,
     /// The data source's settings when it ran: reopened only on the same server and database
     pub(super) cfg: ConnectionConfig,
-    /// Which console run it came from (AppState::runs): a reopen that lost a race with a newer run in the tab stops
+    /// Which console run it came from (AppState::runs), and the result's id in the apps (Paging::result_id): a reopen that lost a
+    /// race with a newer run in the tab stops
     pub(super) run: u64,
     pub(super) more: session::More,
-    /// Its session had been changed (SessionEntry::changed): a new connection wouldn't have those settings
-    pub(super) changed: bool,
+    /// Its session had state a new connection lacks (SessionEntry::changed): the kind of statement that left it
+    pub(super) changed: Option<String>,
+    /// Read in a transaction that wrote before it, as the server says (Session::tx_wrote): another connection doesn't see that
+    pub(super) wrote: bool,
     /// Why its last load-more failed (#236): said again while its session has nothing left to read (a failed FETCH rolled the
     /// cursor back), instead of "No more rows", until the tab runs again
     /// (the text shown, the log's kind of it: logfile::error_kind of the server's error, never its values)
     pub(super) failed: Option<(String, String)>,
+    /// How its cursor in the tab's session ended (a later statement ran, #239), as said before why it can't be read again: its
+    /// next rows are then read on a connection of their own (AppState::load_ended). None while the session's cursor is its own
+    pub(super) ended: Option<String>,
+    /// A later statement of the tab, or a Submit, changed data (session::changes_session): its next rows read again wouldn't line
+    /// up with the ones shown (#239)
+    pub(super) later: bool,
 }
 
-/// Why a result whose session was closed isn't reopened on a new one (AppState::fetch_more): None if it may be.
-/// now = the data source's settings now; manual = the tab is in Manual mode now (the new session would read it in a transaction of its own)
+/// Why a result whose session was closed isn't reopened on a new one (AppState::fetch_more): None if it may be (refusal)
 pub(super) fn reopen_refused(k: &Kept, now: &ConnectionConfig, manual: bool) -> Option<String> {
-    use session::RECONNECTED;
-    let (m, kind) = (&k.more, now.kind);
-    // What a new connection runs before the statement (backend after_connect): it can change what the rows say
-    let setup = |c: &ConnectionConfig| (c.options.startup_script.trim().to_string(), c.options.time_zone.as_deref().map(str::trim).unwrap_or_default().to_string(), c.options.isolation.clone());
-    let why = if m.tx || manual {
-        "it was read in a transaction (Manual mode or BEGIN) that ended with the old connection, so the next rows might not line up"
-    } else if !k.cfg.same_server(now) || k.cfg.database != now.database {
-        "the data source's server or database changed since"
-    } else if setup(&k.cfg) != setup(now) {
-        "the data source's startup script, time zone or isolation level changed since"
-    } else if m.schema.is_none() {
-        "Qurry couldn't read which schema it ran in"
-    // Loading more runs the statement again: only a plain read, which nobody is asked about (Production confirmation, dangerous
-    // statements), that takes no row locks
-    } else if !crate::guard::is_read(&m.sql, kind) || crate::guard::unsafe_statement(&m.sql, kind).is_some() {
-        return Some(format!("{RECONNECTED}, and loading more would run the statement again, but it isn't a plain read. Run it again yourself to load more rows."));
-    } else if crate::guard::locks_rows(&m.sql, kind) {
-        return Some(format!("{RECONNECTED}, and loading more would run the statement again, but it locks rows (FOR UPDATE, FOR SHARE, LOCK IN SHARE MODE …). Run it again yourself to load more rows."));
-    } else if k.changed {
-        "the session was changed since (SET, RESET, USE or a statement that isn't a read), so a new connection wouldn't match"
-    } else {
-        return None;
-    };
-    Some(format!("{RECONNECTED}, and {why}. Run the query again to load more rows."))
+    use session::{RECONNECTED, RECONNECTED_WHY};
+    // The reason and what to do first (the error's one line), then why a data source reconnects
+    Some(match refusal(k, now, manual)? {
+        Refusal::Statement(reason, why) => format!("{RECONNECTED} and {reason}. Run it again yourself to load more rows. {why} {RECONNECTED_WHY}"),
+        Refusal::Tx => format!("{RECONNECTED} and it was read in a transaction. Run the query again to load more rows. The transaction (Manual mode or BEGIN) ended with the old connection, so the next rows might not line up. {RECONNECTED_WHY}"),
+        Refusal::Other(reason, why) => format!("{RECONNECTED} and {reason}. Run the query again to load more rows. {why} {RECONNECTED_WHY}"),
+        // The new session has none of it: running it again there loads all its rows
+        Refusal::Session(kind) => format!("{RECONNECTED} and the old session had a setting (it ran {kind}). Run the query again to load more rows. A new connection doesn't have it. {RECONNECTED_WHY}"),
+    })
 }
 
 /// If the connection was lost: drop the tab session (so the dead connection is not reused; the next run reconnects),
@@ -224,6 +217,8 @@ async fn close_all(state: &AppState, id: &str, lost: Option<&str>, dead: bool) -
     }
     // Its counts of all rows stop first, while the pool and tunnel that carry their cancels are still open
     state.stop_counts(id, dead).await;
+    // Its re-read cursors (load_ended) close before its pools, which wait for their connections
+    state.close_rereads(|_, c| belongs(c, id)).await;
     // The tunnel goes before the pools: a connect that saw this generation and kept its pool while it was still open (keep_pool)
     // has that pool closed below
     let mut tunnel = false;

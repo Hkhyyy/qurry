@@ -1,10 +1,10 @@
 import type { Page } from "@playwright/test";
-import { expect, openApp, openConsole, test, treeItem, typeSql, work } from "./app";
+import { errorDetails, expect, openApp, openConsole, resultTabs, runAll, test, treeItem, typeSql, work } from "./app";
 
-// Loading more rows fails (#157: the core asks to run the query again after a reconnect): the whole reason sits below the grid
-// with Run again, which runs it again and gives the keys back to the grid
+// Loading more rows fails (#157: the core asks to run the query again after a reconnect): one line below the grid with its Details
+// and Run again, which runs it again and gives the keys back to the grid (#240)
 const ERR =
-  "The data source reconnected since this result was read (settings saved, disconnected, idle or connection lost), and the session was changed since (SET, RESET, USE or a statement that isn't a read), so a new connection wouldn't match. Run the query again to load more rows.";
+  "the data source reconnected and the old session had a setting (it ran SET). Run the query again to load more rows. A new connection doesn't have it. A data source reconnects when its settings are saved, it is disconnected or dropped for being idle, or its connection is lost; the result's session ended with the old connection.";
 
 const failLoads = (page: Page, e: string | null) => page.evaluate((x) => ((globalThis as any).__mockFetchMoreError = x ?? undefined), e);
 const grid = (page: Page) => work(page).locator(".grid-scroll").first();
@@ -13,14 +13,18 @@ const scrollToEnd = (page: Page) => grid(page).evaluate((el) => (el.scrollTop = 
 const notice = (page: Page) => work(page).locator(".grid-more-error-row");
 const pos = (page: Page) => page.locator(".statusbar .ui-status-item").filter({ hasText: /^Row / });
 
-/** The reason in full (not cut), below the scrolling rows and covering none */
+/** The reason and what to do in one line (not cut), below the scrolling rows and covering none, the rest in its Details (#240) */
 async function reasonBelowTheGrid(page: Page) {
-  await expect(notice(page).locator(".grid-more-error")).toHaveText(`Couldn't load more rows: ${ERR}`);
-  const text = notice(page).locator(".grid-more-error");
+  await expect(notice(page).locator(".ui-err-text")).toHaveText("Couldn't load more rows: the data source reconnected and the old session had a setting (it ran SET). Run the query again to load more rows.");
+  const text = notice(page).locator(".ui-err-text");
   expect(await text.evaluate((el) => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight + 1)).toBe(true);
   const rows = (await grid(page).boundingBox())!;
   const box = (await notice(page).boundingBox())!;
   expect(box.y).toBeGreaterThanOrEqual(rows.y + rows.height - 1);
+  const details = await errorDetails(page, notice(page));
+  await expect(details).toContainText(ERR.split(". ").slice(2).join(". "));
+  await page.keyboard.press("Escape");
+  await expect(details).toHaveCount(0);
 }
 
 /** Run again: the reason goes, and the grid has the keys right away */
@@ -78,4 +82,42 @@ test("a page shorter than Page size that has more (#194: the core's byte budget)
   await expect(info).toHaveText("450 rows");
   await scrollToEnd(page);
   await expect(work(page).getByRole("gridcell", { name: "450", exact: true })).toBeVisible();
+});
+
+// A result that isn't the last of a run (#239): each result tab loads its own rows by the id the core keeps it by, and one the
+// core says can't load more any more shows why at once, its + no button to count
+test("a run of several statements: each result tab loads its own rows", async ({ page }) => {
+  await failLoads(page, null);
+  await openConsole(page);
+  await typeSql(page, "select * from users;\nselect * from users where id > 0;");
+  await runAll(page);
+  await expect(resultTabs(page)).toHaveCount(3);
+  const info = work(page).locator(".tb-info");
+  for (const n of [1, 2]) {
+    await resultTabs(page).nth(n).click();
+    // The grid shows the tab at the place it was scrolled to: the second loads as it shows at the end
+    await scrollToEnd(page);
+    await expect(info).toHaveText("620 rows");
+  }
+  const asked = await page.evaluate(() => (globalThis as any).__mockFetchMoreFor as number[]);
+  expect(asked).toHaveLength(2);
+  expect(asked[0]).not.toBe(asked[1]);
+});
+
+test("an earlier result that can't load more says why at once, and its + doesn't count", async ({ page }) => {
+  await failLoads(page, null);
+  const why = "it was read in a transaction that changed data. Run it again on its own to load more rows. Its cursor ended when the next statement ran (COMMIT). Another connection doesn't see that transaction's changes.";
+  await page.evaluate((w) => ((globalThis as any).__mockEndedWhy = w), why);
+  await openConsole(page);
+  await typeSql(page, "select * from users;\ncommit;");
+  await runAll(page);
+  await resultTabs(page).nth(1).click();
+  await expect(notice(page).locator(".ui-err-text")).toHaveText("Couldn't load more rows: it was read in a transaction that changed data. Run it again on its own to load more rows.");
+  await expect(await errorDetails(page, notice(page))).toContainText("Another connection doesn't see that transaction's changes.");
+  await page.keyboard.press("Escape");
+  await expect(work(page).locator(".tb-info").first()).toHaveText("500+ rows");
+  await expect(work(page).locator(".ui-rowcount-more")).toHaveCount(0);
+  await scrollToEnd(page);
+  await expect(work(page).locator(".tb-info").first()).toHaveText("500+ rows");
+  expect(await page.evaluate(() => (globalThis as any).__mockFetchMoreCalls ?? 0)).toBe(0);
 });

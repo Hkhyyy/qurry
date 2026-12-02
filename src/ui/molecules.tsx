@@ -6,6 +6,7 @@ import { forwardRef, HTMLAttributes, InputHTMLAttributes, KeyboardEvent, MouseEv
 import { createPortal } from "react-dom";
 import { Avatar, Badge, Button, hlNodes, HlSpan, IconButton, Kbd, Radio, Swatch, Text, TextInput } from "./atoms";
 import { cx } from "./cx";
+import { ErrorLine } from "./errorLine";
 import { Chevron, IcInfo, IcStop } from "./icons";
 import { placePopup } from "./popup";
 
@@ -134,11 +135,12 @@ export function Field({ label, hint, error, info, children, className, group }: 
     </Tag>
   );
 }
-/** One of several (radio). Short description (hint) per option. One shared name: the group is one Tab stop and the arrow keys pick */
-export function RadioGroup<T extends string | number>({ value, onChange, options, row }: { value: T; onChange: (v: T) => void; options: { value: T; label: ReactNode; hint?: ReactNode; disabled?: boolean }[]; row?: boolean }) {
+/** One of several (radio). Short description (hint) per option. One shared name: the group is one Tab stop and the arrow keys pick.
+ *  list = drawn as a list (the picked one selected, the hint at the right, no radio dots), still radios to keys and screen readers */
+export function RadioGroup<T extends string | number>({ value, onChange, options, row, list, label }: { value: T; onChange: (v: T) => void; options: { value: T; label: ReactNode; hint?: ReactNode; disabled?: boolean }[]; row?: boolean; list?: boolean; label?: string }) {
   const name = useId();
   return (
-    <div className={cx("ui-radio-group", row && "row")} role="radiogroup">
+    <div className={cx("ui-radio-group", row && "row", list && "list")} role="radiogroup" aria-label={label}>
       {options.map((o) => (
         <Radio key={String(o.value)} name={name} checked={value === o.value} disabled={o.disabled} onChange={() => onChange(o.value)}>
           {o.label}
@@ -360,7 +362,7 @@ export function TlsOptIn({ host, production, inDialog, onAllow }: { host: string
         {busy ? "Allowing…" : "Allow unencrypted for this data source"}
       </Button>
       <span className="ui-tls-optin-detail">The password will be sent unencrypted to {host}. Use only on a network you trust.</span>
-      {err && <Notice tone="danger">{err}</Notice>}
+      {err && <ErrorLine view={{ summary: err, fields: [], details: err }} />}
     </div>
   );
 }

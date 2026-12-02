@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import { dialog, editor, expect, menuItem, openApp, openConsole, openInTheme, openSettings, runAll, spyCancels, test, treeItem, typeSql, work } from "./app";
+import { dialog, editor, errorDetails, expect, menuItem, openApp, openConsole, openInTheme, openSettings, runAll, spyCancels, test, treeItem, typeSql, work } from "./app";
 
 const clipboard = (page: Page) => page.evaluate(() => navigator.clipboard.readText());
 /** The mock's created_at alternates no fraction / .5 / .125 */
@@ -90,12 +90,15 @@ test("a WebView that refuses WebAssembly: multi-cell copy says why nothing was c
 
 test("a load-more that fails keeps its reason in the grid and the result unfinished (#80)", async ({ page }) => {
   const why =
-    "The data source reconnected since this result was read (settings saved, disconnected, idle or connection lost), and loading more would run the statement again, but it isn't a plain read. Run it again yourself to load more rows.";
+    "the data source reconnected and it isn't a plain read. Run it again yourself to load more rows. Loading more would run the statement again. A data source reconnects when its settings are saved, it is disconnected or dropped for being idle, or its connection is lost; the result's session ended with the old connection.";
   await page.evaluate((w) => ((window as any).__mockFetchMoreError = w), why);
   const scroll = work(page).locator(".grid-scroll").first();
   await scroll.evaluate((el) => (el.scrollTop = el.scrollHeight));
   // The TUI's words (qurry_shared::errors::more_rows_failed), below the rows (not over them), not only in the status bar
-  await expect(work(page).locator(".grid-more-error")).toHaveText(`Couldn't load more rows: ${why}`);
+  // One line, the whole reason in its Details (#240)
+  await expect(work(page).locator(".grid-more-error-row .ui-err-text")).toHaveText("Couldn't load more rows: the data source reconnected and it isn't a plain read. Run it again yourself to load more rows.");
+  await expect(await errorDetails(page, work(page).locator(".grid-more-error-row"))).toContainText("Loading more would run the statement again.");
+  await page.keyboard.press("Escape");
   await expect(work(page).locator(".tb-info").first()).toHaveText("500+ rows");
   // Scrolling on doesn't ask again
   await scroll.evaluate((el) => (el.scrollTop = 0));
@@ -105,7 +108,7 @@ test("a load-more that fails keeps its reason in the grid and the result unfinis
   // Run again starts over: the line goes away and loading more works again
   await page.evaluate(() => ((window as any).__mockFetchMoreError = undefined));
   await work(page).getByRole("button", { name: "Run again" }).click();
-  await expect(work(page).locator(".grid-more-error")).toHaveCount(0);
+  await expect(work(page).locator(".grid-more-error-row .ui-err-text")).toHaveCount(0);
   await scroll.evaluate((el) => (el.scrollTop = el.scrollHeight));
   await expect(work(page).locator(".tb-info").first()).toHaveText("620 rows");
 });
@@ -199,17 +202,17 @@ test("the grid's ↻ is ■ while it loads more on scroll; ■ or the status bar
   await expect(page.locator(".statusbar").getByRole("button", { name: /^Cancel Running/ })).toHaveCount(0);
   await bar.hover();
   await bar.getByRole("button", { name: "Cancel (⌘F2)" }).click();
-  await expect(grid.locator(".grid-more-error")).toHaveText("Couldn't load more rows: ERROR: canceling statement due to user request");
+  await expect(grid.locator(".grid-more-error-row .ui-err-text")).toHaveText("Couldn't load more rows: ERROR: canceling statement due to user request");
   await expect(grid.locator(".tb-info")).toHaveText("500+ rows");
   await expect(grid.getByRole("gridcell", { name: "user_500", exact: true })).toBeVisible();
   await expect(grid.getByRole("button", { name: "Reload Page (⌘r)" })).toBeVisible();
   await expect(bar).toHaveCount(0);
   // Run again, scroll again, and the toolbar's ■ this time: the same
   await grid.getByRole("button", { name: "Run again" }).click();
-  await expect(grid.locator(".grid-more-error")).toHaveCount(0);
+  await expect(grid.locator(".grid-more-error-row .ui-err-text")).toHaveCount(0);
   await scroll.evaluate((el) => (el.scrollTop = el.scrollHeight));
   await stop.click();
-  await expect(grid.locator(".grid-more-error")).toHaveText("Couldn't load more rows: ERROR: canceling statement due to user request");
+  await expect(grid.locator(".grid-more-error-row .ui-err-text")).toHaveText("Couldn't load more rows: ERROR: canceling statement due to user request");
   await expect(grid.locator(".tb-info")).toHaveText("500+ rows");
 });
 
@@ -684,7 +687,7 @@ test("Submit failing on a key whose sequence is behind the table: the fix SQL un
   await work(page).getByRole("gridcell", { name: "user_1", exact: true }).click();
   await work(page).getByRole("button", { name: /^Add Row/ }).click();
   await work(page).getByRole("button", { name: /^Submit/ }).click();
-  await expect(dialog(page).locator(".ui-notice.tone-danger")).toContainText('duplicate key value violates unique constraint "users_pkey"');
+  await expect(dialog(page).locator(".ui-err-text")).toHaveText('duplicate key value violates unique constraint "users_pkey"');
   const fix = dialog(page).locator(".ui-fix-sql");
   await expect(fix).toContainText("The key's sequence is behind the table's highest id; new rows get numbers that already exist.");
   const sql = "SELECT setval(pg_get_serial_sequence('public.users', 'id'), (SELECT max(id) FROM public.users));";

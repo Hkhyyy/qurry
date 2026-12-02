@@ -1,12 +1,10 @@
-//! Data export (format → file/clipboard → path) and import (file → confirm column mapping → insert). Progress as a status-line bar
-use crate::app::{App, Focus, PAction, PItem, Palette, Popup, Tab, TabKind, byte_offset};
+//! What x exports (the form is app/export.rs) and import (file → confirm column mapping → insert). Progress as a status-line bar
+use crate::app::export::{GridPick, Source};
+use crate::app::{App, Focus, Popup, Tab, TabKind, byte_offset};
+use qurry_core::store::DbKind;
 use crate::tree::NodeKind;
 use qurry_core::sql;
-use qurry_core::transfer::{Dest, Format, ImportSpec};
-use tui_textarea::TextArea;
-
-/// What to export: (connection target, SQL, name, target table for SQL INSERT)
-type Source = (String, String, String, Option<(String, String)>);
+use qurry_core::transfer::ImportSpec;
 
 pub use qurry_core::format::thousands;
 
@@ -26,99 +24,34 @@ fn expand(p: &str) -> String {
 pub(crate) use qurry_core::automap::match_column;
 
 impl App {
-    /// The table picked in the tree, otherwise the current tab (table: as filtered, console: the statement at the cursor)
-    fn export_source(&self) -> Option<Source> {
+    /// What x exports: the table picked in the tree (its query only), otherwise the current tab (table: as filtered, console: the
+    /// statement at the cursor) with its grid's loaded rows and selection; and the data source's kind
+    pub(crate) fn export_source(&self) -> Option<(Source, Option<GridPick>, DbKind)> {
         if self.focus == Focus::Tree
             && let Some(n) = self.tree.selected().filter(|n| n.is_relation())
         {
             let kind = self.kind_of(&n.conn);
             let (schema, name) = (n.schema.clone()?, n.name.clone()?);
             let q = format!("SELECT * FROM {}.{}", sql::quote_ident(kind, &schema), sql::quote_ident(kind, &name));
-            return Some((sql::target_id(&n.conn, n.db.as_deref()), q, name.clone(), Some((schema, name))));
+            return Some(((sql::target_id(&n.conn, n.db.as_deref()), q, name.clone(), Some((schema, name))), None, kind));
         }
         let t = self.tabs.get(self.active)?;
         let kind = self.kind_of(&t.conn);
+        let pick = |g: &crate::grid::Grid| ((g.result.columns.clone(), g.result.rows.clone()), g.selection(), g.cut.clone());
         match &t.kind {
             TabKind::Table(tt) => {
                 let w = if tt.where_.trim().is_empty() { String::new() } else { format!(" WHERE {}", tt.where_) };
                 let q = format!("SELECT * FROM {}.{}{w}", sql::quote_ident(kind, &tt.schema), sql::quote_ident(kind, &tt.table));
-                Some((t.target.clone(), q, tt.table.clone(), Some((tt.schema.clone(), tt.table.clone()))))
+                Some(((t.target.clone(), q, tt.table.clone(), Some((tt.schema.clone(), tt.table.clone()))), tt.grid.as_ref().map(pick), kind))
             }
             TabKind::Console(c) => {
                 let text = c.editor.lines().join("\n");
                 let (row, col) = c.editor.cursor();
                 let q = sql::statement_at(&text, byte_offset(c.editor.lines(), row, col), kind)?;
-                Some((t.target.clone(), q, "result".into(), None))
+                Some(((t.target.clone(), q, "result".into(), None), c.results.grid().map(pick), kind))
             }
             _ => None,
         }
-    }
-
-    fn chooser(&mut self, title: &str, items: Vec<PItem>) {
-        self.popup = Some(Popup::Palette(Palette { title: title.into(), input: TextArea::default(), items, sel: 0, loading: 0, cache: Default::default() }));
-    }
-
-    /// 1. Format
-    pub fn export_start(&mut self) {
-        if self.export_source().is_none() {
-            self.status = "Select a table, or open a table or console tab to export".into();
-            return;
-        }
-        let hint = |f: Format| match f {
-            Format::Csv => "Excel, spreadsheets",
-            Format::Tsv => "tab separated — pastes into spreadsheets as cells",
-            Format::Json => "array of objects",
-            Format::Sql => "one INSERT statement per row",
-            Format::Markdown => "table for docs, issues, PRs",
-            Format::Xlsx => "import only",
-        };
-        let items = Format::ALL.iter().map(|&f| PItem { label: f.label().into(), hint: hint(f).into(), action: PAction::ExportFormat(f) }).collect();
-        self.chooser("Export Data — format", items);
-    }
-
-    /// 2. File / clipboard
-    pub fn export_dest(&mut self, f: Format) {
-        let items = vec![
-            PItem { label: "File…".into(), hint: "all rows, choose where to save".into(), action: PAction::ExportTo(f, false) },
-            PItem { label: "Clipboard".into(), hint: "all rows (OSC 52 — large data may not fit your terminal)".into(), action: PAction::ExportTo(f, true) },
-        ];
-        self.chooser(&format!("Export {} — to", f.label()), items);
-    }
-
-    /// 3. If a file, ask for the path, then run
-    pub fn export_to(&mut self, f: Format, clipboard: bool) {
-        let Some(src) = self.export_source() else { return };
-        if clipboard {
-            return self.export_run(src, f, Dest::Clipboard);
-        }
-        let name = src.2.split_whitespace().next().unwrap_or("result").to_string();
-        self.input(format!("Export {} to file", f.label()), &format!("{}/Downloads/{name}.{}", home(), f.ext()), move |a, p| {
-            a.export_run(src, f, Dest::File(expand(&p).into()))
-        });
-    }
-
-    fn export_run(&mut self, (target, q, name, table): Source, f: Format, dest: Dest) {
-        let label = format!("Export {name}");
-        let to = match &dest {
-            Dest::File(p) => format!(" to {}", p.display()),
-            Dest::Clipboard => String::new(),
-        };
-        let job = self.start_job(&label);
-        let st = self.state.clone();
-        let j2 = job.clone();
-        self.spawn(async move { st.export(target, q, f, dest, table, j2).await }, move |a, r| {
-            a.end_job(&job);
-            match r {
-                Ok(e) => match e.text {
-                    Some(text) => {
-                        crate::input::copy(a, &text);
-                        a.status = format!("Copied {} rows ({} KB) to the clipboard", thousands(e.rows), thousands(text.len() as u64 / 1024));
-                    }
-                    None => a.status = format!("Exported {} rows{to}", thousands(e.rows)),
-                },
-                Err(e) => a.status = format!("{label}: {e}"),
-            }
-        });
     }
 
     /// Put it on the status line and redraw the screen while the progress changes

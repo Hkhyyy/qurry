@@ -164,8 +164,8 @@ test("Copy of a selection skips hidden columns and follows the pinned order; Exp
     w.__TAURI_INTERNALS__.invoke = (cmd: string, args: any) => (cmd === "export_data" && (w.__exportSql = args.sql), orig(cmd, args));
   });
   await work(page).getByTitle(/^Export Data…/).click();
-  await dialog(page).getByRole("radio", { name: /^Clipboard/ }).check();
-  await dialog(page).getByRole("button", { name: "Export" }).click();
+  await dialog(page).getByRole("radio", { name: "Clipboard" }).check();
+  await dialog(page).getByRole("button", { name: "Copy" }).click();
   await expect.poll(() => page.evaluate(() => (window as any).__exportSql as string | undefined)).toMatch(/^select \* from/i);
 });
 

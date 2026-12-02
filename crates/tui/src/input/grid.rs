@@ -19,6 +19,12 @@ pub(super) fn grid_key(app: &mut App, k: KeyEvent) {
         return app.run_action(a);
     }
     let Some(k) = plain(k) else { return };
+    // i: the Details of the error the pane shows (#240)
+    if k.code == KeyCode::Char('i')
+        && let Some((e, sql)) = app.shown_error()
+    {
+        return app.error_details(&e, sql.as_deref());
+    }
     let Some(t) = app.tabs.get_mut(app.active) else {
         app.focus = Focus::Tree;
         return;
@@ -398,7 +404,7 @@ mod tests {
             in_transaction: false,
             warning: None,
             editable: None,
-            notices: vec![], cut: vec![],
+            notices: vec![], cut: vec![], paging: Default::default(),
         };
         let info = qurry_core::dba::reports(qurry_core::store::DbKind::Postgres).into_iter().find(|r| r.id == "sessions");
         let d = crate::app::DbaTab { report: "sessions".into(), info, gone: None, grid: Some(crate::grid::Grid::new(res("pid", 4123))), loaded: None, error: None, running: true, run: 0, auto: true };
@@ -438,7 +444,7 @@ mod tests {
             in_transaction: false,
             warning: None,
             editable: None,
-            notices: vec![], cut: vec![],
+            notices: vec![], cut: vec![], paging: Default::default(),
         };
         let info = qurry_core::dba::reports(qurry_core::store::DbKind::Postgres).into_iter().find(|r| r.id == "sessions");
         let d = crate::app::DbaTab { report: "sessions".into(), info, gone: None, grid: Some(crate::grid::Grid::new(res(&[10, 20, 30]))), loaded: None, error: None, running: false, run: 0, auto: true };
@@ -471,7 +477,7 @@ mod tests {
             in_transaction: false,
             warning: None,
             editable: None,
-            notices: vec![], cut: vec![],
+            notices: vec![], cut: vec![], paging: Default::default(),
         };
         let info = qurry_core::dba::reports(qurry_core::store::DbKind::Postgres).into_iter().find(|r| r.id == "sessions");
         let d = crate::app::DbaTab { report: "sessions".into(), info, gone: None, grid: None, loaded: None, error: None, running: false, run: 0, auto: true };
@@ -504,7 +510,7 @@ mod tests {
             in_transaction: false,
             warning: None,
             editable: None,
-            notices: vec![], cut: vec![],
+            notices: vec![], cut: vec![], paging: Default::default(),
         };
         let info = qurry_core::dba::reports(qurry_core::store::DbKind::Postgres).into_iter().find(|r| r.id == "vacuum_progress");
         let d = crate::app::DbaTab { report: "vacuum_progress".into(), info, gone: None, grid: Some(crate::grid::Grid::new(res)), loaded: None, error: None, running: false, run: 0, auto: true };
@@ -652,7 +658,7 @@ mod tests {
             in_transaction: false,
             warning: None,
             editable: None,
-            notices: vec![], cut: vec![],
+            notices: vec![], cut: vec![], paging: Default::default(),
         };
         let info = qurry_core::dba::reports(qurry_core::store::DbKind::Mysql).into_iter().find(|r| r.id == "slow_queries");
         let d = crate::app::DbaTab { report: "slow_queries".into(), info, gone: None, grid: Some(crate::grid::Grid::new(res)), loaded: None, error: None, running: false, run: 0, auto: true };
@@ -762,7 +768,7 @@ mod tests {
         let mut h = Harness::new().await;
         let id = h.table_tab("users", &["id"], &[&["1"], &["2"]], &["id"]);
         let fresh = || {
-            let mut g = crate::grid::Grid::new(qurry_core::db::QueryResult { columns: vec![qurry_core::db::ColumnInfo { name: "id".into(), type_name: "text".into() }], rows: vec![vec!["9".into()]], rows_affected: 0, truncated: true, elapsed_ms: 0, has_result_set: true, in_transaction: false, warning: None, editable: None, notices: vec![], cut: vec![] });
+            let mut g = crate::grid::Grid::new(qurry_core::db::QueryResult { columns: vec![qurry_core::db::ColumnInfo { name: "id".into(), type_name: "text".into() }], rows: vec![vec!["9".into()]], rows_affected: 0, truncated: true, elapsed_ms: 0, has_result_set: true, in_transaction: false, warning: None, editable: None, notices: vec![], cut: vec![], paging: Default::default() });
             g.more_session = Some("s".into());
             g
         };
@@ -823,7 +829,7 @@ mod tests {
     }
 
     fn one_row() -> QueryResult {
-        QueryResult { columns: vec![], rows: vec![], rows_affected: 1, truncated: false, elapsed_ms: 1, has_result_set: false, in_transaction: false, warning: None, editable: None, notices: vec![], cut: vec![] }
+        QueryResult { columns: vec![], rows: vec![], rows_affected: 1, truncated: false, elapsed_ms: 1, has_result_set: false, in_transaction: false, warning: None, editable: None, notices: vec![], cut: vec![], paging: Default::default() }
     }
 
     /// Submit runs DELETE, then UPDATE, then INSERT (the GUI's order); the edited deleted row is only deleted, a new row's cell set to
@@ -862,8 +868,9 @@ mod tests {
             let Some(crate::app::Popup::Message { title, text }) = &h.app.popup else { panic!("no notice: {}", h.app.status) };
             assert_eq!(title, "Submit failed");
             let fix = "\n\nThe key's sequence is behind the table's highest id; new rows get numbers that already exist.\nSELECT setval(pg_get_serial_sequence('public.users', 'id'), (SELECT max(id) FROM public.users));";
-            assert_eq!(text.ends_with(fix), hint, "{text}");
-            assert!(text.starts_with("error returned from database: duplicate key value"), "{text}");
+            // The server's line first, then its DETAIL and the fix, then the statement (#240: Error Details' text)
+            assert_eq!(text.contains(fix), hint, "{text}");
+            assert!(text.starts_with("duplicate key value violates unique constraint \"users_pkey\"\n\nKey (id)=(1) already exists.") && text.contains("Statement:\nINSERT"), "{text}");
         }
     }
 

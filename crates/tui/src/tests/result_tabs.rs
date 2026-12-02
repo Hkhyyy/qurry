@@ -21,7 +21,7 @@ fn fake(q: &str) -> Result<QueryResult, String> {
         in_transaction: false,
         warning: None,
         editable: None,
-        notices: vec![], cut: vec![],
+        notices: vec![], cut: vec![], paging: Default::default(),
     })
 }
 
@@ -350,3 +350,64 @@ async fn a_parameterised_statements_tab_follows_it_through_edits() {
     h.settle().await;
     assert_eq!(tabs(&h).0, ["3: orders", "2: Result 1"], "select 2 gets a tab of its own");
 }
+
+/// A run's earlier result (#239): it loads its own rows by its id, after a later result came; one the core says can't load more (the
+/// statement that ended its cursor says why) shows why at once on its grid's last lines, keeps its `+` and offers no count key
+#[tokio::test]
+async fn an_earlier_result_loads_its_own_rows_or_says_why_it_cant() {
+    const WHY: &str = "it was read in a transaction that changed data. Run it again on its own to load more rows. Its cursor ended when the next statement ran (COMMIT). Another connection doesn't see that transaction's changes.";
+    fn db(q: &str) -> Result<QueryResult, String> {
+        let mut r = fake("select 1")?;
+        let id = match q.trim_end_matches(';') {
+            "select a" => Some(1),
+            "select b" => Some(2),
+            _ => None,
+        };
+        (r.truncated, r.paging.result_id) = (id.is_some(), id);
+        if q.starts_with("commit") {
+            (r.has_result_set, r.rows) = (false, vec![]);
+            r.paging.ended = Some(qurry_core::db::Ended { id: 2, why: WHY.into() });
+        }
+        Ok(r)
+    }
+    // A load-more answers with the id it was asked for, as its one row
+    fn more(id: &str) -> Result<QueryResult, String> {
+        let mut r = fake("select 1 limit 1")?;
+        r.rows = vec![vec![id.parse::<i64>().map_or(-1, |i| i * 100).into()]];
+        Ok(r)
+    }
+    let mut h = Harness::new().await;
+    h.app.fake_db = Some(db);
+    h.app.fake_more = Some(more);
+    h.console_with("select a;\nselect b;\ncommit;", 0, 0);
+    h.app.run_stmts(vec!["select a;".into(), "select b;".into(), "commit;".into()], vec![], false, false);
+    h.settle().await;
+    assert_eq!(console(&h).results.tabs.len(), 2);
+    // The first result, after the second came: its own rows
+    fn grid(h: &mut Harness, i: usize) -> &mut crate::grid::Grid {
+        let a = h.app.active;
+        let TabKind::Console(c) = &mut h.app.tabs[a].kind else { unreachable!() };
+        let id = c.results.tabs[i].id;
+        c.results.show(Some(id));
+        c.results.grid_mut().unwrap()
+    }
+    let g = grid(&mut h, 0);
+    assert_eq!(g.more_error, None);
+    g.row = g.rows() - 1;
+    h.app.focus = crate::app::Focus::Grid;
+    h.app.fetch_more();
+    h.settle().await;
+    let g = grid(&mut h, 0);
+    assert_eq!(g.result.rows.last().unwrap()[0].as_i64(), Some(100), "asked for result 1");
+    // The second: the COMMIT said it can't load more: why, at once, with the run key; no count key, and no load-more asked
+    let why = format!("Couldn't load more rows (F5 in the grid runs it again): {WHY}");
+    let g = grid(&mut h, 1);
+    assert_eq!(g.more_error.as_deref(), Some(why.as_str()));
+    g.row = g.rows() - 1;
+    assert!(!g.wants_more());
+    let screen = h.screen(100, 30);
+    assert!(screen.contains("8+ rows") && !screen.contains("count)"), "{screen}");
+    h.app.count_rows();
+    assert_eq!(h.app.status, why, "the same reason for counting");
+}
+

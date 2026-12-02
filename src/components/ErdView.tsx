@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { erd, ErdRelation, ErdTable, saveFile } from "../lib/api";
 import { layout } from "../lib/erdLayout";
-import { Button, EmptyState, Named, Notice, Spacer, Text, Toolbar } from "../ui";
+import { Button, EmptyState, Named, Spacer, Text, Toolbar } from "../ui";
+import { ErrorText } from "./ErrorText";
 
 const ROW = 18;
 const HEAD = 26;
@@ -133,7 +134,7 @@ export function ErdView(p: { target: string; schemas: string[]; visible: boolean
     return el.outerHTML;
   };
 
-  if (error) return <Notice tone="danger">{error}</Notice>;
+  if (error) return <ErrorText error={error} />;
   if (!data) return <EmptyState>Loading the diagram…</EmptyState>;
   const hi = (r: ErdRelation) => hover !== null && (hover === key(r.fromSchema, r.fromTable) || hover === key(r.toSchema, r.toTable));
   return (

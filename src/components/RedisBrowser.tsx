@@ -13,6 +13,7 @@ import { ThemeBackground } from "../features/settings/ThemeImages";
 import { FolderIcon } from "../ui/icons";
 import { LoadFailed, RedisLoadState, Running, StopButton } from "./RedisLoad";
 import { Badge, Button, EmptyState, FormGrid, IconButton, Modal, Named, Notice, Select, Spacer, Table, Tabs, Td, Text, TextArea, TextInput, Th, ToolButton, Toolbar, TreeRow } from "../ui";
+import { ErrorText } from "./ErrorText";
 
 const isMacOS = navigator.platform.toLowerCase().includes("mac");
 
@@ -630,7 +631,7 @@ function KeyContent({ target, keyName, readOnly, exec, onStatus, onDeleted, onRe
           🗑
         </IconButton>
       </div>
-      {err && <Notice tone="danger">{err}</Notice>}
+      {err && <ErrorText error={err} />}
       {/* A reload that failed: the value read before stays below */}
       {ld.state.phase === "failed" && <LoadFailed error={ld.state.error} onRetry={() => load()} />}
       {d.type === "string" ? (
@@ -1131,7 +1132,7 @@ function NewKeyDialog({ onClose, onCreate }: { onClose: () => void; onCreate: (n
           </>
         )}
       </FormGrid>
-      {err && <Notice tone="danger">{err}</Notice>}
+      {err && <ErrorText error={err} />}
     </Modal>
   );
 }

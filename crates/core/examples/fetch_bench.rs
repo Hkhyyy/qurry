@@ -23,7 +23,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut more = first.truncated;
     let mut rows = first.rows;
     while more {
-        let r = state.fetch_more(tab.clone(), Some(page)).await?;
+        let r = state.fetch_more(tab.clone(), None, Some(page)).await?;
         more = r.truncated;
         rows.extend(r.rows);
     }

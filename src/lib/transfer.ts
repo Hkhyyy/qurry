@@ -1,15 +1,18 @@
 /** Data export / import (format, column mapping, progress display) */
 import { sharedOr } from "./shared";
 
-export type DataFormat = "csv" | "tsv" | "json" | "sql" | "markdown";
+export type DataFormat = "csv" | "tsv" | "xlsx" | "json" | "sql" | "markdown";
 
-export const FORMATS: { id: DataFormat; label: string; hint: string }[] = [
-  { id: "csv", label: "CSV", hint: "Excel, spreadsheets" },
-  { id: "tsv", label: "TSV", hint: "tab separated — pastes into spreadsheets as cells" },
-  { id: "json", label: "JSON", hint: "array of objects" },
-  { id: "sql", label: "SQL INSERT", hint: "one INSERT statement per row" },
-  { id: "markdown", label: "Markdown", hint: "table for docs, issues, PRs" },
+/** Export formats in the dialog's order (core transfer::Format::ALL), with the file extension */
+export const FORMATS: { id: DataFormat; label: string; ext: string }[] = [
+  { id: "csv", label: "CSV", ext: "csv" },
+  { id: "tsv", label: "TSV", ext: "tsv" },
+  { id: "xlsx", label: "Excel", ext: "xlsx" },
+  { id: "json", label: "JSON", ext: "json" },
+  { id: "sql", label: "SQL INSERT", ext: "sql" },
+  { id: "markdown", label: "Markdown", ext: "md" },
 ];
+export const formatOf = (id: DataFormat) => FORMATS.find((f) => f.id === id) ?? FORMATS[0];
 
 /**
  * Column to insert for each file column ("" = skip), matched ignoring case, spaces, _ and - (qurry_shared::automap through WASM, as the

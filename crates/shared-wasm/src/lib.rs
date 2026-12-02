@@ -51,6 +51,29 @@ pub fn is_read(sql: &str, kind: JsValue) -> Result<bool, JsError> {
     Ok(qurry_shared::guard::is_read(sql, parse_kind(kind)?))
 }
 
+/// UI only (core refuses it too): Export Data's All rows may run the statement again (a plain read)
+#[wasm_bindgen(js_name = rerunsAsRead)]
+pub fn reruns_as_read(sql: &str, kind: JsValue) -> Result<bool, JsError> {
+    Ok(qurry_shared::guard::reruns_as_read(sql, parse_kind(kind)?))
+}
+
+/// A binary value the grid holds cut (qurry_shared::guard::cut_binary), and why Loaded or Selection then isn't offered
+#[wasm_bindgen(js_name = cutBinary)]
+pub fn cut_binary(s: &str) -> bool {
+    qurry_shared::guard::cut_binary(s)
+}
+
+#[wasm_bindgen(js_name = cutNotWhole)]
+pub fn cut_not_whole() -> String {
+    qurry_shared::guard::CUT_NOT_WHOLE.into()
+}
+
+/// Why All rows isn't offered (qurry_shared::guard::RERUN_NOT_READ)
+#[wasm_bindgen(js_name = rerunNotRead)]
+pub fn rerun_not_read() -> String {
+    qurry_shared::guard::RERUN_NOT_READ.into()
+}
+
 /// UI only: why Explain Analyse asks before it runs the statement, or undefined (the TUI asks with the same words)
 #[wasm_bindgen(js_name = explainAnalyzeAsk)]
 pub fn explain_analyze_ask(sql: &str, kind: JsValue) -> Result<Option<String>, JsError> {
@@ -98,6 +121,19 @@ pub fn impact_line(sql: &str, kind: JsValue, count: JsValue) -> Result<JsValue, 
 #[wasm_bindgen(js_name = tlsOptIn)]
 pub fn tls_opt_in(msg: &str) -> bool {
     qurry_shared::errors::tls_opt_in(msg)
+}
+
+/// An error as the apps show it (#240, qurry_shared::error_text): { summary, head, explanation, server, fields, statement, details }
+/// (details: the text Details shows and Copy copies, the TUI's)
+#[wasm_bindgen(js_name = errorView)]
+pub fn error_view(text: &str, statement: Option<String>) -> Result<JsValue, JsError> {
+    to(&qurry_shared::error_text::error_view(text, statement.as_deref()))
+}
+
+/// What the status bar shows of a message: an error's summary (qurry_shared::error_text::status_text, the TUI's)
+#[wasm_bindgen(js_name = statusText)]
+pub fn status_text(text: &str) -> String {
+    qurry_shared::error_text::status_text(text)
 }
 
 /// The data source form's hint for a local Host with AWS SSM (the instance itself), or undefined (the TUI's words)

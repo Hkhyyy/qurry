@@ -19,6 +19,47 @@ pub fn key_hints(items: &[(&str, &str)]) -> Line<'static> {
     Line::from(spans)
 }
 
+/// An error where it happened (#240, the GUI's ErrorLine): ✗ and its one line (qurry_shared::error_text) cut with … so the keys
+/// after it always fit in `width`; `i details` first when Details say more than the line (`details` = that key, None where i types)
+pub fn error_line(text: &str, details: Option<&str>, keys: &[(&str, &str)], width: u16) -> Line<'static> {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    let v = qurry_shared::error_text::error_view(text, None);
+    let mut all: Vec<(&str, &str)> = vec![];
+    if let Some(k) = details.filter(|_| v.details.trim() != v.summary.trim()) {
+        all.push((k, "details"));
+    }
+    all.extend_from_slice(keys);
+    let hints = if all.is_empty() { Line::default() } else { key_hints(&all) };
+    let room = (width as usize).saturating_sub(hints.width() + if all.is_empty() { 2 } else { 4 });
+    let cut = |t: &str, room: usize| -> String {
+        if t.width() <= room {
+            return t.to_string();
+        }
+        let (mut s, mut w) = (String::new(), 0);
+        for c in t.chars() {
+            w += c.width().unwrap_or(0);
+            if w >= room {
+                break;
+            }
+            s.push(c);
+        }
+        s + "…"
+    };
+    // The summary first; what to do after it, dimmer, while it fits (it gives way first, as in the GUI)
+    let mut spans = vec![Span::styled(format!("✗ {}", cut(&v.summary, room)), Style::default().fg(DANGER))];
+    if let Some(a) = &v.action
+        && v.summary.width() + 2 < room
+    {
+        spans.push(Span::styled(".", Style::default().fg(DANGER)));
+        spans.push(Span::styled(format!(" {}", cut(a, room - v.summary.width() - 2)), Style::default().fg(Color::Gray)));
+    }
+    if !all.is_empty() {
+        spans.push(Span::raw("  "));
+        spans.extend(hints.spans);
+    }
+    Line::from(spans)
+}
+
 /// Section title line (group names in the F1 window etc.): bold white text
 pub fn section(title: impl Into<String>) -> Line<'static> {
     Line::styled(title.into(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD))

@@ -231,6 +231,7 @@ pub fn error_kind(e: &crate::error::AppError) -> String {
     match e {
         crate::error::AppError::Db(sqlx::Error::Database(d)) => format!("server error {}", d.code().as_deref().unwrap_or("(no SQLSTATE)")),
         crate::error::AppError::Quoted { log, .. } => log.clone(),
+        crate::error::AppError::Wrapped { fields, .. } => format!("server error {}", fields.code.as_deref().unwrap_or("(no SQLSTATE)")),
         e => e.to_string(),
     }
 }

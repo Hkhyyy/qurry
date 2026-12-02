@@ -140,14 +140,14 @@ test("a checkbox and a radio reached with the keyboard show the accent focus rin
 
   await treeItem(page, "users").first().dblclick();
   await work(page).getByRole("button", { name: "Export Data…" }).click();
-  // Back from the dialog's primary button to the last group's picked radio
-  const file = dialog(page).getByRole("radio", { name: /^File…/ });
-  await tabTo(page, browserName, file, true);
-  const rr = await ring(file);
+  // Back from the dialog's primary button to the Choose… button
+  const choose = dialog(page).getByRole("button", { name: "Choose…" });
+  await tabTo(page, browserName, choose, true);
+  const rr = await ring(choose);
   expect(rr.outline).toBe(rr.focus);
-  const json = dialog(page).getByRole("radio", { name: /^JSON/ });
-  await json.click();
-  expect((await ring(json)).outline).toMatch(/^none /);
+  const all = dialog(page).getByRole("radio", { name: "All rows" });
+  await all.click();
+  expect((await ring(all)).outline).toMatch(/^none /);
 });
 
 /** The keys Tab and ⇧Tab press `n` times, the focus checked to be inside `inside` after each (⌥ in WebKit as well: plain Tab skips buttons there) */
@@ -217,38 +217,41 @@ test("a dialog opened under a confirm (the Update dialog) leaves the focus in th
 test("a radio group is one Tab stop and the arrow keys pick in it (#212)", async ({ page, browserName }) => {
   await treeItem(page, "users").first().dblclick();
   await work(page).getByRole("button", { name: "Export Data…" }).click();
-  const format = dialog(page).getByRole("radiogroup").nth(0);
+  const format = dialog(page).getByRole("radiogroup", { name: "Format" });
   const csv = format.getByRole("radio", { name: /^CSV/ });
-  // From the dialog's window, one stop lands on the picked format
+  await expect(csv).toBeChecked();
+  // From the dialog's window, the first stop is the Format ⓘ, the next the picked format
   await page.locator(".ui-modal[aria-modal]").focus();
-  await page.keyboard.press(browserName === "webkit" ? "Alt+Tab" : "Tab");
+  const tab = browserName === "webkit" ? "Alt+Tab" : "Tab";
+  await page.keyboard.press(tab);
+  await page.keyboard.press(tab);
   await expect(csv).toBeFocused();
   await page.keyboard.press("ArrowDown");
   await expect(format.getByRole("radio", { name: /^TSV/ })).toBeChecked();
   await expect(format.getByRole("radio", { name: /^TSV/ })).toBeFocused();
   await page.keyboard.press("ArrowRight");
-  await expect(format.getByRole("radio", { name: /^JSON/ })).toBeChecked();
+  await expect(format.getByRole("radio", { name: /^Excel/ })).toBeChecked();
   await page.keyboard.press("ArrowUp");
   await page.keyboard.press("ArrowLeft");
   await expect(csv).toBeChecked();
-  // The next stop is the other group's picked radio, not the next format
-  await page.keyboard.press(browserName === "webkit" ? "Alt+Tab" : "Tab");
-  await expect(dialog(page).getByRole("radio", { name: /^File…/ })).toBeFocused();
+  // The next stops are the format's ⓘ and its first setting, not the next format
+  await page.keyboard.press(tab);
+  await page.keyboard.press(tab);
+  await expect(dialog(page).getByRole("combobox").first()).toBeFocused();
 });
 
 test("Export Data… offers every format and destination", async ({ page }) => {
   await treeItem(page, "users").first().dblclick();
   await work(page).getByRole("button", { name: "Export Data…" }).click();
   await expect(dialog(page).locator(".ui-modal-title")).toHaveText("Export users");
-  const format = dialog(page).getByRole("radiogroup").nth(0);
-  const to = dialog(page).getByRole("radiogroup").nth(1);
-  await expect(format.getByRole("radio")).toHaveCount(5);
-  for (const n of ["CSV Excel, spreadsheets", "TSV tab separated — pastes into spreadsheets as cells", "JSON array of objects", "SQL INSERT one INSERT statement per row", "Markdown table for docs, issues, PRs"])
-    await expect(format.getByRole("radio", { name: n, exact: true })).toBeVisible();
+  const format = dialog(page).getByRole("radiogroup", { name: "Format" });
+  const to = dialog(page).getByRole("radiogroup", { name: "To" });
+  await expect(format.getByRole("radio")).toHaveCount(6);
+  for (const n of ["CSV .csv", "TSV .tsv", "Excel .xlsx", "JSON .json", "SQL INSERT .sql", "Markdown .md"]) await expect(format.getByRole("radio", { name: n, exact: true })).toBeAttached();
   await expect(format.getByRole("radio", { name: /^CSV/ })).toBeChecked();
   await expect(to.getByRole("radio")).toHaveCount(2);
-  await expect(to.getByRole("radio", { name: "File… all rows, choose where to save", exact: true })).toBeChecked();
-  await expect(to.getByRole("radio", { name: "Clipboard all rows, paste anywhere (up to 64 MB)", exact: true })).toBeVisible();
+  await expect(to.getByRole("radio", { name: "File", exact: true })).toBeChecked();
+  await expect(to.getByRole("radio", { name: "Clipboard", exact: true })).toBeEnabled();
   await page.keyboard.press("Escape");
   await expect(dialog(page)).toHaveCount(0);
 });

@@ -1,12 +1,14 @@
 import { ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { GridRows } from "../lib/exportRows";
 import { Cell, DbKind, Dialect, QueryResult, TableRef } from "../lib/api";
 import { filterSuggestions } from "../lib/completion";
 import { pairKey } from "../lib/pairs";
 import { sharedOr, useSharedReady, type CompletionItem } from "../lib/shared";
 import { EditTarget, ResultGrid } from "./ResultGrid";
 import { ColumnIcon, IcFilter, IcOrder, SchemaIcon, TableIcon } from "../ui/icons";
-import { HighlightInput, IconButton, ListItem, listKey, Notice, PopupList, Text } from "../ui";
+import { HighlightInput, IconButton, ListItem, listKey, PopupList, Text } from "../ui";
 import { ThemeBackground } from "../features/settings/ThemeImages";
+import { ErrorText } from "./ErrorText";
 
 /** What the WHERE / ORDER BY fields complete against: the console's index of `target`, the tab's table and database */
 export interface FilterCompletion {
@@ -39,7 +41,7 @@ interface Props {
   onStopCount?: () => void;
   onFetchFull?: (cells: [number, number][]) => Promise<QueryResult | undefined>;
   onSubmit: (statements: string[]) => Promise<void>;
-  onExportCsv: () => void;
+  onExportCsv: (grid: GridRows) => void;
   onDdl: () => void;
   onCopyQueryToConsole: (sql: string) => void;
   onFindSimilar?: (column: string, row: Record<string, Cell>) => void;
@@ -119,10 +121,10 @@ export function TableEditor(p: Props) {
           </Text>
         )}
         {p.error && (
-          <Notice tone="danger" className="grid-overlay">
-            {p.error}
+          <div className="grid-overlay">
+            <ErrorText error={p.error} />
             {p.errorAction}
-          </Notice>
+          </div>
         )}
       </ThemeBackground>
     </div>

@@ -141,6 +141,12 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
+      # libduckdb-sys unpacks its sources into target/duckdb-sources/<hash> by renaming a finished staging directory there. The
+      # cache can restore that directory without its completion marker, and the rename then fails with "Directory not empty":
+      # drop it, so the build script unpacks again when it runs (a few seconds)
+      - name: Drop restored DuckDB sources
+        run: rm -rf target/duckdb-sources
+
       - name: wasm-bindgen version
         id: wb
         # Cache per runner image (ImageOS: ubuntu22, ubuntu24, macos14, …): a binary built on a newer image may not run on an older one
@@ -246,6 +252,12 @@ jobs:
         with:
           key: cli-${{ matrix.target }}
 
+      # libduckdb-sys unpacks its sources into target/duckdb-sources/<hash> by renaming a finished staging directory there. The
+      # cache can restore that directory without its completion marker, and the rename then fails with "Directory not empty":
+      # drop it, so the build script unpacks again when it runs (a few seconds)
+      - name: Drop restored DuckDB sources
+        run: rm -rf target/duckdb-sources
+
       - name: Set version in manifests
         run: scripts/set-version.sh "$V"
 
@@ -304,6 +316,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: drivers-${{ matrix.target }}
+
+      # libduckdb-sys unpacks its sources into target/duckdb-sources/<hash> by renaming a finished staging directory there. The
+      # cache can restore that directory without its completion marker, and the rename then fails with "Directory not empty":
+      # drop it, so the build script unpacks again when it runs (a few seconds)
+      - name: Drop restored DuckDB sources
+        run: rm -rf target/duckdb-sources
 
       - name: Set version in manifests
         run: scripts/set-version.sh "$V"

@@ -11,7 +11,7 @@ const NOT_ONE_READ: &str = "only one statement that returns rows (SELECT, WITH, 
 /// Why it can't be counted: running it again could change something or lock rows (the rules reopening a result has: session::plain_read)
 /// How often a stopped count's cancel is sent again while its statement still runs
 const CANCEL_AGAIN: std::time::Duration = std::time::Duration::from_millis(250);
-const NOT_PLAIN: &str = "counting runs it again, and it isn't a plain read (it calls a function with side effects such as nextval, or locks rows with FOR UPDATE, LOCK IN SHARE MODE …)";
+const NOT_PLAIN: &str = "it isn't a plain read. Counting runs it again, and it calls a function with side effects such as nextval, or locks rows with FOR UPDATE, LOCK IN SHARE MODE …";
 
 /// A table tab's count: its table and the filter it shows (WHERE), without its ORDER BY and the page limit
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -62,12 +62,23 @@ pub(crate) fn count_sql(kind: DbKind, sql: &str, table: Option<&CountTable>) -> 
 }
 
 impl AppState {
-    /// Count all rows of tab `tab_id`'s result, which has more to load (Kept): a table tab's `table` with its filter, else the result's
-    /// statement, in the schema it ran in. Only a plain read (count_sql) that a connection of its own reads as the console did; the
-    /// read-only check applies, and a read asks nothing on Production. cancel_count stops it
-    pub async fn count_rows(&self, tab_id: String, table: Option<CountTable>) -> AppResult<u64> {
+    /// Count all rows of tab `tab_id`'s result `result` (Paging::result_id; None: its latest), which has more to load (Kept): a table
+    /// tab's `table` with its filter, else the result's statement, in the schema it ran in. Only a plain read (count_sql) that a
+    /// connection of its own reads as the console did; the read-only check applies, and a read asks nothing on Production.
+    /// cancel_count stops it
+    pub async fn count_rows(&self, tab_id: String, table: Option<CountTable>, result: Option<u64>) -> AppResult<u64> {
+        let r = self.count_rows_now(tab_id.clone(), table, result).await;
+        // As a failed load-more is (#236): the data source and the kind of error (the server's SQLSTATE), never the statement or values
+        if let Err(e) = &r {
+            let conn = self.kept(&tab_id, result).map(|k| k.conn_id).unwrap_or_default();
+            crate::log!("[qurry] count rows {conn} in {tab_id} failed: {}", crate::logfile::error_kind(e));
+        }
+        r
+    }
+
+    async fn count_rows_now(&self, tab_id: String, table: Option<CountTable>, result: Option<u64>) -> AppResult<u64> {
         let failed = |why: &str| AppError::Msg(format!("Couldn't count the rows: {why}"));
-        let k = self.more.lock().unwrap().get(&tab_id).cloned().ok_or_else(|| failed("the result isn't open any more. Run the query again"))?;
+        let k = self.kept(&tab_id, result).ok_or_else(|| failed("the result isn't open any more. Run the query again"))?;
         let cfg = self.source(&k.conn_id)?;
         if !k.cfg.same_server(&cfg) || k.cfg.database != cfg.database {
             return Err(failed("the data source's server or database changed since it ran"));
@@ -75,17 +86,18 @@ impl AppState {
         let sql = count_sql(cfg.kind, &k.more.sql, table.as_ref()).map_err(failed)?;
         let why = if table.is_some() {
             None
-        } else if k.more.tx {
-            Some("it was read in a transaction, which another connection doesn't see")
-        } else if k.changed {
-            Some("the console's session was changed since (SET, RESET, USE or a statement that isn't a read), which another connection doesn't have")
+        // Read in a transaction in which only reads ran before it: another connection reads the same data (pools::refusal)
+        } else if k.more.tx && k.wrote {
+            Some("it was read in a transaction that changed data. Run it on its own to count its rows. Another connection doesn't see that transaction's changes.".into())
+        } else if let Some(kind) = &k.changed {
+            Some(format!("{}. Run it in a new console to count its rows", session_has_state(kind)))
         } else if k.more.schema.is_none() {
-            Some("Qurry couldn't read which schema it ran in")
+            Some("Qurry couldn't read which schema it ran in".into())
         } else {
             None
         };
         if let Some(why) = why {
-            return Err(failed(why));
+            return Err(failed(&why));
         }
         self.check_read_only(&k.conn_id, &sql)?;
         touch(self, &k.conn_id);
@@ -137,7 +149,7 @@ impl AppState {
         match r {
             _ if cancelled => Err(AppError::Msg(COUNT_CANCELLED.into())),
             Ok(n) => Ok(n.max(0) as u64),
-            Err(e) => Err(failed(&e.to_string())),
+            Err(e) => Err(AppError::Quoted { text: failed(&e.to_string()).to_string(), log: format!("counting failed: {}", crate::logfile::error_kind(&e)) }),
         }
     }
 
@@ -210,6 +222,23 @@ mod tests {
         assert_eq!(count_sql(DbKind::Postgres, "select ';' as s;", None).unwrap(), "SELECT count(*) FROM (\nselect ';' as s\n) AS qurry_count");
     }
 
+    /// A chain of MATERIALIZED CTEs with comments inside them (Korean too, and a `;` or `)` in a comment), a quoted Korean alias, a
+    /// trailing ORDER BY and comments after the statement: wrapped whole, never cut at a comment's `;` or left open by a `--` at its end
+    #[test]
+    fn a_cte_chain_with_comments_is_counted_whole() {
+        let one = "with base as materialized (\n  -- 기본 행; 주문 (취소 제외)\n  select o.id, o.grp /* 묶음; ) */ from orders o\n), agg as materialized (\n  -- 그룹별 합계\n  select grp, count(*) as cnt from base group by grp -- 끝\n)\nselect b.id, a.cnt as \"건수\" -- 비고\nfrom base b join agg a on a.grp = b.grp\norder by b.id";
+        for tail in ["", ";", ";\n-- 다음 문장 없음", ";  /* 끝; */\n"] {
+            let sql = format!("-- 매출 보고서\n{one}{tail}");
+            assert_eq!(count_sql(DbKind::Postgres, &sql, None).unwrap(), format!("SELECT count(*) FROM (\n-- 매출 보고서\n{one}\n) AS qurry_count"), "{tail:?}");
+        }
+        // A `--` comment on its last line (a `;` in it is the comment's): the wrap's `)` goes on a line of its own
+        let sql = format!("{one} -- 정렬; 끝");
+        assert_eq!(count_sql(DbKind::Postgres, &sql, None).unwrap(), format!("SELECT count(*) FROM (\n{sql}\n) AS qurry_count"));
+        // MySQL (5.7: derived tables, no CTE): a backquoted Korean alias and # comments
+        let my = "select b.id, a.cnt as `건수` # 비고; 끝\nfrom (select id, grp from orders /* 주문; */) b\njoin (select grp, count(*) cnt from orders group by grp) a on a.grp = b.grp\norder by b.id";
+        assert_eq!(count_sql(DbKind::Mysql, &format!("{my};"), None).unwrap(), format!("SELECT count(*) FROM (\n{my}\n) AS qurry_count"));
+    }
+
     #[test]
     fn only_a_plain_read_is_counted() {
         for (kind, sql) in [
@@ -256,32 +285,37 @@ mod tests {
         // A console result, by the table's name only: counted in the console's schema, its cursor goes on afterwards
         q(schema, "a").await.unwrap();
         assert!(q("select n from t order by n", "a").await.unwrap().truncated);
-        assert_eq!(st.count_rows("a".into(), None).await.unwrap(), 1000);
+        assert_eq!(st.count_rows("a".into(), None, None).await.unwrap(), 1000);
         let first = |r: &QueryResult| r.rows[0][0].as_i64().or_else(|| r.rows[0][0].as_str().and_then(|s| s.parse().ok()));
-        let r = st.fetch_more("a".into(), Some(500)).await.unwrap();
+        let r = st.fetch_more("a".into(), None, Some(500)).await.unwrap();
         assert_eq!((r.rows.len(), first(&r)), (500, Some(501)), "the console's cursor is where it was");
         // A table tab: its filter (with a quote), not its ORDER BY or limit
         assert!(q("select * from qurry_count.t order by n desc", "b").await.unwrap().truncated);
         let t = CountTable { schema: "qurry_count".into(), table: "t".into(), filter: "note = 'it''s' or n > 990".into() };
-        assert_eq!(st.count_rows("b".into(), Some(t)).await.unwrap(), 109);
+        assert_eq!(st.count_rows("b".into(), Some(t), None).await.unwrap(), 109);
         // Refused: not a plain read, a session changed since, a result read in a transaction; nothing open
         assert!(q(if my { "select n, sleep(0) from qurry_count.t" } else { "select n, pg_sleep(0) from qurry_count.t" }, "c").await.unwrap().truncated);
-        let e = st.count_rows("c".into(), None).await.unwrap_err().to_string();
-        assert!(e.starts_with("Couldn't count the rows: counting runs it again, and it isn't a plain read"), "{e}");
+        let e = st.count_rows("c".into(), None, None).await.unwrap_err().to_string();
+        assert!(e.starts_with("Couldn't count the rows: it isn't a plain read. Counting runs it again"), "{e}");
         q(if my { "set @qurry_count = 1" } else { "set statement_timeout = 0" }, "s").await.unwrap();
         assert!(q("select * from qurry_count.t", "s").await.unwrap().truncated);
-        let e = st.count_rows("s".into(), None).await.unwrap_err().to_string();
-        assert!(e.contains("the console's session was changed since"), "{e}");
+        let e = st.count_rows("s".into(), None, None).await.unwrap_err().to_string();
+        assert!(e.ends_with("this console's session has a setting a new connection doesn't (it ran SET). Run it in a new console to count its rows"), "{e}");
+        // In a transaction: counted when only reads ran in it before (#239), not after a change
         st.set_tx_mode("d".into(), "m".into(), true).await.unwrap();
         assert!(q("select * from qurry_count.t", "m").await.unwrap().truncated);
-        let e = st.count_rows("m".into(), None).await.unwrap_err().to_string();
-        assert!(e.contains("read in a transaction"), "{e}");
-        let e = st.count_rows("none".into(), None).await.unwrap_err().to_string();
+        assert_eq!(st.count_rows("m".into(), None, None).await.unwrap(), 1000);
+        q("update qurry_count.t set note = 'changed' where n = 1", "m").await.unwrap();
+        assert!(q("select * from qurry_count.t", "m").await.unwrap().truncated);
+        let e = st.count_rows("m".into(), None, None).await.unwrap_err().to_string();
+        assert!(e.contains("read in a transaction that changed data. Run it on its own"), "{e}");
+        st.rollback_tx("m".into()).await.unwrap();
+        let e = st.count_rows("none".into(), None, None).await.unwrap_err().to_string();
         assert!(e.contains("isn't open any more"), "{e}");
         // A read-only data source still counts (a read)
         st.save_connection(ConnectionConfig { read_only: true, ..cfg.clone() }, None, None).await.unwrap();
         assert!(q("select * from qurry_count.t", "r").await.unwrap().truncated);
-        assert_eq!(st.count_rows("r".into(), None).await.unwrap(), 1000);
+        assert_eq!(st.count_rows("r".into(), None, None).await.unwrap(), 1000);
 
         // ■ stops the count on the server: after it was sent, during its setup (before `started`: nothing is sent, as a cancel there
         // would reach an idle connection and be lost), by a run in the tab (it replaces the result) and by a disconnect (the
@@ -300,7 +334,7 @@ mod tests {
             assert!(q("select a.n from qurry_count.t a, qurry_count.t b, qurry_count.t c where a.n + b.n > c.n", "x").await.unwrap().truncated);
             let counting = tokio::spawn({
                 let st = st.clone();
-                async move { st.count_rows("x".into(), None).await }
+                async move { st.count_rows("x".into(), None, None).await }
             });
             match how {
                 // The count task runs up to its first wait (getting a connection), before its setup is done and `started` is called

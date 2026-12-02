@@ -256,7 +256,7 @@ async fn f4_on_a_schema_opens_a_console_in_it() {
     static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     fn record(q: &str) -> Result<qurry_core::db::QueryResult, String> {
         SEEN.lock().unwrap().push(q.into());
-        Ok(qurry_core::db::QueryResult { columns: vec![], rows: vec![], rows_affected: 0, truncated: false, elapsed_ms: 1, has_result_set: false, in_transaction: false, warning: None, editable: None, notices: vec![], cut: vec![] })
+        Ok(qurry_core::db::QueryResult { columns: vec![], rows: vec![], rows_affected: 0, truncated: false, elapsed_ms: 1, has_result_set: false, in_transaction: false, warning: None, editable: None, notices: vec![], cut: vec![], paging: Default::default() })
     }
     for mode in [None, Some("manual"), Some("disable")] {
         let mut h = explorer().await;
@@ -321,7 +321,7 @@ async fn designer_console_opens_in_the_tables_schema() {
     static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     fn record(q: &str) -> Result<qurry_core::db::QueryResult, String> {
         SEEN.lock().unwrap().push(q.into());
-        Ok(qurry_core::db::QueryResult { columns: vec![], rows: vec![], rows_affected: 0, truncated: false, elapsed_ms: 1, has_result_set: false, in_transaction: false, warning: None, editable: None, notices: vec![], cut: vec![] })
+        Ok(qurry_core::db::QueryResult { columns: vec![], rows: vec![], rows_affected: 0, truncated: false, elapsed_ms: 1, has_result_set: false, in_transaction: false, warning: None, editable: None, notices: vec![], cut: vec![], paging: Default::default() })
     }
     let mut h = explorer().await;
     h.app.fake_db = Some(record);

@@ -58,8 +58,6 @@ interface Tab {
   pending?: RunStmt[];
   /** Console: the last value of each user parameter (:name), offered again on the next run; not saved with the workspace */
   params?: Record<string, string>;
-  /** Result tab with an open server cursor (target for loading more) */
-  cursorEntry?: string;
   /** Pin Tab */
   pinned?: boolean;
   /** Table / DDL tab: tree kind of the object it shows (view, routine, …) for the tab icon */

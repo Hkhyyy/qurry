@@ -18,6 +18,7 @@ mod redis;
 mod status_items;
 mod popup;
 mod form;
+mod export;
 mod pane;
 use self::tree::{draw_tree, draw_workspaces, object_glyph};
 use self::tabs::{draw_tabs, tab_glyph};

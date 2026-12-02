@@ -4,35 +4,36 @@ use super::*;
 pub(super) fn test_form(app: &mut App, form: &mut crate::app::ConnForm) {
     let (cfg, pw, ssh) = match App::form_config(form) {
         Ok(x) => x,
-        Err(e) => return form.message = Some((false, e)),
+        Err(e) => return (form.message, form.hint) = (Some((false, e)), None),
     };
     let st = app.state.clone();
     let started = std::time::Instant::now();
     let production = cfg.options.confirm_changes;
-    form.message = None;
-    let h = app.spawn_abortable(async move { st.test_connection(cfg, pw, ssh).await.map_err(|e| e.to_string()) }, move |a, r| {
+    (form.message, form.hint) = (None, None);
+    let h = app.spawn_abortable(async move { st.test_connection(cfg, pw, ssh).await.map_err(crate::app::app_err) }, move |a, r| {
         // Only the test still shown: not one that was cancelled or replaced
         if let Some(Popup::ConnForm(f)) = a.popup_under()
             && f.testing.as_ref().is_some_and(|t| t.0 == started)
         {
             f.testing = None;
-            f.message = Some(match r {
-                Ok(v) => (true, format!("✓ {v}")),
-                Err(e) if e.contains(qurry_core::tunnel::UNKNOWN_HOST) => (false, format!("✕ {e} Press ⌃y to trust it.")),
+            let (message, hint) = match r {
+                Ok(v) => ((true, format!("✓ {v}")), None),
+                Err(e) if e.contains(qurry_core::tunnel::UNKNOWN_HOST) => ((false, format!("✕ {e}")), Some("Press ⌃y to trust it.".to_string())),
                 // Production: never a one-key path to plaintext (the GUI dialog shows no button either), only where the setting is
                 Err(e) if production && qurry_shared::errors::tls_opt_in(&e) => (
-                    false,
-                    format!("✕ {e}\nProduction data source: Qurry won't turn off encryption from here. If the server has no TLS and the network is trusted, turn on \"Allow unencrypted\" in this form."),
+                    (false, format!("✕ {e}")),
+                    Some("Production data source: Qurry won't turn off encryption from here. If the server has no TLS and the network is trusted, turn on \"Allow unencrypted\" in this form.".to_string()),
                 ),
                 // The GUI dialog's Allow button, as a field to turn on: select it (the form only changes when Space is pressed)
                 Err(e) if qurry_shared::errors::tls_opt_in(&e) => {
                     if let Some(i) = f.fields.iter().position(|x| x.label == "Allow unencrypted") {
                         f.sel = i;
                     }
-                    (false, format!("✕ {e}\nOn a trusted network, Space turns on \"Allow unencrypted\" (selected), then ⌃t tests again."))
+                    ((false, format!("✕ {e}")), Some("On a trusted network, Space turns on \"Allow unencrypted\" (selected), then ⌃t tests again.".to_string()))
                 }
-                Err(e) => (false, format!("✕ {e}")),
-            });
+                Err(e) => ((false, format!("✕ {e}")), None),
+            };
+            (f.message, f.hint) = (Some(message), hint);
         }
     });
     form.testing = Some((started, h));
@@ -65,7 +66,7 @@ pub(super) fn save_form(app: &mut App, mut form: crate::app::ConnForm) {
             });
         }
         Err(e) => {
-            form.message = Some((false, e));
+            (form.message, form.hint) = (Some((false, e)), None);
             app.popup = Some(Popup::ConnForm(form));
         }
     }
@@ -354,7 +355,8 @@ mod tests {
         f.message = Some((false, "✕ Your AWS SSO session has expired or you haven't signed in. Run: aws sso login --profile prod — then try again.".into()));
         let s = h.screen(80, 24);
         assert!(s.contains("SSM target") && s.contains("i-0123456789abcdef0"), "{s}");
-        assert!(s.contains("sso login --profile prod — then try again."), "{s}");
+        // One line (#240): the rest is behind ⌃d
+        assert!(s.contains("✗ Your AWS SSO session has expired or") && s.contains("⌃d details"), "{s}");
         assert!(s.contains("Esc cancel"), "{s}");
         assert!(!s.contains("SSH host"), "{s}");
         // Back to the top: the first fields come into view again
@@ -389,7 +391,7 @@ mod tests {
         set(&mut h, "Host", "localhost");
         form(&mut h).message = Some((false, "✕ failed".into()));
         let s = h.screen(120, 40);
-        assert!(s.contains("✕ failed") && !s.contains("is the instance itself"), "{s}");
+        assert!(s.contains("✗ failed") && !s.contains("is the instance itself"), "{s}");
     }
 
     fn form(h: &mut Harness) -> &mut crate::app::ConnForm {

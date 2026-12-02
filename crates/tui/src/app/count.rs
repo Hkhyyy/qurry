@@ -24,10 +24,10 @@ impl Tab {
 }
 
 impl App {
-    /// The key that counts the shown grid's rows, when they can be counted (the grid's title shows it): more to load on the result
-    /// the core keeps (the one with the cursor), a kind that counts, no count yet
+    /// The key that counts the shown grid's rows, when they can be counted (the grid's title shows it): more to load on a result
+    /// the core keeps, that doesn't say why it can't load more (its reason then holds for the count too), a kind that counts, no count yet
     pub(crate) fn count_key(&self, tab: &Tab, g: &crate::grid::Grid) -> Option<String> {
-        let countable = g.result.truncated && g.more_session.is_some() && g.count.is_none() && counts_rows(self.kind_of(&tab.conn));
+        let countable = g.result.truncated && g.more_session.is_some() && g.more_error.is_none() && g.count.is_none() && counts_rows(self.kind_of(&tab.conn));
         countable.then(|| self.keys.slot_keys(crate::keys::Slot { action: Action::CountRows, pane: qurry_core::keymap::Scope::Grid }).first().map(|k| crate::keys::pane_disp(k))).flatten()
     }
 
@@ -47,11 +47,16 @@ impl App {
             _ => (None, None),
         };
         let Some(g) = g else { return };
-        // The core keeps only the result with the open cursor (a run's last): an earlier result tab of the run can't be counted
         let Some(session) = g.more_session.clone().filter(|_| g.result.truncated) else {
             self.status = if g.result.truncated { "Run this statement again to count its rows" } else { "All rows are loaded" }.into();
             return;
         };
+        // It can't load more (#239): the same reason holds for counting them
+        if let Some(why) = &g.more_error {
+            self.status = why.clone();
+            return;
+        }
+        let result = g.result.paging.result_id;
         if !counts_rows(kind) {
             self.status = format!("Counting rows isn't available for {}", kind.label());
             return;
@@ -66,7 +71,7 @@ impl App {
         let fake = self.fake_count;
         #[cfg(not(test))]
         let fake: Option<FakeCount> = None;
-        self.spawn(async move { match fake { Some(f) => f(&session), None => st.count_rows(session, table).await.map_err(err) } }, move |a, r| {
+        self.spawn(async move { match fake { Some(f) => f(&session), None => st.count_rows(session, table, result).await.map_err(err) } }, move |a, r| {
             let Some(t) = a.tab_mut(id) else { return };
             let g = match &mut t.kind {
                 TabKind::Console(c) => c.results.tabs.iter_mut().map(|t| &mut t.grid).find(|g| g.id == sent),
@@ -150,11 +155,11 @@ mod tests {
     async fn a_failed_count_says_why_and_the_key_stays() {
         let mut h = Harness::new().await;
         let id = unfinished(&mut h);
-        h.app.fake_count = Some(|_| Err("Couldn't count the rows: counting runs it again, and it isn't a plain read".into()));
+        h.app.fake_count = Some(|_| Err("Couldn't count the rows: it isn't a plain read. Counting runs it again".into()));
         h.key("#");
         h.settle().await;
         assert_eq!(count(&h, id), None);
-        assert_eq!(h.app.status, "Couldn't count the rows: counting runs it again, and it isn't a plain read");
+        assert_eq!(h.app.status, "Couldn't count the rows: it isn't a plain read. Counting runs it again");
         assert!(h.screen(120, 20).contains("public.users — 2+ rows (#: count)"));
         // Through the core: a result it doesn't keep any more
         h.app.fake_count = None;
@@ -181,7 +186,7 @@ mod tests {
         assert_eq!(h.app.status, "7 rows counted");
         let fresh = || {
             let col = qurry_core::db::ColumnInfo { name: "id".into(), type_name: "text".into() };
-            let mut g = crate::grid::Grid::new(QueryResult { columns: vec![col], rows: vec![vec!["9".into()]], rows_affected: 0, truncated: true, elapsed_ms: 0, has_result_set: true, in_transaction: false, warning: None, editable: None, notices: vec![], cut: vec![] });
+            let mut g = crate::grid::Grid::new(QueryResult { columns: vec![col], rows: vec![vec!["9".into()]], rows_affected: 0, truncated: true, elapsed_ms: 0, has_result_set: true, in_transaction: false, warning: None, editable: None, notices: vec![], cut: vec![], paging: Default::default() });
             g.more_session = Some("s".into());
             g
         };

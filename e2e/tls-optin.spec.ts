@@ -12,7 +12,7 @@ test("tree: the dev source offers the button; one click allows it once and the t
   await openApp(page);
   await expand(page, "LAN dev");
   const tree = lanTree(page);
-  await expect(tree.locator(".tree-status.err")).toContainText("didn't set up an encrypted (TLS) connection");
+  await expect(tree.locator(".tree-status.err")).toContainText("didn't set up TLS");
   await expect(tree.locator(".ui-tls-optin-detail")).toHaveText(DETAIL);
   await tree.getByRole("button", { name: ALLOW }).click();
   await expect(tree.getByRole("treeitem", { name: /^lan_app/ })).toBeVisible();
@@ -25,7 +25,7 @@ test("tree: a Production source has no button and says where the setting is", as
   await openApp(page);
   await expand(page, "LAN dev");
   const tree = lanTree(page);
-  await expect(tree.locator(".tree-status.err")).toContainText("didn't set up an encrypted (TLS) connection");
+  await expect(tree.locator(".tree-status.err")).toContainText("didn't set up TLS");
   await expect(tree.locator(".ui-tls-optin")).toContainText("Production data source");
   await expect(tree.locator(".ui-tls-optin")).toContainText("Options ▸ Allow unencrypted connection");
   await expect(page.getByRole("button", { name: ALLOW })).toHaveCount(0);
@@ -40,7 +40,7 @@ test("console: the button reconnects and says Connected. Run again. without runn
   await typeSql(page, "delete from users where id = 1");
   await runAll(page);
   const out = work(page).locator(".output-log");
-  await expect(out.locator(".ol.error").last()).toContainText("didn't set up an encrypted (TLS) connection");
+  await expect(out.locator(".ol.error").last()).toContainText("didn't set up TLS");
   expect((await calls(page)).runs).toBe(1);
   await out.getByRole("button", { name: ALLOW }).click();
   await expect(out.locator(".ol").last()).toContainText("Connected. Run again.");
@@ -55,7 +55,7 @@ test("dialog: a failed Test Connection ticks the form's Allow unencrypted checkb
   await page.keyboard.press("Meta+;");
   await expect(dialog(page)).toBeVisible();
   await dialog(page).getByRole("button", { name: "Test Connection" }).click();
-  await expect(dialog(page).locator(".ui-notice")).toContainText("didn't set up an encrypted (TLS) connection");
+  await expect(dialog(page).locator(".ui-err")).toContainText("didn't set up TLS");
   await expect(dialog(page).locator(".ui-tls-optin-detail")).toHaveText(DETAIL);
   await dialog(page).getByRole("button", { name: ALLOW }).click();
   await expect(dialog(page).locator(".ui-notice")).toContainText("✓ PostgreSQL");
@@ -70,6 +70,9 @@ test("tree: keyboard only — Tab to the button, Enter allows it, and the keys s
   const tree = lanTree(page);
   await expect(tree.getByRole("button", { name: ALLOW })).toBeVisible();
   // WebKit (Safari, the macOS WebView) moves to buttons with ⌥⇥ unless “Press Tab to highlight each item” is on
+  // The error line's Details… first (#240), then the way on
+  await page.keyboard.press(browserName === "webkit" ? "Alt+Tab" : "Tab");
+  await expect(tree.getByRole("button", { name: "Details…" })).toBeFocused();
   await page.keyboard.press(browserName === "webkit" ? "Alt+Tab" : "Tab");
   await expect(tree.getByRole("button", { name: ALLOW })).toBeFocused();
   // Letters on the button aren't the tree's speed search

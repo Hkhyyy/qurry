@@ -12,7 +12,8 @@ import { schemaChanged } from "../../components/SchemaTree";
 import { SqlBlock } from "../../components/SqlBlock";
 import { RecentFiles } from "../../components/Switcher";
 import { TextDialog } from "../../components/TextDialog";
-import { BackupDialog, ExportDialog, ImportDialog } from "../../components/Transfer";
+import { ExportDialog } from "../../components/ExportDialog";
+import { BackupDialog, ImportDialog } from "../../components/Transfer";
 import { UpdateDialog } from "../../components/UpdateDialog";
 import { CodeBlock, ConfirmHost, Overlay } from "../../ui";
 import type { useExplorer } from "../explorer/useExplorer";
@@ -104,7 +105,7 @@ export function Dialogs({ conns, setStatus, openConsole, startBackup, startExpor
         />
       )}
       {backupReq && <BackupDialog what={backupReq.db ?? backupReq.c.name} pg={backupReq.c.kind === "postgres"} onRun={startBackup} onClose={() => setBackupReq(null)} />}
-      {exportReq && <ExportDialog what={exportReq.name} onExport={startExport} onClose={() => setExportReq(null)} />}
+      {exportReq && <ExportDialog req={exportReq} onExport={startExport} onClose={() => setExportReq(null)} />}
       {objEdit &&
         (() => {
           const done = (msg: string) => {

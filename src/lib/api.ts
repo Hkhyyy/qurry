@@ -145,6 +145,12 @@ export interface QueryResult {
   notices?: Notice[];
   /** Cells cut at gridCutChars, as [row, column] of this page (a PostgreSQL console result; api.fetchValues reads the whole value) */
   cut?: [number, number][];
+  /** A console result with more rows to load: api.fetchMore and api.countRows find it by this id, also after later statements ran (#239) */
+  resultId?: number;
+  /** It has more rows (truncated), but they can't be loaded: why (the grid shows it at once, as a failed load-more) */
+  noMore?: string;
+  /** This statement ended the cursor of an earlier result of the console, and that one can't load more: its resultId, and why */
+  ended?: { id: number; why: string };
 }
 
 /** The whole values of cut cells, read by the table's key (AppState::fetch_values): rows = each row's key values as the grid holds them */
@@ -343,13 +349,14 @@ export const api = {
   connect: (id: string) => invoke<string>("connect", { id }),
   disconnect: (id: string) => invoke<void>("disconnect", { id }),
   runQuery: (id: string, sql: string, tabId?: string, limit = 500) => invoke<QueryResult>("run_query", { id, sql, limit, tabId: tabId ?? null }),
-  fetchMore: (tabId: string, limit = 500) => invoke<QueryResult>("fetch_more", { tabId, limit }),
+  /** The next rows of the tab's result `result` (its resultId; none: the tab's latest) */
+  fetchMore: (tabId: string, result?: number, limit = 500) => invoke<QueryResult>("fetch_more", { tabId, result: result ?? null, limit }),
   /** The whole values of `req.columns` per row of `req.rows`, in the console's session (its uncommitted edits too); null for a key no row has */
   fetchValues: (id: string, tabId: string, req: FullValues) => invoke<(Cell[] | null)[]>("fetch_values", { id, tabId, req }),
   cancelQuery: (tabId: string) => invoke<boolean>("cancel_query", { tabId }),
   /** All rows of the tab's result, which has more to load: a table tab's table with its filter (no ORDER BY), else its statement.
    *  Fails with why (not a plain read, …), or "Count cancelled" after cancelCount */
-  countRows: (tabId: string, table?: { schema: string; table: string; filter: string }) => invoke<number>("count_rows", { tabId, table: table ?? null }),
+  countRows: (tabId: string, table?: { schema: string; table: string; filter: string }, result?: number) => invoke<number>("count_rows", { tabId, table: table ?? null, result: result ?? null }),
   cancelCount: (tabId: string) => invoke<boolean>("cancel_count", { tabId }),
   setTxMode: (id: string, tabId: string, manual: boolean) => invoke<void>("set_tx_mode", { id, tabId, manual }),
   /** → a warning when it committed but couldn't be logged */
@@ -373,8 +380,19 @@ export const api = {
   importPicked: (picked: boolean[]) => invoke<{ added: number; updated: number; message: string }>("import_picked", { picked }),
   saveTextFile: (defaultName: string, text: string) => invoke<string | null>("save_text_file", { defaultName, text }),
   /** Data export: file (save dialog) or clipboard text. null if the save dialog is closed. Progress via the "transfer-progress" event */
-  exportData: (id: string, sql: string, format: DataFormat, clipboard: boolean, defaultName: string, table: [string, string] | null, job: string) =>
-    invoke<{ rows: number; path: string | null; text: string | null } | null>("export_data", { id, sql, format, clipboard, defaultName, table, job }),
+  exportData: (a: { id: string; sql: string; format: DataFormat; options: ExportOptions; path: string | null; defaultName: string; table: [string, string] | null; rows: ExportRows | null; open: boolean }, job: string) =>
+    invoke<{ rows: number; path: string | null; text: string | null; openError: string | null }>("export_data", { ...a, job }),
+  /** The Export dialog's remembered choices and each format's options (settings.json "export", shared with the TUI) */
+  exportPrefs: () => invoke<ExportPrefs>("export_prefs"),
+  saveExportPrefs: (prefs: ExportPrefs) => invoke<void>("save_export_prefs", { prefs }),
+  /** The first rows as the format writes them (the export's own writer) */
+  exportPreview: (id: string, format: DataFormat, options: ExportOptions, rows: ExportRows) => invoke<ExportPreview>("export_preview", { id, format, options, columns: rows.columns, rows: rows.rows }),
+  /** The first rows of a source no grid holds (an export from the Database Explorer), read only */
+  exportSample: (id: string, sql: string) => invoke<QueryResult>("export_sample", { id, sql }),
+  /** Choose…: the save dialog → the path, null if closed */
+  pickExportPath: (path: string, format: DataFormat) => invoke<string | null>("pick_export_path", { path, format }),
+  /** Whether the file the export would write is there already; rejects a path the export refuses (not a full path or ~/…) */
+  exportPathExists: (path: string, format: DataFormat) => invoke<boolean>("export_path_exists", { path, format }),
   cancelJob: (job: string) => invoke<void>("cancel_job", { job }),
   /** Pick a file to import → (path, preview). The backend remembers the picked file */
   pickDataFile: () => invoke<[string, DataPreview] | null>("pick_data_file"),
@@ -551,6 +569,31 @@ export const dba = {
   actionSql: (id: string, template: string, row: Record<string, string>) => invoke<string>("dba_action_sql", { id, template, row }),
   explain: (id: string, query: string) => invoke<string>("dba_explain", { id, query }),
 };
+
+/** One format's options (core export::ExportOptions); each format reads its own. Empty table / sheet: the source's */
+export interface ExportOptions {
+  header: boolean;
+  nullText: string;
+  separator: string;
+  quote: "needed" | "always";
+  eol: "lf" | "crlf";
+  bom: boolean;
+  leadingZeros: boolean;
+  sheet: string;
+  pretty: boolean;
+  table: string;
+  multiRow: boolean;
+}
+export interface ExportPrefs { format: DataFormat; clipboard: boolean; openAfter: boolean; dir: string; formats: Partial<Record<DataFormat, ExportOptions>> }
+/** Rows to write as they are (the grid's loaded rows or its selection), or to preview */
+export interface ExportRows {
+  columns: ColumnInfo[];
+  rows: Cell[][];
+  /** Cells of `rows` the grid holds cut ([row, column]): the core refuses to write them (#243) */
+  cut?: [number, number][];
+}
+export interface SheetCell { text: string; kind: "text" | "number" | "date" | "bool" | "empty" | "header" }
+export interface ExportPreview { text: string | null; sheet: SheetCell[][] | null }
 
 export interface DataPreview { format: DataFormat; columns: string[]; rows: (string | null)[][]; bytes: number }
 /** columns: [file column index, table column]. create = new table (all columns text) */

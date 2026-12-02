@@ -1,4 +1,4 @@
-import { dialog, expect, openApp, test, treeNode } from "./app";
+import { dialog, errorDetails, expect, openApp, test, treeNode } from "./app";
 
 test.beforeEach(async ({ page }) => openApp(page));
 
@@ -88,8 +88,9 @@ test("AWS SSM: a long Test Connection error is scrolled into view in the fixed-s
   await d.getByRole("textbox", { name: "Instance id" }).fill("i-0000000000000dead");
   const box = await d.boundingBox();
   await d.getByRole("button", { name: "Test Connection" }).click();
-  const notice = d.locator(".ui-notice.tone-danger");
-  await expect(notice).toContainText("session-manager-working-with-install-plugin.html), then try again.");
+  // One line (#240); what to do is in its Details
+  const notice = d.locator(".ui-err");
+  await expect(notice.locator(".ui-err-text")).toContainText("The AWS Session Manager plugin is not installed. Install it");
   expect(await d.boundingBox(), "the dialog keeps its size").toEqual(box);
   const body = d.locator(".ui-modal-body");
   await expect
@@ -100,7 +101,8 @@ test("AWS SSM: a long Test Connection error is scrolled into view in the fixed-s
     .toBe(true);
   // Where the error didn't fit (it depends on the fonts: CI's Linux ones are shorter), the body scrolled to it; the tab strip stays
   // pinned at its top either way: the labels are still shown, not only the active underline
-  const [overflows, scrolled] = await body.evaluate((el) => [el.scrollHeight > el.clientHeight + 1, el.scrollTop > 0]);
+  // (The error is one line now, #240: a body taller by a margin's few pixels hides nothing and needn't scroll)
+  const [overflows, scrolled] = await body.evaluate((el) => [el.scrollHeight > el.clientHeight + 4, el.scrollTop > 0]);
   expect(scrolled, "the body scrolled to show the error").toBe(overflows);
   const tab = d.getByRole("tab", { name: /SSH\/SSL/ });
   const [t, b] = [await tab.boundingBox(), await body.boundingBox()];
@@ -109,6 +111,12 @@ test("AWS SSM: a long Test Connection error is scrolled into view in the fixed-s
     const r = el.getBoundingClientRect();
     return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
   }), "nothing covers the SSH/SSL tab").toBe(true);
+  // Details: the whole text with what to install, and Esc closes only the popover
+  const details = await errorDetails(page, notice);
+  await expect(details).toContainText("session-manager-working-with-install-plugin.html), then try again.");
+  await page.keyboard.press("Escape");
+  await expect(details).toHaveCount(0);
+  await expect(d).toBeVisible();
 });
 
 test("AWS SSM: a Test Connection that keeps starting shows the elapsed time and can be cancelled", async ({ page }) => {
@@ -259,7 +267,7 @@ test("Schemas tab of a new data source: a failed connect says why and tries agai
   const size = await d.boundingBox();
   await d.getByRole("tab", { name: /^Schemas/ }).click();
   const list = d.locator(".scope-list");
-  await expect(d.locator(".ui-notice.tone-danger")).toContainText("✕ ");
+  await expect(d.locator(".ui-err")).toContainText("The server didn't set up TLS");
   await expect(list).toHaveCount(0);
   expect(await d.boundingBox(), "the dialog keeps its size").toEqual(size);
   await d.getByRole("button", { name: "Try Again" }).click();
@@ -284,7 +292,7 @@ test("Schemas tab of a new data source: a failed connect says why and tries agai
   await page.evaluate(() => ((window as any).__mockDbRefuse = "shop_app_test"));
   const row = d.locator(".scope-row", { has: page.getByRole("checkbox", { name: "shop_app_test", exact: true }) });
   await row.locator(".twisty").click();
-  await expect(d.locator(".scope-children")).toHaveText('permission denied for database "shop_app_test"');
+  await expect(d.locator(".scope-children .ui-err-text")).toHaveText('permission denied for database "shop_app_test"');
   await row.locator(".twisty").click();
   await page.evaluate(() => delete (window as any).__mockDbRefuse);
   await row.locator(".twisty").click();
@@ -303,11 +311,11 @@ test("Schemas tab of a new data source: a slow connect shows the time and Cancel
   await expect(d.getByRole("status")).toContainText(/Connecting with this dialog's settings… \d+\.\d s/);
   expect(await d.boundingBox(), "the dialog keeps its size while connecting").toEqual(size);
   await page.keyboard.press("Escape");
-  await expect(d.getByText("✕ Cancelled.")).toBeVisible();
+  await expect(d.locator(".ui-err-text")).toHaveText("Cancelled");
   await d.getByRole("button", { name: "Try Again" }).click();
   await expect(d.getByRole("status")).toBeVisible();
   await d.getByRole("button", { name: "Cancel Listing" }).click();
-  await expect(d.getByText("✕ Cancelled.")).toBeVisible();
+  await expect(d.locator(".ui-err-text")).toHaveText("Cancelled");
   await expect(dialog(page)).toHaveCount(1);
   await page.keyboard.press("Escape");
   await expect(dialog(page)).toHaveCount(0);
