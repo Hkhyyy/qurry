@@ -561,7 +561,7 @@ mod tests {
     async fn reread_is_read_only(kind: crate::store::DbKind) {
         let my = kind == crate::store::DbKind::Mysql;
         let func = match my {
-            true => "create function kr_ro.wlog(x int) returns int modifies sql data begin insert into kr_ro.log values (x); return x; end",
+            true => "create function kr_ro.wlog(x int) returns int deterministic modifies sql data begin insert into kr_ro.log values (x); return x; end",
             false => "create function kr_ro.wlog(x int) returns int language plpgsql as $$ begin insert into kr_ro.log values (x); return x; end $$",
         };
         let Some((st, _dir, _)) = fixture(kind, "kr_ro", &["create table kr_ro.log (n int)", func]).await else { return };
@@ -593,7 +593,7 @@ mod tests {
     /// isn't taken either. One that only read still is (fetch_more_of_an_earlier_result)
     async fn reread_after_a_tx_that_wrote(kind: crate::store::DbKind) {
         let func = match kind == crate::store::DbKind::Mysql {
-            true => "create function kr_tx.drop_evens() returns int modifies sql data begin delete from kr_tx.t where n % 2 = 0; return 1; end",
+            true => "create function kr_tx.drop_evens() returns int deterministic modifies sql data begin delete from kr_tx.t where n % 2 = 0; return 1; end",
             false => "create function kr_tx.drop_evens() returns int language sql as $$ delete from kr_tx.t where n % 2 = 0; select 1 $$",
         };
         let Some((st, _dir, _)) = fixture(kind, "kr_tx", &[func]).await else { return };
