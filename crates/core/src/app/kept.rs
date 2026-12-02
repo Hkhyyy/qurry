@@ -703,4 +703,57 @@ mod tests {
         assert!(within(more).await.expect("the load-more stopped").unwrap().is_err());
         drop_db(&st, kind, "kr_cancel").await;
     }
+
+    /// The maintainer's case (#239 follow-up): one big read on a Production data source in its Manual mode (a read before any change
+    /// runs in a read-only transaction of its own), a chain of MATERIALIZED CTEs with comments inside, a join and ORDER BY, over 1500
+    /// rows, long values cut. It loads more and counts right after the run, after its cursor sat unused (housekeeping's close), and
+    /// after another statement in the console: one that fails, `select 1`, or picking the schema. MySQL 5.7: derived tables
+    async fn production_read_loads_more_and_counts(kind: crate::store::DbKind) {
+        let my = kind == crate::store::DbKind::Mysql;
+        let Some((mut st, _dir, cfg)) = fixture(kind, "kr_prod", &[]).await else { return };
+        std::sync::Arc::get_mut(&mut st).unwrap().cut_grids = true;
+        st.save_connection(ConnectionConfig { options: store::ConnOptions { confirm_changes: true, ..cfg.options.clone() }, ..cfg.clone() }, None, None).await.unwrap();
+        let big = match my {
+            true => "select b.n, w.k as `배수` -- 비고; 끝\nfrom (\n  -- 기본 행 (주문)\n  select n, flag from t\n) b\ncross join (\n  /* 두 번; ) */ select 1 as k union all select 2\n) w\norder by b.n, w.k",
+            false => "with base as materialized (\n  -- 기본 행; 주문 (취소 제외)\n  select n, flag from t\n), twice as materialized (\n  -- 두 번 /* ) */\n  select 1 as k union all select 2 -- 끝\n)\nselect b.n, w.k as \"배수\" -- 비고\nfrom base b\ncross join twice w\norder by b.n, w.k",
+        };
+        let first = |r: &QueryResult| r.rows[0][0].as_i64().or_else(|| r.rows[0][0].as_str().and_then(|s| s.parse().ok()));
+        let pick = if my { "use kr_prod" } else { "set search_path to kr_prod, public" };
+        for (i, after) in ["", "a failing statement", "select 1", "picking the schema", "sitting unused"].into_iter().enumerate() {
+            let tab = format!("prod{i}");
+            st.set_tx_mode("k".into(), tab.clone(), true).await.unwrap();
+            let (id, said) = run_in(&st, kind, "kr_prod", &tab, &[big]).await;
+            assert_eq!(said, None, "{after}");
+            let q = |sql: &str| st.run_query("k".into(), sql.into(), None, Some(tab.clone()));
+            match after {
+                "a failing statement" => drop(q("select * from kr_prod.no_such_table").await.unwrap_err()),
+                "select 1" => drop(q("select 1").await.unwrap()),
+                "picking the schema" => drop(q(pick).await.unwrap()),
+                "sitting unused" => {
+                    let s = st.sessions.read().await.get(&tab).map(|e| e.session.clone()).unwrap();
+                    s.lock().await.close_idle_cursor(std::time::Duration::ZERO).await;
+                }
+                _ => {}
+            }
+            assert_eq!(st.count_rows(tab.clone(), None, Some(id)).await.unwrap(), 2000, "{after}: counted");
+            let r = st.fetch_more(tab.clone(), Some(id), Some(500)).await.unwrap_or_else(|e| panic!("{after}: {e}"));
+            assert_eq!((first(&r), r.truncated), (Some(251), true), "{after}: the next rows");
+            assert_eq!(st.count_rows(tab.clone(), None, Some(id)).await.unwrap(), 2000, "{after}: counted after a scroll");
+            assert!(!st.tx_state(tab.clone()).await, "{after}: no transaction left open");
+        }
+        st.save_connection(cfg, None, None).await.unwrap();
+        drop_db(&st, kind, "kr_prod").await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn production_read_loads_more_and_counts_pg() {
+        production_read_loads_more_and_counts(crate::store::DbKind::Postgres).await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn production_read_loads_more_and_counts_mysql() {
+        production_read_loads_more_and_counts(crate::store::DbKind::Mysql).await;
+    }
 }

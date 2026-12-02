@@ -67,6 +67,16 @@ impl AppState {
     /// connection of its own reads as the console did; the read-only check applies, and a read asks nothing on Production.
     /// cancel_count stops it
     pub async fn count_rows(&self, tab_id: String, table: Option<CountTable>, result: Option<u64>) -> AppResult<u64> {
+        let r = self.count_rows_now(tab_id.clone(), table, result).await;
+        // As a failed load-more is (#236): the data source and the kind of error (the server's SQLSTATE), never the statement or values
+        if let Err(e) = &r {
+            let conn = self.kept(&tab_id, result).map(|k| k.conn_id).unwrap_or_default();
+            crate::log!("[qurry] count rows {conn} in {tab_id} failed: {}", crate::logfile::error_kind(e));
+        }
+        r
+    }
+
+    async fn count_rows_now(&self, tab_id: String, table: Option<CountTable>, result: Option<u64>) -> AppResult<u64> {
         let failed = |why: &str| AppError::Msg(format!("Couldn't count the rows: {why}"));
         let k = self.kept(&tab_id, result).ok_or_else(|| failed("the result isn't open any more. Run the query again"))?;
         let cfg = self.source(&k.conn_id)?;
@@ -139,7 +149,7 @@ impl AppState {
         match r {
             _ if cancelled => Err(AppError::Msg(COUNT_CANCELLED.into())),
             Ok(n) => Ok(n.max(0) as u64),
-            Err(e) => Err(failed(&e.to_string())),
+            Err(e) => Err(AppError::Quoted { text: failed(&e.to_string()).to_string(), log: format!("counting failed: {}", crate::logfile::error_kind(&e)) }),
         }
     }
 
@@ -210,6 +220,23 @@ mod tests {
         assert_eq!(count_sql(DbKind::Postgres, "with t as (select 1) select * from t;", None).unwrap(), "SELECT count(*) FROM (\nwith t as (select 1) select * from t\n) AS qurry_count");
         // A ; inside a string isn't the statement's end
         assert_eq!(count_sql(DbKind::Postgres, "select ';' as s;", None).unwrap(), "SELECT count(*) FROM (\nselect ';' as s\n) AS qurry_count");
+    }
+
+    /// A chain of MATERIALIZED CTEs with comments inside them (Korean too, and a `;` or `)` in a comment), a quoted Korean alias, a
+    /// trailing ORDER BY and comments after the statement: wrapped whole, never cut at a comment's `;` or left open by a `--` at its end
+    #[test]
+    fn a_cte_chain_with_comments_is_counted_whole() {
+        let one = "with base as materialized (\n  -- 기본 행; 주문 (취소 제외)\n  select o.id, o.grp /* 묶음; ) */ from orders o\n), agg as materialized (\n  -- 그룹별 합계\n  select grp, count(*) as cnt from base group by grp -- 끝\n)\nselect b.id, a.cnt as \"건수\" -- 비고\nfrom base b join agg a on a.grp = b.grp\norder by b.id";
+        for tail in ["", ";", ";\n-- 다음 문장 없음", ";  /* 끝; */\n"] {
+            let sql = format!("-- 매출 보고서\n{one}{tail}");
+            assert_eq!(count_sql(DbKind::Postgres, &sql, None).unwrap(), format!("SELECT count(*) FROM (\n-- 매출 보고서\n{one}\n) AS qurry_count"), "{tail:?}");
+        }
+        // A `--` comment on its last line (a `;` in it is the comment's): the wrap's `)` goes on a line of its own
+        let sql = format!("{one} -- 정렬; 끝");
+        assert_eq!(count_sql(DbKind::Postgres, &sql, None).unwrap(), format!("SELECT count(*) FROM (\n{sql}\n) AS qurry_count"));
+        // MySQL (5.7: derived tables, no CTE): a backquoted Korean alias and # comments
+        let my = "select b.id, a.cnt as `건수` # 비고; 끝\nfrom (select id, grp from orders /* 주문; */) b\njoin (select grp, count(*) cnt from orders group by grp) a on a.grp = b.grp\norder by b.id";
+        assert_eq!(count_sql(DbKind::Mysql, &format!("{my};"), None).unwrap(), format!("SELECT count(*) FROM (\n{my}\n) AS qurry_count"));
     }
 
     #[test]
