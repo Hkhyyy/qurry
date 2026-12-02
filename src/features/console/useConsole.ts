@@ -224,19 +224,27 @@ export function useConsole({ conns, setStatus, refresh }: { conns: ConnectionVie
     }
     // Each statement's result goes to its own tab (lib/resultTabs). While running, Output shows the statements as they run (a pinned
     // tab being viewed stays)
-    updTab(tabId, (t) => ({ ...t, running: true, cursorEntry: undefined, activeResult: t.results.some((r) => r.id === t.activeResult && r.pinned) ? t.activeResult : "output" }));
+    updTab(tabId, (t) => ({ ...t, running: true, activeResult: t.results.some((r) => r.id === t.activeResult && r.pinned) ? t.activeResult : "output" }));
     setStatus("Executing…");
     const cap = resultTabs();
-    /** Put statement i's result in its tab (shown once the run ends); the entry it went to. `cursor`: the server cursor stays open on it */
-    const toTab = (i: number, content: Content, cursor = false) => {
+    /** Put statement i's result in its tab (shown once the run ends); the entry it went to */
+    const toTab = (i: number, content: Content) => {
       let id = "";
       updTab(tabId, (t) => {
         const at = t.pending?.[i] ?? run[i];
         const s = ran(t, cap, at.stmt, crypto.randomUUID(), content, at.into);
         id = s.activeResult;
-        return { ...s, activeResult: t.activeResult, cursorEntry: cursor ? id : t.cursorEntry };
+        return { ...s, activeResult: t.activeResult };
       });
       return id;
+    };
+    /** A statement ended the cursor of an earlier result that can't be read again (#239): that grid says why at once, as a failed
+     *  load-more does (the TUI's words) */
+    const ended = (r?: QueryResult) => {
+      const e = r?.ended;
+      if (!e) return r;
+      updTab(tabId, (t) => ({ ...t, results: t.results.map((x) => (x.result?.resultId === e.id ? { ...x, result: ofRun({ ...x.result, moreError: moreRowsFailed(e.why) }, x.result) } : x)) }));
+      return r;
     };
     let lastActive = "output";
     // Number of changing statements already committed in Auto mode (reported if a later one fails)
@@ -258,18 +266,18 @@ export function useConsole({ conns, setStatus, refresh }: { conns: ConnectionVie
         let r: QueryResult;
         if (dry) {
           const [begin, back] = await api.explainWrap(tab.target, tabId);
-          await api.runQuery(tab.target, begin, tabId);
+          ended(await api.runQuery(tab.target, begin, tabId));
           let after: QueryResult | undefined;
           try {
-            r = await api.runQuery(tab.target, sql, tabId);
+            r = ended(await api.runQuery(tab.target, sql, tabId))!;
           } finally {
-            after = await api.runQuery(tab.target, back, tabId).catch((e) => (log(tabId, "error", `Roll back after Explain Analyse failed: ${String(e)}`), undefined));
+            after = ended(await api.runQuery(tab.target, back, tabId).catch((e) => (log(tabId, "error", `Roll back after Explain Analyse failed: ${String(e)}`), undefined)));
           }
           r = { ...r, inTransaction: after?.inTransaction ?? inTx0 };
           const note = explainAnalyzeNote(kind, sql0);
           if (note) log(tabId, note.level, `Explain Analyse ${note.text}`);
         } else {
-          r = await api.runQuery(tab.target, sql, tabId);
+          r = ended(await api.runQuery(tab.target, sql, tabId))!;
         }
         pushHistory({ connId: tab.connId, database: tab.database, sql: sql0 });
         updTab(tabId, (t) => ({ ...t, inTx: !!r.inTransaction, txIdle: undefined }));
@@ -292,7 +300,8 @@ export function useConsole({ conns, setStatus, refresh }: { conns: ConnectionVie
           lastActive = toTab(i, { title: resultTitle(sql0, i + 1), sql: sql0, kind: "plan", result: null, plan: plan ?? undefined, planJson: pretty });
           ok(`Plan retrieved in ${r.elapsedMs} ms`);
         } else if (r.hasResultSet) {
-          lastActive = toTab(i, { title: resultTitle(sql0, i + 1), sql: sql0, kind: "result", result: r }, r.truncated);
+          // One that can't load more says why at once
+          lastActive = toTab(i, { title: resultTitle(sql0, i + 1), sql: sql0, kind: "result", result: r.noMore ? { ...r, moreError: moreRowsFailed(r.noMore) } : r });
           ok(`${r.rows.length}${r.truncated ? "+" : ""} row${r.rows.length === 1 ? "" : "s"} retrieved starting from 1 in ${r.elapsedMs} ms`);
         } else {
           ok(`${r.rowsAffected} row${r.rowsAffected === 1 ? "" : "s"} affected in ${r.elapsedMs} ms`);
@@ -330,35 +339,27 @@ export function useConsole({ conns, setStatus, refresh }: { conns: ConnectionVie
 
   /** The grid's line for a failed load-more (the TUI's words: qurry_shared::errors::more_rows_failed) */
   const moreRowsFailed = (e: unknown) => sharedOr(String(e), (s) => s.moreRowsFailed(String(e)));
+  /** Load more rows of a console's result tab: each result by its own id (#239), the last one on its cursor, an earlier one read
+   *  again by the core (or why it can't be) */
   const fetchMoreEntry = async (tabId: string, entryId: string) => {
     const tab = useTabsStore.getState().tabs.find((t) => t.id === tabId);
     // A run in the tab is replacing the results: a load-more now would be answered for the old one (the new grid asks for its own)
-    if (tab?.running) return;
-    if (!tab || tab.cursorEntry !== entryId) {
-      // The server cursor is open only on the last result
-      updTab(tabId, (t) => ({ ...t, results: t.results.map((r) => (r.id === entryId && r.result ? { ...r, result: ofRun({ ...r.result, truncated: false }, r.result) } : r)) }));
-      return;
-    }
+    if (!tab || tab.running) return;
     const sent = tab.results.find((x) => x.id === entryId)?.result;
     const shown = sent?.rows.length ?? 0;
     if (shown >= MAX_ROWS) return setStatus(capMsg(shown));
     updTab(tabId, (t) => ({ ...t, loadingMore: true }));
-    // A run in the tab meanwhile has a result of its own (its cursorEntry), or put a new one in this tab (a rerun keeps the entry's
-    // id): this answer is for the old one, so it is dropped
-    const asked = (t?: Tab) => t?.cursorEntry === entryId && sameRun(t.results.find((x) => x.id === entryId)?.result, sent);
+    // A rerun put a new result in this entry (it keeps the entry's id): this answer is for the old one, so it is dropped
+    const asked = (t?: Tab) => sameRun(t?.results.find((x) => x.id === entryId)?.result, sent);
     const answer = (f: (t: Tab) => Tab) => updTab(tabId, (t) => (asked(t) ? f({ ...t, loadingMore: false }) : { ...t, loadingMore: false }));
     try {
-      const r = await api.fetchMore(tabId);
-      answer((t) => ({
-        ...t,
-        cursorEntry: r.truncated ? entryId : undefined,
-        results: t.results.map((x) => (x.id === entryId && x.result ? { ...x, result: appendRows(x.result, r) } : x)),
-      }));
+      const r = await api.fetchMore(tabId, sent?.resultId);
+      answer((t) => ({ ...t, results: t.results.map((x) => (x.id === entryId && x.result ? { ...x, result: appendRows(x.result, r) } : x)) }));
     } catch (e) {
       // The result isn't complete: keep its "+" and say in the grid why no more rows came
       const moreError = moreRowsFailed(e);
       const current = asked(useTabsStore.getState().tabs.find((t) => t.id === tabId));
-      answer((t) => ({ ...t, cursorEntry: undefined, results: t.results.map((x) => (x.id === entryId && x.result ? { ...x, result: ofRun({ ...x.result, moreError }, x.result) } : x)) }));
+      answer((t) => ({ ...t, results: t.results.map((x) => (x.id === entryId && x.result ? { ...x, result: ofRun({ ...x.result, moreError }, x.result) } : x)) }));
       if (current) setStatus(moreError);
     }
   };
@@ -447,7 +448,7 @@ export function useConsole({ conns, setStatus, refresh }: { conns: ConnectionVie
     };
     patch(tab.id, { loadingMore: true });
     try {
-      const r = await api.fetchMore(tab.id);
+      const r = await api.fetchMore(tab.id, sent?.resultId);
       answer((x) => appendRows(x, r), `${(sent?.rows.length ?? 0) + r.rows.length}${r.truncated ? "+" : ""} rows retrieved`);
     } catch (e) {
       const moreError = moreRowsFailed(e);

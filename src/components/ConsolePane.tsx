@@ -125,7 +125,7 @@ interface Props {
   onPin: (id: string, pinned: boolean) => void;
   onCloseResult: (id: string) => void;
   onFetchMore: (entryId: string) => void;
-  /** The result tab whose rows can be counted (the one with the open cursor, on a kind that counts), its count and ■ */
+  /** The result tab whose rows can be counted now (the shown one, when rowCount's countable), its count and ■ */
   countEntry?: string;
   onCountRows?: () => void;
   onStopCount?: () => void;

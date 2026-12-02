@@ -371,6 +371,9 @@ impl MySession {
     }
 
     pub async fn commit(&mut self) -> AppResult<()> {
+        // The result's pages are read in the transaction: the next page would open another one, not shown as pending (with
+        // autocommit off). Its load-more reads it on a connection of its own (AppState::load_ended), as PostgreSQL's closed cursor
+        self.more = None;
         let r = self.conn.execute("COMMIT").await;
         // A COMMIT the server refused (e.g. a Group Replication certification failure) ends the transaction too: it was rolled back.
         // Not a lost connection: then it is unknown whether it committed
@@ -382,6 +385,7 @@ impl MySession {
     }
 
     pub async fn rollback_tx(&mut self) -> AppResult<()> {
+        self.more = None;
         self.conn.execute("ROLLBACK").await?;
         self.in_tx = false;
         Ok(())
@@ -537,10 +541,9 @@ impl MySession {
             self.in_tx = true;
         }
         self.changed |= self.in_tx && crate::audit::is_change(sql, crate::store::DbKind::Mysql);
+        // Another statement cut at `limit` rows (SHOW, CALL …) keeps its "+": it can't load more, and says why (Paging::no_more)
         if r.truncated && is_select_like(sql) {
             self.more = Some((page_query(sql).to_string(), r.rows.len()));
-        } else {
-            r.truncated = false;
         }
         r.in_transaction = self.in_tx;
         Ok(r)

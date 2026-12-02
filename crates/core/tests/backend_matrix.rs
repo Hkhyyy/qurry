@@ -204,11 +204,11 @@ async fn pg_session_fetch_cancel_tx() {
     let tab = || Some("pg-tab".to_string());
     let r1 = st.run_query(ID.into(), "select g from generate_series(1, 1200) g".into(), Some(500), tab()).await.unwrap();
     assert_eq!((r1.rows.len(), r1.truncated, r1.rows[0][0].clone()), (500, true, json!(1)));
-    let r2 = st.fetch_more("pg-tab".into(), Some(500)).await.unwrap();
+    let r2 = st.fetch_more("pg-tab".into(), None, Some(500)).await.unwrap();
     assert_eq!((r2.rows.len(), r2.truncated, r2.rows[0][0].clone()), (500, true, json!(501)));
-    let r3 = st.fetch_more("pg-tab".into(), Some(500)).await.unwrap();
+    let r3 = st.fetch_more("pg-tab".into(), None, Some(500)).await.unwrap();
     assert_eq!((r3.rows.len(), r3.truncated), (200, false));
-    assert!(st.fetch_more("pg-tab".into(), Some(500)).await.is_err(), "no more rows");
+    assert!(st.fetch_more("pg-tab".into(), None, Some(500)).await.is_err(), "no more rows");
 
     // Cancel a running query from another task: the query fails, the session stays usable
     let st = std::sync::Arc::new(st);
@@ -569,11 +569,11 @@ async fn mysql_session_fetch_cancel_tx() {
     q(&st, "insert into nums select n + 1000 from nums where n <= 200").await;
     let r1 = st.run_query(ID.into(), "select n from nums order by n".into(), Some(500), tab()).await.unwrap();
     assert_eq!((r1.rows.len(), r1.truncated, r1.rows[0][0].clone()), (500, true, json!(1)));
-    let r2 = st.fetch_more("my-tab".into(), Some(500)).await.unwrap();
+    let r2 = st.fetch_more("my-tab".into(), None, Some(500)).await.unwrap();
     assert_eq!((r2.rows.len(), r2.truncated, r2.rows[0][0].clone()), (500, true, json!(501)));
-    let r3 = st.fetch_more("my-tab".into(), Some(500)).await.unwrap();
+    let r3 = st.fetch_more("my-tab".into(), None, Some(500)).await.unwrap();
     assert_eq!((r3.rows.len(), r3.truncated), (200, false));
-    assert!(st.fetch_more("my-tab".into(), Some(500)).await.is_err(), "no more rows");
+    assert!(st.fetch_more("my-tab".into(), None, Some(500)).await.is_err(), "no more rows");
 
     // KILL QUERY interrupts SLEEP: it returns 1 early instead of failing
     let st = std::sync::Arc::new(st);
@@ -954,7 +954,7 @@ async fn redis_metadata_and_tools() {
     // Sessions: no cursors, no manual transactions, nothing to cancel
     let r = st.run_query(ID.into(), "GET qm:s".into(), None, Some("rd-tab".into())).await.unwrap();
     assert_eq!(r.rows, [[json!("hello")]]);
-    assert_eq!(err(st.fetch_more("rd-tab".into(), None).await), "No more rows");
+    assert_eq!(err(st.fetch_more("rd-tab".into(), None, None).await), "No more rows");
     assert!(err(st.set_tx_mode(ID.into(), "rd-tab".into(), true).await).contains("not supported for Redis"));
     assert!(!st.cancel_query("rd-tab".into()).await.unwrap());
 
@@ -1020,7 +1020,7 @@ async fn console_edit_cases(st: &AppState, s: &str, count: &str) {
     // The lookups don't touch the console's cursor: the rest of the rows still load
     let r = st.run_query(ID.into(), format!("select * from {s}.items order by id"), Some(1), Some("edit-tab".into())).await.unwrap();
     assert!(r.truncated && matches!(r.editable, Some(Editable::Table(_))), "{r:?}");
-    let more = st.fetch_more("edit-tab".into(), Some(10)).await.unwrap();
+    let more = st.fetch_more("edit-tab".into(), None, Some(10)).await.unwrap();
     assert_eq!(more.rows.len(), 2);
     // ... nor its Manual transaction: the pending change is still there to roll back
     st.set_tx_mode(ID.into(), "edit-tab".into(), true).await.unwrap();

@@ -281,9 +281,14 @@ pub struct ClosedSession {
 
 impl AppState {
     pub async fn cancel_query(&self, tab_id: String) -> AppResult<bool> {
-        let (conn_id, pid) = match self.sessions.read().await.get(&tab_id) {
-            Some(e) => (e.conn_id.clone(), e.pid),
-            None => return Ok(false),
+        // A load-more of an earlier result reads on a connection of its own (load_ended): that is what runs
+        let paging = self.paging.lock().unwrap().get(&tab_id).cloned();
+        let (conn_id, pid) = match paging {
+            Some(p) => p,
+            None => match self.sessions.read().await.get(&tab_id) {
+                Some(e) => (e.conn_id.clone(), e.pid),
+                None => return Ok(false),
+            },
         };
         // A cancel opens a connection of its own and asks the server to stop the statement: it may run again. Through a tunnel that
         // carries nothing any more, the timeout closes it (drop_dead_tunnel), which ends the statement waiting there too
@@ -479,7 +484,7 @@ mod tests {
             let first = q("select * from qurry_fvtx order by id", tab).await.unwrap();
             assert!(first.truncated && first.cut.len() == 10, "{tab}");
             assert!(read(tab, "no_such_column").await.is_err());
-            let more = st.fetch_more(tab.into(), Some(10)).await.unwrap();
+            let more = st.fetch_more(tab.into(), None, Some(10)).await.unwrap();
             assert_eq!(more.rows[0][0], Value::from(11), "{tab}: the cursor goes on");
             assert_eq!(more.cut.len(), 10);
         }
@@ -527,7 +532,7 @@ mod tests {
         assert!(r.truncated && r.rows.len() < 200, "{} rows", r.rows.len());
         let (mut ids, mut more, mut pages): (Vec<i64>, bool, usize) = (r.rows.iter().map(|x| id(&x[0])).collect(), true, 1);
         while more {
-            let m = st.fetch_more("t".into(), Some(500)).await.unwrap();
+            let m = st.fetch_more("t".into(), None, Some(500)).await.unwrap();
             ids.extend(m.rows.iter().map(|x| id(&x[0])));
             (more, pages) = (m.truncated, pages + 1);
             // A reconnect after a page that stopped early: the next one reopens after the rows read
@@ -550,7 +555,7 @@ mod tests {
         let c = q(sql, 50, "c").await.unwrap();
         assert_eq!((c.rows.len(), c.truncated, c.cut.clone()), (50, true, (0..50).map(|r| [r, 1]).collect::<Vec<_>>()));
         assert_eq!(c.rows[2][1].as_str().unwrap(), &b3.as_str().unwrap()[..64]);
-        let c2 = st.fetch_more("c".into(), Some(50)).await.unwrap();
+        let c2 = st.fetch_more("c".into(), None, Some(50)).await.unwrap();
         assert_eq!((id(&c2.rows[0][0]), c2.cut.len()), (51, 50));
         let values = |keys: &[&str], col: &str| FullValues { schema: schema.clone(), table: "qurry_budget".into(), key: vec!["id".into()], columns: vec![col.into()], rows: keys.iter().map(|k| vec![Some(k.to_string())]).collect() };
         let got = st.fetch_values("d".into(), "c".into(), values(&["3", "60", "999"], "body")).await.unwrap();
@@ -572,7 +577,7 @@ mod tests {
             let first = q(sql, 4, tab).await.unwrap();
             assert!(first.truncated && first.cut.len() == 4, "{tab}");
             assert!(read(tab, "no_such_column").await.is_err());
-            let more = st.fetch_more(tab.into(), Some(4)).await.unwrap();
+            let more = st.fetch_more(tab.into(), None, Some(4)).await.unwrap();
             assert_eq!(id(&more.rows[0][0]), 5, "{tab}: the pages go on");
             assert_eq!(more.cut.len(), if tab == "m" { 3 } else { 4 }, "{tab}");
         }

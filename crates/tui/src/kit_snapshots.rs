@@ -241,7 +241,7 @@ fn screens(h: &mut Harness, scenes: &mut Vec<Value>) {
         in_transaction: false,
         warning: None,
         editable: None,
-        notices: vec![], cut: vec![],
+        notices: vec![], cut: vec![], paging: Default::default(),
     };
     if let Some(crate::app::TabKind::Console(c)) = h.app.tabs.iter_mut().find(|t| t.id == id).map(|t| &mut t.kind) {
         c.results.ran(10, Some(0), None, String::new(), String::new(), "payment".into(), crate::grid::Grid::new(res));
@@ -270,8 +270,17 @@ fn screens(h: &mut Harness, scenes: &mut Vec<Value>) {
     h.app.focus = crate::app::Focus::Grid;
     scenes.push(app_scene(h, "Console: load more failed", "A load of more rows that failed keeps its reason on the grid's last lines, wrapped (here at 80 columns), with how to go on: the run key in the grid runs the result's statement again, not the editor's", 80, 26));
     (h.app.focus, h.app.status) = (crate::app::Focus::Editor, status);
+    // An earlier result of a run that can't load more (#239): the statement that ended its cursor says why at once, and the title
+    // has no count key (the same reason holds for counting)
+    let why = "Couldn't load more rows (F5 in the grid runs it again): Its cursor ended when the next statement ran (COMMIT), and it was read in a transaction in which something had changed, which another connection doesn't see. Run it again on its own to load more rows.";
     if let Some(g) = h.app.grid_mut() {
-        (g.result.truncated, g.more_error) = (false, None);
+        (g.result.truncated, g.more_session, g.more_error) = (true, Some("count".into()), Some(why.into()));
+    }
+    h.app.focus = crate::app::Focus::Grid;
+    scenes.push(app_scene(h, "Console: earlier result can't load more", "A result whose cursor a later statement of its run ended (here COMMIT after a change in the transaction) and that can't be read again: the reason on the grid's last lines right after the run, the `+` without the count key; the run key in the grid runs it on its own", 80, 26));
+    h.app.focus = crate::app::Focus::Editor;
+    if let Some(g) = h.app.grid_mut() {
+        (g.result.truncated, g.more_session, g.more_error) = (false, None, None);
     }
     // Count all rows (#233): the grid's title says which key counts them (the GUI's + on the row count); while it counts, the status
     // line shows it as a run (the Cancel key stops it on the server); then the total next to the loaded rows until the result runs again
@@ -307,7 +316,7 @@ fn screens(h: &mut Harness, scenes: &mut Vec<Value>) {
         in_transaction: false,
         warning: None,
         editable: None,
-        notices: vec![], cut: vec![],
+        notices: vec![], cut: vec![], paging: Default::default(),
     };
     if let Some(crate::app::TabKind::Console(c)) = h.app.tabs.iter_mut().find(|t| t.id == id).map(|t| &mut t.kind) {
         let mut g = crate::grid::Grid::new(wide);
@@ -359,7 +368,7 @@ fn screens(h: &mut Harness, scenes: &mut Vec<Value>) {
         in_transaction: false,
         warning: None,
         editable: Some(editable),
-        notices: vec![], cut: vec![],
+        notices: vec![], cut: vec![], paging: Default::default(),
     };
     let target = qurry_core::editable::EditTarget { schema: "public".into(), table: "users".into(), pk: vec!["id".into()], columns: vec!["id".into(), "user_name".into(), "email".into()] };
     if let Some(crate::app::TabKind::Console(c)) = h.app.tabs.iter_mut().find(|t| t.id == id).map(|t| &mut t.kind) {
@@ -530,7 +539,7 @@ fn screens(h: &mut Harness, scenes: &mut Vec<Value>) {
         in_transaction: false,
         warning: None,
         editable: None,
-        notices: vec![], cut: vec![],
+        notices: vec![], cut: vec![], paging: Default::default(),
     };
     if let Some(crate::app::TabKind::Console(c)) = h.app.tabs.iter_mut().find(|t| t.id == id).map(|t| &mut t.kind) {
         c.results.ran(10, Some(0), None, String::new(), String::new(), "payment_check".into(), crate::grid::Grid::new(res));
@@ -642,7 +651,7 @@ fn screens(h: &mut Harness, scenes: &mut Vec<Value>) {
         in_transaction: false,
         warning: None,
         editable: None,
-        notices: vec![], cut: vec![],
+        notices: vec![], cut: vec![], paging: Default::default(),
     };
     if let Some(crate::app::TabKind::Console(c)) = h.app.tabs.iter_mut().find(|t| t.id == id).map(|t| &mut t.kind) {
         c.results.ran(10, Some(0), None, String::new(), String::new(), "webhook_event".into(), crate::grid::Grid::new(res));
@@ -793,7 +802,7 @@ fn screens(h: &mut Harness, scenes: &mut Vec<Value>) {
         in_transaction: false,
         warning: None,
         editable: None,
-        notices: vec![], cut: vec![],
+        notices: vec![], cut: vec![], paging: Default::default(),
     };
     let timeout = "The report ran into its time limit (30 s, or a stricter one set on the server). The server may be busy or the statistics very large: try again later.\n(error returned from database: canceling statement due to statement timeout)";
     let info = |kind, id| qurry_core::dba::reports(kind).into_iter().find(|r| r.id == id);
@@ -1371,7 +1380,7 @@ fn shop_db(q: &str) -> Result<qurry_core::db::QueryResult, String> {
         in_transaction: false,
         warning: None,
         editable: None,
-        notices: vec![], cut: vec![],
+        notices: vec![], cut: vec![], paging: Default::default(),
     })
 }
 

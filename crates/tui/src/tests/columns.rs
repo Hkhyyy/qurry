@@ -68,7 +68,7 @@ async fn console_result_widths_are_not_saved() {
     let mut h = Harness::new().await;
     h.app.fake_db = Some(|_| {
         let col = |n: &str| qurry_core::db::ColumnInfo { name: n.into(), type_name: "text".into() };
-        Ok(qurry_core::db::QueryResult { columns: vec![col("a"), col("b")], rows: vec![vec!["x".into(), "y".into()]], rows_affected: 0, truncated: false, elapsed_ms: 1, has_result_set: true, in_transaction: false, warning: None, editable: None, notices: vec![], cut: vec![] })
+        Ok(qurry_core::db::QueryResult { columns: vec![col("a"), col("b")], rows: vec![vec!["x".into(), "y".into()]], rows_affected: 0, truncated: false, elapsed_ms: 1, has_result_set: true, in_transaction: false, warning: None, editable: None, notices: vec![], cut: vec![], paging: Default::default() })
     });
     h.console_with("select a, b from t", 0, 0);
     h.key("F5");
@@ -126,7 +126,7 @@ async fn fit_counts_wide_characters_and_repeated_names_resize_on_their_own() {
     let mut h = Harness::new().await;
     h.app.fake_db = Some(|_| {
         let col = |n: &str| qurry_core::db::ColumnInfo { name: n.into(), type_name: "text".into() };
-        Ok(qurry_core::db::QueryResult { columns: vec![col("id"), col("memo"), col("id")], rows: vec![vec!["1".into(), HANGUL.into(), "2".into()]], rows_affected: 0, truncated: false, elapsed_ms: 1, has_result_set: true, in_transaction: false, warning: None, editable: None, notices: vec![], cut: vec![] })
+        Ok(qurry_core::db::QueryResult { columns: vec![col("id"), col("memo"), col("id")], rows: vec![vec!["1".into(), HANGUL.into(), "2".into()]], rows_affected: 0, truncated: false, elapsed_ms: 1, has_result_set: true, in_transaction: false, warning: None, editable: None, notices: vec![], cut: vec![], paging: Default::default() })
     });
     h.console_with("select o.id, memo, u.id from o join u on true", 0, 0);
     h.key("F5");
@@ -367,7 +367,7 @@ async fn dba_refresh_keeps_the_column_layout() {
         warning: None,
         editable: None,
         notices: vec![],
-        cut: vec![],
+        cut: vec![], paging: Default::default(),
     };
     let info = qurry_core::dba::reports(qurry_core::store::DbKind::Postgres).into_iter().find(|r| r.id == "sessions");
     let d = crate::app::DbaTab { report: "sessions".into(), info, gone: None, grid: Some(crate::grid::Grid::new(res())), loaded: None, error: None, running: false, run: 0, auto: true };
@@ -473,7 +473,7 @@ fn grid(h: &Harness) -> &crate::grid::Grid {
 }
 
 fn answer(rows: Vec<Vec<serde_json::Value>>) -> qurry_core::db::QueryResult {
-    qurry_core::db::QueryResult { columns: vec![], rows, rows_affected: 1, truncated: false, elapsed_ms: 0, has_result_set: false, in_transaction: false, warning: None, editable: None, notices: vec![], cut: vec![] }
+    qurry_core::db::QueryResult { columns: vec![], rows, rows_affected: 1, truncated: false, elapsed_ms: 0, has_result_set: false, in_transaction: false, warning: None, editable: None, notices: vec![], cut: vec![], paging: Default::default() }
 }
 
 /// The stand-in database: the whole body of id 1 (id 2 is gone from the table); the statements Submit sends are recorded

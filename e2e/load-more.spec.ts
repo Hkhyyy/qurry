@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import { expect, openApp, openConsole, test, treeItem, typeSql, work } from "./app";
+import { expect, openApp, openConsole, resultTabs, runAll, test, treeItem, typeSql, work } from "./app";
 
 // Loading more rows fails (#157: the core asks to run the query again after a reconnect): the whole reason sits below the grid
 // with Run again, which runs it again and gives the keys back to the grid
@@ -78,4 +78,40 @@ test("a page shorter than Page size that has more (#194: the core's byte budget)
   await expect(info).toHaveText("450 rows");
   await scrollToEnd(page);
   await expect(work(page).getByRole("gridcell", { name: "450", exact: true })).toBeVisible();
+});
+
+// A result that isn't the last of a run (#239): each result tab loads its own rows by the id the core keeps it by, and one the
+// core says can't load more any more shows why at once, its + no button to count
+test("a run of several statements: each result tab loads its own rows", async ({ page }) => {
+  await failLoads(page, null);
+  await openConsole(page);
+  await typeSql(page, "select * from users;\nselect * from users where id > 0;");
+  await runAll(page);
+  await expect(resultTabs(page)).toHaveCount(3);
+  const info = work(page).locator(".tb-info");
+  for (const n of [1, 2]) {
+    await resultTabs(page).nth(n).click();
+    // The grid shows the tab at the place it was scrolled to: the second loads as it shows at the end
+    await scrollToEnd(page);
+    await expect(info).toHaveText("620 rows");
+  }
+  const asked = await page.evaluate(() => (globalThis as any).__mockFetchMoreFor as number[]);
+  expect(asked).toHaveLength(2);
+  expect(asked[0]).not.toBe(asked[1]);
+});
+
+test("an earlier result that can't load more says why at once, and its + doesn't count", async ({ page }) => {
+  await failLoads(page, null);
+  const why = "Its cursor ended when the next statement ran (COMMIT), and it was read in a transaction in which something had changed, which another connection doesn't see. Run it again on its own to load more rows.";
+  await page.evaluate((w) => ((globalThis as any).__mockEndedWhy = w), why);
+  await openConsole(page);
+  await typeSql(page, "select * from users;\ncommit;");
+  await runAll(page);
+  await resultTabs(page).nth(1).click();
+  await expect(notice(page).locator(".grid-more-error")).toHaveText(`Couldn't load more rows: ${why}`);
+  await expect(work(page).locator(".tb-info").first()).toHaveText("500+ rows");
+  await expect(work(page).locator(".ui-rowcount-more")).toHaveCount(0);
+  await scrollToEnd(page);
+  await expect(work(page).locator(".tb-info").first()).toHaveText("500+ rows");
+  expect(await page.evaluate(() => (globalThis as any).__mockFetchMoreCalls ?? 0)).toBe(0);
 });

@@ -145,6 +145,12 @@ export interface QueryResult {
   notices?: Notice[];
   /** Cells cut at gridCutChars, as [row, column] of this page (a PostgreSQL console result; api.fetchValues reads the whole value) */
   cut?: [number, number][];
+  /** A console result with more rows to load: api.fetchMore and api.countRows find it by this id, also after later statements ran (#239) */
+  resultId?: number;
+  /** It has more rows (truncated), but they can't be loaded: why (the grid shows it at once, as a failed load-more) */
+  noMore?: string;
+  /** This statement ended the cursor of an earlier result of the console, and that one can't load more: its resultId, and why */
+  ended?: { id: number; why: string };
 }
 
 /** The whole values of cut cells, read by the table's key (AppState::fetch_values): rows = each row's key values as the grid holds them */
@@ -343,13 +349,14 @@ export const api = {
   connect: (id: string) => invoke<string>("connect", { id }),
   disconnect: (id: string) => invoke<void>("disconnect", { id }),
   runQuery: (id: string, sql: string, tabId?: string, limit = 500) => invoke<QueryResult>("run_query", { id, sql, limit, tabId: tabId ?? null }),
-  fetchMore: (tabId: string, limit = 500) => invoke<QueryResult>("fetch_more", { tabId, limit }),
+  /** The next rows of the tab's result `result` (its resultId; none: the tab's latest) */
+  fetchMore: (tabId: string, result?: number, limit = 500) => invoke<QueryResult>("fetch_more", { tabId, result: result ?? null, limit }),
   /** The whole values of `req.columns` per row of `req.rows`, in the console's session (its uncommitted edits too); null for a key no row has */
   fetchValues: (id: string, tabId: string, req: FullValues) => invoke<(Cell[] | null)[]>("fetch_values", { id, tabId, req }),
   cancelQuery: (tabId: string) => invoke<boolean>("cancel_query", { tabId }),
   /** All rows of the tab's result, which has more to load: a table tab's table with its filter (no ORDER BY), else its statement.
    *  Fails with why (not a plain read, …), or "Count cancelled" after cancelCount */
-  countRows: (tabId: string, table?: { schema: string; table: string; filter: string }) => invoke<number>("count_rows", { tabId, table: table ?? null }),
+  countRows: (tabId: string, table?: { schema: string; table: string; filter: string }, result?: number) => invoke<number>("count_rows", { tabId, table: table ?? null, result: result ?? null }),
   cancelCount: (tabId: string) => invoke<boolean>("cancel_count", { tabId }),
   setTxMode: (id: string, tabId: string, manual: boolean) => invoke<void>("set_tx_mode", { id, tabId, manual }),
   /** → a warning when it committed but couldn't be logged */

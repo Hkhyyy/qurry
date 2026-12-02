@@ -136,9 +136,10 @@ pub async fn run_query(state: State<'_, AppState>, id: String, sql: String, limi
     state.run_query(id, sql, limit, tab_id).await
 }
 
+/// The next rows of the tab's result `result` (its resultId; none: its latest)
 #[tauri::command]
-pub async fn fetch_more(state: State<'_, AppState>, tab_id: String, limit: Option<usize>) -> AppResult<QueryResult> {
-    state.fetch_more(tab_id, limit).await
+pub async fn fetch_more(state: State<'_, AppState>, tab_id: String, result: Option<u64>, limit: Option<usize>) -> AppResult<QueryResult> {
+    state.fetch_more(tab_id, result, limit).await
 }
 
 /// The whole values of a console result's cut cells, by the table's key, in the tab's session
@@ -154,8 +155,8 @@ pub async fn cancel_query(state: State<'_, AppState>, tab_id: String) -> AppResu
 
 /// Count all rows of the tab's result (the row count's +): a table tab's table with its filter, else the result's statement
 #[tauri::command]
-pub async fn count_rows(state: State<'_, AppState>, tab_id: String, table: Option<qurry_core::app::CountTable>) -> AppResult<u64> {
-    state.count_rows(tab_id, table).await
+pub async fn count_rows(state: State<'_, AppState>, tab_id: String, table: Option<qurry_core::app::CountTable>, result: Option<u64>) -> AppResult<u64> {
+    state.count_rows(tab_id, table, result).await
 }
 
 #[tauri::command]

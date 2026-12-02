@@ -21,7 +21,7 @@ pub fn redis_grid(d: &KeyDetail) -> Option<Grid> {
         in_transaction: false,
         warning: None,
         editable: None,
-        notices: vec![], cut: vec![],
+        notices: vec![], cut: vec![], paging: Default::default(),
     };
     Some(Grid::new(result))
 }

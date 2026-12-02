@@ -79,6 +79,7 @@ export const ScreenGridLoadingMore = { ...by("Grid: loading more"), name: "Scree
 export const ScreenGridLoadingMoreNoColor = { ...by("Grid: loading more, NO_COLOR"), name: "Screen · Grid: loading more, NO_COLOR" };
 // #157: a failed load keeps its reason on the grid, wrapped, with the run key that runs the result's statement again
 export const ScreenConsoleLoadMoreFailed = { ...by("Console: load more failed"), name: "Small · Console: load more failed (80 columns)" };
+export const ScreenConsoleEarlierCantLoadMore = { ...by("Console: earlier result can't load more"), name: "Small · Console: earlier result can't load more (80 columns)" };
 export const ScreenGridCountRows = { ...by("Grid: count rows"), name: "Screen · Grid: count rows (#)" };
 export const ScreenGridCountingRows = { ...by("Grid: counting rows"), name: "Screen · Grid: counting rows" };
 export const ScreenGridRowsCounted = { ...by("Grid: rows counted"), name: "Screen · Grid: rows counted" };
