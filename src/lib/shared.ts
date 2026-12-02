@@ -322,6 +322,8 @@ const api = {
   explainAnalyzeAsk: (sql: string, kind: DbKind): string | undefined => wasm.explainAnalyzeAsk(sql, kind),
   rerunsAsRead: (sql: string, kind: DbKind): boolean => wasm.rerunsAsRead(sql, kind),
   rerunNotRead: (): string => wasm.rerunNotRead(),
+  cutBinary: (s: string): boolean => wasm.cutBinary(s),
+  cutNotWhole: (): string => wasm.cutNotWhole(),
   /** [warn, text after "Explain Analyse "] */
   explainAnalyzeNote: (sql: string, kind: DbKind): [boolean, string] | undefined => wasm.explainAnalyzeNote(sql, kind),
   /** The Explain statement for the kind (qurry_shared::explain::explain_sql), or why the kind has none */

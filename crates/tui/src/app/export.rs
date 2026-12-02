@@ -13,7 +13,11 @@ pub type Source = (String, String, String, Option<(String, String)>);
 /// Columns and rows as read
 pub type Rows = (Vec<ColumnInfo>, Vec<Vec<Value>>);
 /// A grid's loaded rows and its selection (rows, columns as data indexes)
-pub type GridPick = (Rows, Option<(Vec<usize>, Vec<usize>)>);
+pub type GridPick = (Rows, Option<(Vec<usize>, Vec<usize>)>, Cut);
+/// The cells the grid holds cut (Grid::cut: data row, column)
+pub type Cut = std::collections::BTreeSet<(usize, usize)>;
+/// Rows to write as they are, and the cells of them the grid holds cut ([row, column] in them)
+pub type Picked = (Rows, Vec<[usize; 2]>);
 
 /// A field of the form
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,23 +143,27 @@ impl ExportForm {
     fn scope_label(&self, s: Scope) -> String {
         match (s, &self.grid) {
             (Scope::All, _) => "all rows".into(),
-            (Scope::Loaded, Some(((_, rows), _))) => format!("loaded · {}", qurry_core::format::thousands(rows.len() as u64)),
-            (Scope::Selection, Some((_, Some((r, c))))) => format!("selection · {} × {}", r.len(), c.len()),
+            (Scope::Loaded, Some(((_, rows), _, _))) => format!("loaded · {}", qurry_core::format::thousands(rows.len() as u64)),
+            (Scope::Selection, Some((_, Some((r, c)), _))) => format!("selection · {} × {}", r.len(), c.len()),
             (Scope::Loaded, None) => "loaded".into(),
             (Scope::Selection, _) => "selection".into(),
         }
     }
 
     /// The scopes this export has: all; loaded from a grid; selection when the grid has one
-    fn scopes(&self) -> Vec<Scope> {
+    /// The scopes this export has: all, when the statement may run again; loaded and the selection from a grid, unless a value
+    /// they'd write is cut there (#243)
+    pub fn scopes(&self) -> Vec<Scope> {
         let mut s = if self.rerun { vec![Scope::All] } else { vec![] };
-        if let Some((_, pick)) = &self.grid {
-            s.push(Scope::Loaded);
-            if pick.is_some() {
-                s.push(Scope::Selection);
-            }
+        if let Some((_, pick, _)) = &self.grid {
+            s.extend([Scope::Loaded].into_iter().chain(pick.is_some().then_some(Scope::Selection)).filter(|&x| !self.cut_in(x)));
         }
         s
+    }
+
+    /// A value the scope would write is held cut by the grid: a long text (Grid::cut) or a binary value past 64 bytes
+    fn cut_in(&self, scope: Scope) -> bool {
+        self.picked(scope).is_some_and(|((_, rows), cut)| !cut.is_empty() || rows.iter().flatten().any(|v| v.as_str().is_some_and(qurry_shared::guard::cut_binary)))
     }
 
     /// The value as drawn: ◂ a choice ▸, [x] / [ ], text (an empty one says what it means)
@@ -209,6 +217,7 @@ impl ExportForm {
             Field::Pretty => "Indented, one key per line. Off: one row per line, smaller.",
             Field::MultiRow => "One INSERT for up to 1,000 rows: faster to run, harder to edit by hand.",
             Field::Rows if !self.rerun => qurry_shared::guard::RERUN_NOT_READ,
+            Field::Rows if self.cut_in(Scope::Loaded) || self.cut_in(Scope::Selection) => qurry_shared::guard::CUT_NOT_WHOLE,
             Field::Rows => "All rows runs the query again; loaded: the rows the grid holds; selection: the selected cells' rows and columns.",
             Field::To => "Clipboard: up to 64 MB (over SSH through the terminal). Excel is always a file; to paste into a sheet, copy TSV.",
             _ => "",
@@ -266,25 +275,33 @@ impl ExportForm {
         }
     }
 
-    /// The rows a scope writes: None for all rows (the query runs again)
-    pub fn rows(&self) -> Option<Rows> {
-        let ((cols, rows), pick) = self.grid.as_ref()?;
-        match (self.scope, pick) {
+    /// The rows a scope writes and the cells of them the grid holds cut: None for all rows (the query runs again)
+    fn picked(&self, scope: Scope) -> Option<Picked> {
+        let ((cols, rows), pick, cut) = self.grid.as_ref()?;
+        match (scope, pick) {
             (Scope::All, _) => None,
             (Scope::Selection, Some((r, c))) => {
                 let c: Vec<usize> = c.iter().copied().filter(|&c| c < cols.len()).collect();
-                let rows = r.iter().filter_map(|&r| rows.get(r)).map(|row| c.iter().map(|&c| row.get(c).cloned().unwrap_or(Value::Null)).collect()).collect();
-                Some((c.iter().map(|&c| cols[c].clone()).collect(), rows))
+                let r: Vec<usize> = r.iter().copied().filter(|&r| r < rows.len()).collect();
+                let out = r.iter().map(|&r| c.iter().map(|&c| rows[r].get(c).cloned().unwrap_or(Value::Null)).collect()).collect();
+                let at = |x: usize, list: &[usize]| list.iter().position(|&y| y == x);
+                let cut = cut.iter().filter_map(|&(cr, cc)| Some([at(cr, &r)?, at(cc, &c)?])).collect();
+                Some(((c.iter().map(|&c| cols[c].clone()).collect(), out), cut))
             }
-            _ => Some((cols.clone(), rows.clone())),
+            _ => Some(((cols.clone(), rows.clone()), cut.iter().filter(|(r, _)| *r < rows.len()).map(|&(r, c)| [r, c]).collect())),
         }
+    }
+
+    /// What the chosen scope writes
+    pub fn rows(&self) -> Option<Picked> {
+        self.picked(self.scope)
     }
 
     /// The preview: the scope's rows (all rows: the loaded ones, or the source's first rows), the first few, through the core's writer
     pub fn preview(&self) -> Option<ExportPreview> {
         let rows = match (self.scope, &self.grid) {
-            (Scope::All, Some(((c, r), _))) => Some((c.clone(), r.iter().take(PREVIEW_ROWS).cloned().collect())),
-            (_, Some(_)) => self.rows(),
+            (Scope::All, Some(((c, r), _, _))) => Some((c.clone(), r.iter().take(PREVIEW_ROWS).cloned().collect())),
+            (_, Some(_)) => self.rows().map(|(r, _)| r),
             (_, None) => self.sample.clone(),
         }?;
         let n = rows.1.len().min(PREVIEW_ROWS);
@@ -306,8 +323,12 @@ impl App {
         let (target, sql) = (src.0.clone(), src.1.clone());
         // A change (DELETE … RETURNING) or a locking read: only the rows the grid holds, never All rows
         let rerun = qurry_shared::guard::reruns_as_read(&sql, kind);
-        let scope = if rerun || explorer { Scope::All } else { Scope::Loaded };
-        self.popup = Some(Popup::Export(Box::new(ExportForm { src, kind, grid, sample: None, prefs, path, scope, sel: 0, message: None, rerun })));
+        let mut form = Box::new(ExportForm { src, kind, grid, sample: None, prefs, path, scope: if rerun || explorer { Scope::All } else { Scope::Loaded }, sel: 0, message: None, rerun });
+        // Loaded holds cut values (#243): the first scope left, if any
+        if let Some(&s) = form.scopes().first() {
+            form.scope = s;
+        }
+        self.popup = Some(Popup::Export(form));
         if explorer {
             let st = self.state.clone();
             self.spawn(async move { st.export_sample(target, sql).await.map_err(|e| e.to_string()) }, |a, r| {
@@ -324,6 +345,12 @@ impl App {
     /// Enter: export to a full path with the format's extension (core's export::checked_path), asking first when the file is
     /// there already; a path it refuses stays in the form with why
     pub fn export_submit(&mut self, mut form: Box<ExportForm>) {
+        // Nothing to export as it is: All rows would run a change again, and the grid's rows hold cut values
+        if !form.scopes().contains(&form.scope) {
+            form.message = Some(if form.scope == Scope::All { qurry_shared::guard::RERUN_NOT_READ } else { qurry_shared::guard::CUT_NOT_WHOLE }.into());
+            self.popup = Some(Popup::Export(form));
+            return;
+        }
         let file = match (!form.clipboard()).then(|| export::checked_path(&form.path, form.format())).transpose() {
             Ok(f) => f,
             Err(e) => {
@@ -362,7 +389,7 @@ impl App {
         self.spawn(
             async move {
                 match rows {
-                    Some((c, r)) => st.export_rows(&target, &c, &r, spec, j2).await,
+                    Some(((c, r), cut)) => st.export_rows(&target, &c, &r, &cut, spec, j2).await,
                     None => st.export(target, sql, spec, j2).await,
                 }
             },

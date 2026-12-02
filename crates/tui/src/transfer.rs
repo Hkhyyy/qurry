@@ -37,7 +37,7 @@ impl App {
         }
         let t = self.tabs.get(self.active)?;
         let kind = self.kind_of(&t.conn);
-        let pick = |g: &crate::grid::Grid| ((g.result.columns.clone(), g.result.rows.clone()), g.selection());
+        let pick = |g: &crate::grid::Grid| ((g.result.columns.clone(), g.result.rows.clone()), g.selection(), g.cut.clone());
         match &t.kind {
             TabKind::Table(tt) => {
                 let w = if tt.where_.trim().is_empty() { String::new() } else { format!(" WHERE {}", tt.where_) };

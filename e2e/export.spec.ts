@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import { dialog, expect, openApp, test, treeItem, work } from "./app";
+import { dialog, expect, openApp, openConsole, runAll, test, treeItem, typeSql, work } from "./app";
 
 // Export Data (#241): the format list keeps each format's settings, Excel goes to a file only, the leading-zeros hint switches to
 // Excel, the file is written with the options, a grid's loaded rows and selection go without running again, a file that is there
@@ -85,7 +85,7 @@ test("loaded rows and a selection go as the grid holds them, without running aga
   await sel.check();
   await expect(dialog(page).locator(".export-preview")).toHaveText(/^user_name\s+user_1\s+user_2\s*$/);
   await dialog(page).getByRole("button", { name: "Copy" }).click();
-  await expect.poll(async () => (await exported(page))?.rows).toEqual({ columns: [{ name: "user_name", typeName: "VARCHAR" }], rows: [["user_1"], ["user_2"]] });
+  await expect.poll(async () => (await exported(page))?.rows).toEqual({ columns: [{ name: "user_name", typeName: "VARCHAR" }], rows: [["user_1"], ["user_2"]], cut: [] });
 });
 
 test("a file that is there is replaced only when confirmed; Choose… picks without asking again", async ({ page }) => {
@@ -114,4 +114,26 @@ test("a path the export refuses stays in the dialog with why; a failure after it
   await dialog(page).getByRole("button", { name: "Export", exact: true }).click();
   await expect(dialog(page)).toHaveCount(0);
   await expect(page.locator(".statusbar")).toContainText("Permission denied");
+});
+
+test("a value cut in the grid leaves Loaded off and All rows picked; a selection without one still goes (#243)", async ({ page }) => {
+  await openConsole(page);
+  await typeSql(page, "select * from cut_demo");
+  await runAll(page);
+  await expect(work(page).locator(".cell.cut").first()).toBeVisible();
+  // Rows 5–6 of id: no cut value there
+  await work(page).getByRole("gridcell", { name: "5", exact: true }).first().click();
+  await work(page).getByRole("gridcell", { name: "6", exact: true }).first().click({ modifiers: ["Shift"] });
+  await work(page).getByTitle(/^Export Data…/).click();
+  await expect(dialog(page).getByRole("radio", { name: "All rows" })).toBeChecked();
+  await expect(dialog(page).getByRole("radio", { name: /^Loaded/ })).toBeDisabled();
+  const sel = dialog(page).getByRole("radio", { name: /^Selection/ });
+  await expect(sel).toBeEnabled();
+  await dialog(page).getByRole("button", { name: "About Rows" }).click();
+  await expect(page.getByText(/Some values are cut in the grid/)).toBeVisible();
+  await page.keyboard.press("Escape");
+  await sel.check();
+  await dialog(page).getByRole("radio", { name: "Clipboard" }).check();
+  await dialog(page).getByRole("button", { name: "Copy" }).click();
+  await expect.poll(async () => (await exported(page))?.rows?.rows).toEqual([[5], [6]]);
 });

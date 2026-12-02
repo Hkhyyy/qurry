@@ -26,6 +26,9 @@ pub struct ExportDone {
 pub struct Rows {
     columns: Vec<ColumnInfo>,
     rows: Vec<Vec<Value>>,
+    /// Cells of `rows` the grid holds cut ([row, column]): core refuses them (#243)
+    #[serde(default)]
+    cut: Vec<[usize; 2]>,
 }
 
 /// The export: to the file at `path` (overwritten: the dialog asked first) or the clipboard. `rows` given: those, else the query run
@@ -59,7 +62,7 @@ pub async fn export_data(
     let spec = ExportSpec { format, options, dest, table, name: default_name };
     let ticker = report_progress(&app, &state, &job);
     let r = match rows {
-        Some(r) => state.export_rows(&id, &r.columns, &r.rows, spec, job).await,
+        Some(r) => state.export_rows(&id, &r.columns, &r.rows, &r.cut, spec, job).await,
         None => state.export(id, sql, spec, job).await,
     };
     ticker.abort();

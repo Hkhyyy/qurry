@@ -778,6 +778,8 @@ const handlers: Record<string, (a: any) => unknown> = {
   export_data: (a: any) => (
     ((window as any).__mockExported ??= []).push(a),
     /denied/.test(a.path ?? "") ? Promise.reject(`Permission denied (os error 13)`) :
+    // As the core: never a value the grid holds cut (#243)
+    a.rows?.cut?.length ? Promise.reject("Some values are cut in the grid (text past Settings › Data grid's Long values, binary past 64 bytes): export All rows, which reads them whole.") :
     new Promise((ok) => setTimeout(() => ok({ rows: a.rows ? a.rows.rows.length : 500, path: a.path, text: a.path ? null : mockPreview(a.format, a.options, a.rows ?? result).text, openError: null }), 4000))
   ),
   export_prefs: () => exportPrefs(),

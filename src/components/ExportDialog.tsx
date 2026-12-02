@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { api, type DbKind, type ExportOptions, type ExportPrefs, type ExportPreview, type ExportRows } from "../lib/api";
-import { dirOf, scopedRows, withExt, type GridRows, type RowsScope } from "../lib/exportRows";
-import { rerunNotRead, rerunsAsRead } from "../lib/stmtKind";
+import { cutIn, dirOf, scopedRows, withExt, type GridRows, type RowsScope } from "../lib/exportRows";
+import { cutNotWhole, rerunNotRead, rerunsAsRead } from "../lib/stmtKind";
 import { formatOf, FORMATS, type DataFormat } from "../lib/transfer";
 import { Button, Checkbox, CodeBlock, confirm, FormGrid, FormSection, Modal, Named, RadioGroup, Select, Table, Td, Text, TextInput, Th } from "../ui";
 import { ErrorText } from "./ErrorText";
@@ -185,7 +185,10 @@ export function ExportDialog({ req, onExport, onClose }: { req: ExportReq; onExp
   const [chosen, setChosen] = useState<string | null>(null);
   // A change (DELETE … RETURNING) or a locking read: All rows would run it again, so only the rows the grid holds
   const [rerun] = useState(() => !req.kind || rerunsAsRead(req.kind, req.sql));
-  const [scope, setScope] = useState<RowsScope>(rerun || !req.grid ? "all" : "loaded");
+  // Loaded and Selection never write a value the grid holds cut (#243): All rows reads it whole
+  const [cut] = useState(() => ({ loaded: cutIn(req.grid ?? null, "loaded"), selection: cutIn(req.grid ?? null, "selection") }));
+  const offered = (s: RowsScope) => (s === "all" ? rerun : s === "loaded" ? !!req.grid && !cut.loaded : !!req.grid?.pick && !cut.selection);
+  const [scope, setScope] = useState<RowsScope>(() => (["all", "loaded", "selection"] as const).find(offered) ?? "loaded");
   const [sample, setSample] = useState<ExportRows | null>(null);
   const [preview, setPreview] = useState<ExportPreview | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -231,7 +234,7 @@ export function ExportDialog({ req, onExport, onClose }: { req: ExportReq; onExp
   };
   const go = async () => {
     const file = clipboard ? null : path.trim();
-    if (!clipboard && !file) return;
+    if ((!clipboard && !file) || !offered(scope)) return;
     // The core's check of the path (a full path or ~/…): a refused one stays in the dialog with why
     const exists = file ? await api.exportPathExists(file, format).catch((e) => (setErr(String(e)), null)) : false;
     if (exists === null) return;
@@ -255,7 +258,7 @@ export function ExportDialog({ req, onExport, onClose }: { req: ExportReq; onExp
       footer={
         <>
           <Button onClick={onClose}>Cancel</Button>
-          <Button variant="primary" autoFocus onClick={() => void go()}>
+          <Button variant="primary" autoFocus disabled={!offered(scope)} onClick={() => void go()}>
             {clipboard ? "Copy" : "Export"}
           </Button>
         </>
@@ -279,7 +282,7 @@ export function ExportDialog({ req, onExport, onClose }: { req: ExportReq; onExp
           <FormatFields format={format} o={o} set={setOpt} toExcel={() => setFormat("xlsx")} source={source} />
           <FormSection>Rows</FormSection>
           <label>
-            <Named about="Rows" info={rerun ? ROWS_INFO : [rerunNotRead(), ROWS_INFO[1]]}>
+            <Named about="Rows" info={[rerun ? ROWS_INFO[0] : rerunNotRead(), ROWS_INFO[1], ...(cut.loaded || cut.selection ? [cutNotWhole()] : [])]}>
               Export
             </Named>
           </label>
@@ -289,9 +292,9 @@ export function ExportDialog({ req, onExport, onClose }: { req: ExportReq; onExp
             value={scope}
             onChange={setScope}
             options={[
-              { value: "all", label: "All rows", disabled: !rerun },
-              { value: "loaded", label: req.grid ? `Loaded · ${req.grid.rows.length.toLocaleString("en-US")}` : "Loaded", disabled: !req.grid },
-              { value: "selection", label: pick ? `Selection · ${pick.rows.length} × ${pick.cols.length}` : "Selection", disabled: !pick },
+              { value: "all", label: "All rows", disabled: !offered("all") },
+              { value: "loaded", label: req.grid ? `Loaded · ${req.grid.rows.length.toLocaleString("en-US")}` : "Loaded", disabled: !offered("loaded") },
+              { value: "selection", label: pick ? `Selection · ${pick.rows.length} × ${pick.cols.length}` : "Selection", disabled: !offered("selection") },
             ]}
           />
           <FormSection>Output</FormSection>

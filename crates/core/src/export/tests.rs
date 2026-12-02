@@ -244,13 +244,13 @@ async fn all_loaded_selection(st: &crate::app::AppState, id: &str, dir: &std::pa
     // Loaded: the 500 rows a grid holds; a selection: rows 2-3 × phone, zip
     let loaded = sql(&format!("{q} limit 500")).await.unwrap();
     let spec = |f: Format, dest: Dest| ExportSpec { format: f, options: opts(f), dest, table: None, name: "ex_customer".into() };
-    let r = st.export_rows(id, &loaded.columns, &loaded.rows, spec(Format::Tsv, Dest::Clipboard), "loaded".into()).await.unwrap();
+    let r = st.export_rows(id, &loaded.columns, &loaded.rows, &[], spec(Format::Tsv, Dest::Clipboard), "loaded".into()).await.unwrap();
     assert_eq!((r.rows, r.text.unwrap().lines().count()), (500, 501));
     let cols: Vec<ColumnInfo> = loaded.columns[1..3].to_vec();
     let rows: Vec<Vec<Value>> = loaded.rows[1..3].iter().map(|r| r[1..3].to_vec()).collect();
-    let r = st.export_rows(id, &cols, &rows, spec(Format::Csv, Dest::Clipboard), "sel".into()).await.unwrap();
+    let r = st.export_rows(id, &cols, &rows, &[], spec(Format::Csv, Dest::Clipboard), "sel".into()).await.unwrap();
     assert_eq!(r.text.unwrap(), "phone,zip\n01000000002,00002\n01000000003,00003\n");
-    st.export_rows(id, &cols, &rows, spec(Format::Xlsx, Dest::File(file("sel.xlsx"))), "selx".into()).await.unwrap();
+    st.export_rows(id, &cols, &rows, &[], spec(Format::Xlsx, Dest::File(file("sel.xlsx"))), "selx".into()).await.unwrap();
     assert_eq!(sheets(&file("sel.xlsx"))[0].1.get((1, 1)), Some(&Data::String("00002".into())));
     let _ = sql("drop table ex_customer").await;
     let _ = std::fs::remove_dir_all(dir);
@@ -455,5 +455,74 @@ async fn mysql_binary_round_trip_and_no_rerun_of_a_change() {
     sql("create table ex_bin2 like ex_bin").await.unwrap();
     sql("insert into ex_bin values (1, 0x00FF275C), (2, ''), (3, null), (4, unhex(repeat('AB', 100)))").await.unwrap();
     binary_round_trip(&st, "m", DbKind::Mysql).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Loaded and Selection never write a value the grid holds cut (#243): a cut cell, or a binary value cut at 64 bytes
+#[tokio::test]
+async fn rows_with_cut_values_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = crate::open_state(Some(dir.path().join("cfg"))).unwrap();
+    let cfg = serde_json::from_value(json!({ "id": "p", "name": "app_db", "kind": "postgres", "host": "127.0.0.1", "port": 1, "user": "app", "database": "shop" })).unwrap();
+    st.save_connection(cfg, None, None).await.unwrap();
+    let spec = || ExportSpec::new(Format::Csv, Dest::Clipboard, None);
+    let e = st.export_rows("p", &cols(), &rows(), &[[1, 5]], spec(), "a".into()).await.err().unwrap();
+    assert_eq!(e.to_string(), qurry_shared::guard::CUT_NOT_WHOLE);
+    let bin = vec![vec![json!(1), json!("x"), json!("0x00FF…"), json!("01234"), json!("2024-03-15"), Value::Null]];
+    assert!(st.export_rows("p", &cols(), &bin, &[], spec(), "b".into()).await.is_err());
+    assert!(st.export_rows("p", &cols(), &rows(), &[], spec(), "c".into()).await.is_ok());
+}
+
+/// A console result as the grid holds it (cut long text, a bytea / BLOB past 64 bytes): Loaded and its selection refused, All rows
+/// writes them whole
+async fn cut_values(st: &crate::app::AppState, id: &str) {
+    let q = "select id, t, b from ex_cut order by id";
+    let grid = st.run_query(id.into(), q.into(), None, Some("tab".into())).await.unwrap();
+    assert!(!grid.cut.is_empty(), "the 10,000-character text is cut");
+    assert!(grid.rows[0][2].as_str().unwrap().ends_with('…'), "the binary value is its start");
+    let spec = || ExportSpec::new(Format::Csv, Dest::Clipboard, None);
+    let cut: Vec<[usize; 2]> = grid.cut.clone();
+    let e = st.export_rows(id, &grid.columns, &grid.rows, &cut, spec(), "l".into()).await.err().unwrap();
+    assert_eq!(e.to_string(), qurry_shared::guard::CUT_NOT_WHOLE);
+    // A selection of the binary column only: not in `cut`, refused by its value
+    let sel: Vec<Vec<Value>> = grid.rows.iter().map(|r| vec![r[2].clone()]).collect();
+    assert!(st.export_rows(id, &grid.columns[2..3], &sel, &[], spec(), "s".into()).await.is_err());
+    let all = st.export(id.into(), q.into(), spec(), "a".into()).await.unwrap().text.unwrap();
+    assert!(all.contains(&"x".repeat(10_000)), "the whole text");
+    assert!(all.contains(&format!("0x{}", "AB".repeat(200))), "the whole binary value");
+    let _ = st.run_query(id.into(), "drop table ex_cut".into(), None, None).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn pg_cut_values_only_all_rows() {
+    let Some(crate::testenv::Server { mut cfg, password }) = crate::testenv::pg() else { return };
+    cfg.id = "p".into();
+    let dir = std::env::temp_dir().join(format!("qurry-export-{}", uuid::Uuid::new_v4()));
+    let mut st = crate::open_state(Some(dir.clone())).unwrap();
+    st.cut_grids = true;
+    st.save_connection(cfg, password, None).await.unwrap();
+    let sql = |q: &str| st.run_query("p".into(), q.into(), None, None);
+    let _ = sql("drop table if exists ex_cut").await;
+    sql("create table ex_cut (id int primary key, t text, b bytea)").await.unwrap();
+    sql("insert into ex_cut values (1, repeat('x', 10000), decode(repeat('ab', 200), 'hex'))").await.unwrap();
+    cut_values(&st, "p").await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+#[ignore]
+async fn mysql_cut_values_only_all_rows() {
+    let Some(crate::testenv::Server { mut cfg, password }) = crate::testenv::my() else { return };
+    cfg.id = "m".into();
+    let dir = std::env::temp_dir().join(format!("qurry-export-{}", uuid::Uuid::new_v4()));
+    let mut st = crate::open_state(Some(dir.clone())).unwrap();
+    st.cut_grids = true;
+    st.save_connection(cfg, password, None).await.unwrap();
+    let sql = |q: &str| st.run_query("m".into(), q.into(), None, None);
+    let _ = sql("drop table if exists ex_cut").await;
+    sql("create table ex_cut (id int primary key, t mediumtext, b blob)").await.unwrap();
+    sql("insert into ex_cut values (1, repeat('x', 10000), unhex(repeat('AB', 200)))").await.unwrap();
+    cut_values(&st, "m").await;
     let _ = std::fs::remove_dir_all(dir);
 }
