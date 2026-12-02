@@ -3,7 +3,8 @@ import { missingForListing, TestElapsed } from "../../components/ConnectionDialo
 import { needsTlsOptIn } from "../../components/TlsFix";
 import { api, ConnectionConfig, DbKind, DRIVER_MISSING, isSystemDb, meta, SCOPE_ALL, SchemaInfo, targetId } from "../../lib/api";
 import { scopeChecked, toggleScoped } from "../../lib/scopeToggle";
-import { Button, EmptyState, Notice, Text, TlsOptIn } from "../../ui";
+import { Button, EmptyState, Text, TlsOptIn } from "../../ui";
+import { ErrorText } from "../../components/ErrorText";
 
 type Scope = NonNullable<ConnectionConfig["scope"]>;
 
@@ -82,16 +83,13 @@ export function SchemasTab({ connId, form, cancelRef, onAllowPlaintext, kind, de
       const cfg = formNow.current.config;
       return (
         <>
-          <Notice tone="danger">{"✕ " + err}</Notice>
+          <ErrorText error={err} actions={<Button size="sm" onClick={retry}>Try Again</Button>} />
           {fixedByTest && <Text as="div" tone="muted">Test Connection offers to {fixedByTest}; then Try Again.</Text>}
           {needsTlsOptIn(err) && <TlsOptIn host={cfg.host} production={!!cfg.options?.confirmChanges} inDialog onAllow={async () => (onAllowPlaintext(), retry())} />}
-          <div className="ui-row conn-test-actions">
-            <Button onClick={retry}>Try Again</Button>
-          </div>
         </>
       );
     }
-    if (err) return <Notice tone="danger">{err}</Notice>;
+    if (err) return <ErrorText error={err} />;
     if (!dbs && !connId)
       return (
         <EmptyState action={<Button onClick={() => cancelRef.current?.()}>Cancel Listing</Button>}>
@@ -155,7 +153,7 @@ export function SchemasTab({ connId, form, cancelRef, onAllowPlaintext, kind, de
               {openDb === db && (
                 <div className="scope-children">
                   {sch === "loading" && <Text as="div" tone="muted">Loading…</Text>}
-                  {sch && typeof sch === "object" && "error" in sch && <Text as="div" tone="danger">{sch.error}</Text>}
+                  {sch && typeof sch === "object" && "error" in sch && <ErrorText error={sch.error} look="line" />}
                   {Array.isArray(sch) &&
                     sch.map((x) => (
                       <label key={x.name} className="scope-row">

@@ -2,7 +2,8 @@ import { useEffect, useMemo, useState } from "react";
 import { ask } from "../lib/dialogs";
 import { ConnectionView, defaultDbOf, dialectOf, KIND_LABEL, meta, QueryResult, rag, RAG_DEFAULT_MODEL, RagIndex, targetId, VECTOR_KINDS } from "../lib/api";
 import { ResultGrid } from "./ResultGrid";
-import { Button, EmptyState, List, ListItem, Notice, Row, Select, Spacer, Text, TextInput } from "../ui";
+import { Button, EmptyState, List, ListItem, Row, Select, Spacer, Text, TextInput } from "../ui";
+import { ErrorText } from "./ErrorText";
 
 /** SQL Data Sources that can be a source */
 const isSqlSource = (c: ConnectionView) => c.kind !== "redis" && c.kind !== "mongodb" && !VECTOR_KINDS.includes(c.kind);
@@ -177,7 +178,7 @@ function IndexForm({ conns, init, hasKey, onKeySaved, onSaved, onCancel }: { con
       {err && (
         <>
           <span />
-          <Notice tone="danger">{err}</Notice>
+          <ErrorText error={err} />
         </>
       )}
       <span />
@@ -309,7 +310,7 @@ export function RagView(p: {
                   {busy ? "Searching…" : "Search"}
                 </Button>
               </Row>
-              {err && <Notice tone="danger">{err}</Notice>}
+              {err && <ErrorText error={err} />}
               <div className="dba-grid">
                 <ResultGrid result={result ?? empty} readOnly dialect={dialect} running={busy && !result} loadingMore={false} query={null} onFetchMore={() => {}} onSubmit={async () => {}} onReload={search} onCancel={() => {}} onExport={() => {}} />
               </div>

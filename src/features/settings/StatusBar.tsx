@@ -5,6 +5,7 @@ import { cellText, holdFocusWidgets, loadStatusItems, resetStatusItems, setStatu
 import { shared, useSharedReady, type StatusItemId, type StatusPart, type StatusSegment } from "../../lib/shared";
 import { TransferBar, type TransferJob } from "../../components/Transfer";
 import { RunningBar } from "../../components/RunningBar";
+import { statusText } from "../../lib/errorText";
 
 /** What the bar holds that can go when it is too narrow: the status bar segments and the encoding label */
 type Droppable = StatusPart | "utf8";
@@ -91,8 +92,9 @@ function StatusBar({ status, busy, readOnly, update, onUpdate, jobs, widgets, it
       {busy ? (
         <RunningBar label={busy.label} since={busy.since} onCancel={busy.onCancel} />
       ) : (
+        // An error's summary only: its Details are where it happened (#240)
         <Text truncate className={cx("sb-text", drop >= order.length && "sb-text-squeezed")}>
-          {status}
+          {statusText(status)}
         </Text>
       )}
       <Spacer />

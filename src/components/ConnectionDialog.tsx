@@ -9,6 +9,7 @@ import { GeneralTab } from "../features/conns/GeneralTab";
 import { OptionsTab } from "../features/conns/OptionsTab";
 import { SchemasTab } from "../features/conns/SchemasTab";
 import { SshSslTab } from "../features/conns/SshSslTab";
+import { ErrorText } from "./ErrorText";
 
 interface Props {
   edit?: ConnectionView;
@@ -284,13 +285,18 @@ export function ConnectionDialog({ edit, onClose, onSaved }: Props) {
           </Named>
         </Hint>
       )}
-      {test && <Notice tone={test.ok ? "ok" : "danger"}>{(test.ok ? "✓ " : "✕ ") + test.msg}</Notice>}
-      {test && !test.ok && test.msg.includes(DRIVER_MISSING) && (
-        <div className="ui-row conn-test-actions">
-          <Button variant="primary" disabled={installing} onClick={installDriver}>
-            {installing ? "Installing…" : `Install the ${KIND_LABEL[cfg.kind]} driver`}
-          </Button>
-        </div>
+      {test?.ok && <Notice tone="ok">{"✓ " + test.msg}</Notice>}
+      {test && !test.ok && (
+        <ErrorText
+          error={test.msg}
+          actions={
+            test.msg.includes(DRIVER_MISSING) && (
+              <Button size="sm" variant="primary" disabled={installing} onClick={installDriver}>
+                {installing ? "Installing…" : `Install the ${KIND_LABEL[cfg.kind]} driver`}
+              </Button>
+            )
+          }
+        />
       )}
       {/* Server without TLS: tick Allow unencrypted in this form (saved only with OK) → test again */}
       {test && !test.ok && needsTlsOptIn(test.msg) && (

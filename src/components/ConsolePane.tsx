@@ -15,6 +15,7 @@ import { planText } from "../lib/planText";
 import { explainSql } from "../lib/explain";
 import { IcClock, IcGear, IcReload, IcStop } from "../ui/icons";
 import { ThemeBackground } from "../features/settings/ThemeImages";
+import { ErrorText } from "./ErrorText";
 import { EmptyState, IconButton, Select, Spacer, TabItem, TabStrip, Table, Td, Th, ToolButton, Toolbar, ToolbarSep, TxPending } from "../ui";
 
 const SETTINGS_KEY = "dbtool.execSettings";
@@ -71,6 +72,8 @@ export interface OutputLine {
   level: "sql" | "info" | "warn" | "error";
   /** The echo line of a run statement: the id its gutter mark points to */
   stmt?: string;
+  /** An error line: the statement that failed, for its Details */
+  sql?: string;
 }
 
 /** The editor's API plus the ⌘↩ waiting for the WebAssembly module, which ⌘F2 cancels like a run */
@@ -532,7 +535,7 @@ export function ConsolePane(p: Props) {
                     {p.output.length === 0 && <EmptyState>Execute a statement{cmd("editor.run").shortcut ? ` (${cmd("editor.run").shortcut})` : ""} to see the output.</EmptyState>}
                     {p.output.map((l, i) => (
                       <div key={i} className={"ol " + l.level + (l.stmt && l.stmt === markedOut?.out ? " on" : "")}>
-                        <span className="ts">[{l.ts}]</span> {l.text}
+                        <span className="ts">[{l.ts}]</span> {l.level === "error" ? <ErrorText error={l.text} statement={l.sql} look="line" /> : l.text}
                       </div>
                     ))}
                     {p.errorAction}

@@ -11,6 +11,7 @@ import type { MarkStmt } from "../../lib/stmtMark";
 import { schemaChanged } from "../../components/SchemaTree";
 import { commitNoticeTitle } from "../../lib/commitNotice";
 import { sharedOr } from "../../lib/shared";
+import { errorView } from "../../lib/errorText";
 import { cancelTableLoad, loadTableTab } from "../explorer/tableTab";
 import { askedStatements, explainAnalyzeAsk, explainAnalyzeNote, impactLine, isDdl, isRead, unsafeReason } from "../../lib/stmtKind";
 import { explainSql } from "../../lib/explain";
@@ -129,7 +130,8 @@ export function useConsole({ conns, setStatus, refresh }: { conns: ConnectionVie
     const p2 = (n: number) => String(n).padStart(2, "0");
     return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}`;
   };
-  const log = (id: string, level: OutputLine["level"], text: string, stmt?: string) => updTab(id, (t) => ({ ...t, output: [...t.output.slice(-999), { ts: nowTs(), text, level, stmt }] }));
+  const log = (id: string, level: OutputLine["level"], text: string, stmt?: string, sql?: string) =>
+    updTab(id, (t) => ({ ...t, output: [...t.output.slice(-999), { ts: nowTs(), text, level, stmt, sql }] }));
   /**
    * After "Allow unencrypted" under a console's or table tab's connect error: only reconnect. A console never runs the statement again (it may write);
    * a table tab reloads once connected, as after any failed connection
@@ -312,12 +314,12 @@ export function useConsole({ conns, setStatus, refresh }: { conns: ConnectionVie
           }
         }
       } catch (e) {
-        log(tabId, "error", String(e));
+        log(tabId, "error", String(e), undefined, sql);
         // The server's spot, in the statement's own text (Explain sent it after its EXPLAIN …); past a parameter's value it no longer
         // matches the editor's text, so only the statement is marked
         const pos = sharedOr(undefined, (s) => s.errorPosition(String(e), sql));
         const at = pos !== undefined && pos >= pre && pos - pre < (found[i][0]?.start ?? Infinity) ? pos - pre : undefined;
-        mark?.(i, { state: "error", out, ts, text: sharedOr(String(e), (s) => s.withoutPosition(String(e))), at });
+        mark?.(i, { state: "error", out, ts, text: errorView(e).summary, at });
         if (committed > 0) log(tabId, "error", `Note: ${committed} earlier statement${committed > 1 ? "s" : ""} of this run ${committed > 1 ? "were" : "was"} already committed (Auto mode) and ${committed > 1 ? "were" : "was"} not rolled back`);
         // Even on error a transaction may be open (e.g. first statement fails in Manual) → sync the Commit/Roll back buttons
         syncTx(tabId);
@@ -387,7 +389,7 @@ export function useConsole({ conns, setStatus, refresh }: { conns: ConnectionVie
     setStatus(String(e));
     patch(tab.id, { activeResult: "output" });
     syncTx(tab.id);
-    if (commit) void notice(String(e), commitNoticeTitle(String(e)));
+    if (commit) void notice(errorView(e).details, commitNoticeTitle(String(e)));
   };
   const setTxMode = async (tab: Tab, manual: boolean) => {
     let commit = false;

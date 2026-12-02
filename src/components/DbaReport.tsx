@@ -4,6 +4,7 @@ import { Cell, dba, currentFirst, DbaReportInfo, Dialect, QueryResult } from "..
 import { ResultGrid } from "./ResultGrid";
 import { sharedOr } from "../lib/shared";
 import { Button, Named, Notice, Select, Toolbar } from "../ui";
+import { ErrorText } from "./ErrorText";
 
 const empty: QueryResult = { columns: [], rows: [], rowsAffected: 0, truncated: false, elapsedMs: 0, hasResultSet: true };
 /** Reports that reload on their own (views of current state) */
@@ -177,7 +178,7 @@ export function DbaReport(p: {
         </Notice>
       )}
       {error && !result ? (
-        <Notice tone="danger">{error}</Notice>
+        <ErrorText error={error} />
       ) : (
         <div className="dba-grid">
           <ResultGrid

@@ -59,7 +59,8 @@ The light and high-contrast themes give the same names other values.
 | `SearchField` | ⌕ + input (+ loading ◌). `bare` = larger, without a border, like a popover header |
 | `HighlightInput` | One-line input whose text is drawn in SQL colors (`spans`: UTF-16 ranges with keyword · function · number · string · comment, from `shared().highlight`). The input's own text is transparent and a colored copy is drawn over it in the same font and padding, following its scroll: caret, selection and keys stay the input's (the table tab's WHERE / ORDER BY) |
 | `Tabs` · `SectionTitle` · `KeyHints` | Switch sections (`size` sm) / a small title inside a list or window / "↩ Open · ⇥ Next tab" |
-| `Notice` · `EmptyState` | One block of info · warning · error / when there is nothing |
+| `Notice` · `EmptyState` | One block of info · warning / when there is nothing (an error is an `ErrorLine`) |
+| `ErrorLine` | Every error where it happened (#240): one line — the server's message with its SQLSTATE in brackets (`[42P01] ERROR: …`, MySQL `[42S02][1146] …`) or Qurry's first sentence, … when narrow — then Details… (a popover with the whole text and Copy; ⎋ closes it) and the actions that go on (Run again, Retry …), never hidden in Details. `look`: bar (under or above a grid) · line (a log, a tree) · block (a dialog, a toast). The parts come from `qurry_shared::error_text` (screens use `components/ErrorText` with the error as it came); the status bar shows the line only |
 | `ListItem` | One list row: [lead (check)] [color strip] [icon] title description ……… right, a second line (`subtitle`), `selected` · `dim` · `mono` |
 | `TreeRow` | One tree row: indent ▸ [lead] icon name [badge] description ……… right |
 | `DetailRow` | Code + a value on the right (row count · pid · version), value `tone`, a `note` under the code (why it asks) |

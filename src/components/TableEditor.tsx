@@ -5,8 +5,9 @@ import { pairKey } from "../lib/pairs";
 import { sharedOr, useSharedReady, type CompletionItem } from "../lib/shared";
 import { EditTarget, ResultGrid } from "./ResultGrid";
 import { ColumnIcon, IcFilter, IcOrder, SchemaIcon, TableIcon } from "../ui/icons";
-import { HighlightInput, IconButton, ListItem, listKey, Notice, PopupList, Text } from "../ui";
+import { HighlightInput, IconButton, ListItem, listKey, PopupList, Text } from "../ui";
 import { ThemeBackground } from "../features/settings/ThemeImages";
+import { ErrorText } from "./ErrorText";
 
 /** What the WHERE / ORDER BY fields complete against: the console's index of `target`, the tab's table and database */
 export interface FilterCompletion {
@@ -119,10 +120,10 @@ export function TableEditor(p: Props) {
           </Text>
         )}
         {p.error && (
-          <Notice tone="danger" className="grid-overlay">
-            {p.error}
+          <div className="grid-overlay">
+            <ErrorText error={p.error} />
             {p.errorAction}
-          </Notice>
+          </div>
         )}
       </ThemeBackground>
     </div>

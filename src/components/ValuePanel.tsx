@@ -5,6 +5,7 @@ import { fontStack, useFonts } from "../lib/prefs";
 import { formatSpec, shortcutLabel } from "../lib/shortcuts";
 import { MONACO_THEME } from "../lib/theme";
 import { IconButton, Notice, Spacer, TextArea, ToolButton } from "../ui";
+import { ErrorText } from "./ErrorText";
 
 const isMac = navigator.platform.toLowerCase().includes("mac");
 
@@ -118,7 +119,7 @@ export function ValuePanel(p: Props) {
         />
       )}
       {p.note && <Notice className="ve-note">{p.note}</Notice>}
-      {p.error && <Notice tone="danger" className="ve-error">{p.error}</Notice>}
+      {p.error && <ErrorText error={p.error} className="ve-error" />}
       <div className="ve-foot muted">
         {p.readOnly ? "Read-only" : `${formatSpec("Mod+Enter")} apply`} · {formatSpec("Esc")} back to the grid · {closeKeys} close
       </div>

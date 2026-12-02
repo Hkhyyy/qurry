@@ -376,3 +376,37 @@ div.ui-text.ui-ellipsis, span.ui-text.ui-ellipsis { display: block; }
 /* Above any dialog it is opened from */
 .ui-menu.ui-info-pop { z-index: calc(var(--ui-z-dialog) + 1); width: 340px; max-width: calc(100vw - 16px); padding: var(--ui-sp-3) var(--ui-sp-4); font-size: var(--ui-fs-sm); line-height: 1.5; white-space: normal; text-align: left; }
 .ui-info-text { display: flex; flex-direction: column; gap: var(--ui-sp-2); }
+
+/* ── ErrorLine (#240): one line, Details…, the actions ── */
+/* The error color moved a little toward the text color: at least 4.5:1 on every surface (the plain --ui-danger is 4.2:1 on --ui-surface) */
+.ui-err, .ui-err-pop { --ui-err-fg: color-mix(in srgb, var(--ui-danger) 80%, var(--ui-text)); }
+.ui-err { min-width: 0; font-size: var(--ui-fs-sm); color: var(--ui-text); white-space: normal; }
+.ui-err-row { display: flex; align-items: center; gap: var(--ui-sp-3); min-width: 0; min-height: var(--ui-h-sm); }
+.ui-err-msg { flex: 0 1 auto; min-width: 6em; display: flex; align-items: baseline; gap: var(--ui-sp-2); }
+.ui-err-icon { flex: none; color: var(--ui-err-fg); font-weight: 700; }
+/* The place's font: monospace in the console's Output, the UI font elsewhere */
+.ui-err-text { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--ui-err-fg); user-select: text; }
+.ui-err-acts { flex: none; display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--ui-sp-2); }
+.ui-err-details { color: var(--ui-text); }
+/* Under a grid or above it */
+.ui-err-bar { flex: none; padding: var(--ui-sp-1) var(--ui-sp-3); background: var(--ui-surface-2); border-top: 1px solid color-mix(in srgb, var(--ui-danger) 45%, var(--ui-border)); }
+/* In a log or a tree: when the line doesn't fit beside them, the actions go under it */
+.ui-err-line .ui-err-row { flex-wrap: wrap; row-gap: var(--ui-sp-1); min-height: 0; }
+/* In a dialog or a toast */
+.ui-err-block { padding: var(--ui-sp-2) var(--ui-sp-3); background: var(--ui-surface-2); border: 1px solid color-mix(in srgb, var(--ui-danger) 50%, var(--ui-border)); border-radius: var(--ui-radius-md); }
+.ui-err-block .ui-err-row { flex-wrap: wrap; row-gap: var(--ui-sp-2); }
+.ui-err-block + .ui-err-block, .ui-hint + .ui-err-block, .ui-err-block + .ui-notice, .ui-notice + .ui-err-block { margin-top: var(--ui-sp-3); }
+/* Details: a popover at the button */
+.ui-menu.ui-err-pop { z-index: calc(var(--ui-z-dialog) + 1); width: 520px; max-width: calc(100vw - 16px); max-height: min(60vh, 420px); display: flex; flex-direction: column; padding: 0; }
+.ui-err-pop-head { flex: none; display: flex; align-items: center; gap: var(--ui-sp-3); padding: var(--ui-sp-2) var(--ui-sp-3) var(--ui-sp-2) var(--ui-sp-4); border-bottom: 1px solid var(--ui-border); }
+.ui-err-pop-title { flex: 1; font-size: var(--ui-fs-sm); font-weight: 600; }
+.ui-err-pop-body { flex: 1; min-height: 0; overflow: auto; padding: var(--ui-sp-3) var(--ui-sp-4); }
+.ui-err-body { display: flex; flex-direction: column; gap: var(--ui-sp-3); font-size: var(--ui-fs-sm); line-height: 1.5; color: var(--ui-text); white-space: normal; user-select: text; }
+.ui-err-head { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
+.ui-err-words { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.ui-err-server { font-family: var(--ui-font-mono); overflow-wrap: anywhere; white-space: pre-wrap; }
+.ui-err-server-msg { color: var(--ui-err-fg); }
+.ui-err-field { padding-left: var(--ui-sp-5); }
+.ui-err-key { color: var(--ui-text-muted); }
+.ui-err-label { margin-bottom: calc(-1 * var(--ui-sp-2)); font-size: var(--ui-fs-xs); color: var(--ui-text-muted); }
+.ui-err-sql { margin: 0; padding: var(--ui-sp-2) var(--ui-sp-3); font-family: var(--ui-font-mono); font-size: var(--ui-fs-sm); white-space: pre-wrap; overflow-wrap: anywhere; background: var(--ui-bg); border: 1px solid var(--ui-border); border-radius: var(--ui-radius-sm); }

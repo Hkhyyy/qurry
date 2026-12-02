@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { api, type BackupOptions, DataPreview, meta } from "../lib/api";
 import { useSharedReady } from "../lib/shared";
 import { autoMap, DataFormat, FORMATS, progressText } from "../lib/transfer";
-import { Button, Checkbox, Hint, IconButton, Modal, Named, Notice, ProgressBar, RadioGroup, SectionTitle, Select, StatusItem, Table, Td, Text, TextInput, Th } from "../ui";
+import { Button, Checkbox, Hint, IconButton, Modal, Named, ProgressBar, RadioGroup, SectionTitle, Select, StatusItem, Table, Td, Text, TextInput, Th } from "../ui";
+import { ErrorText } from "./ErrorText";
 
 const LAST = "qurry.export";
 function lastChoice(): { format: DataFormat; clipboard: boolean } {
@@ -177,7 +178,7 @@ export function ImportDialog({ target, schema, table, onImport, onClose }: {
           </Named>
         </Hint>
       )}
-      {err && <Notice tone="danger">{err}</Notice>}
+      {err && <ErrorText error={err} />}
     </Modal>
   );
 }

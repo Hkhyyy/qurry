@@ -2,11 +2,12 @@ import { connBg, connStripe } from "../lib/theme";
 import { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { api, ConnectionView, DbKind, DRIVER_MISSING, KIND_LABEL, redis, dbShown, defaultDbOf, meta, RelationInfo, RoutineInfo, SchemaInfo, schemaVisible, Scope, systemDatabases, TableDetail, targetId } from "../lib/api";
 import { ScopePopup } from "./ScopePopup";
-import { Button, Notice, TreeRow } from "../ui";
+import { Button, TreeRow } from "../ui";
 import { invalidateCompletion } from "../lib/completion";
 import { waitOn } from "../lib/reconnect";
 import { TlsFix } from "./TlsFix";
 import { ColumnIcon, DatabaseIcon, FkIcon, FolderIcon, IndexIcon, KeyIcon, MySqlIcon, objectIcon, PgIcon, RedisIcon, RoutineIcon, SchemaIcon, TableIcon } from "../ui/icons";
+import { ErrorText } from "./ErrorText";
 
 /** What a tree node points to. The context menu and shortcuts (F4, ⌘b, ⌘⇧L) act on this. */
 export interface NodeInfo {
@@ -161,29 +162,37 @@ function Status({ depth, load, kind, conn, onRetry, onConnsChanged }: { depth: n
   const missing = load.state === "error" && load.msg.includes(DRIVER_MISSING) && kind;
   return (
     <div ref={ref} className={"tree-status" + (load.state === "error" ? " err" : "")} style={{ paddingLeft: 24 + depth * 19 }}>
-      {load.state === "loading" ? "Loading…" : load.msg}
-      {missing && (
-        <Button
-          size="sm"
-          style={{ marginLeft: 8 }}
-          disabled={installing}
-          onClick={async () => {
-            setInstalling(true);
-            try {
-              await api.installDriver(kind);
-              onRetry?.();
-            } catch (e) {
-              // The Tauri webview has no alert → show inline
-              setInstallErr(String(e));
-            } finally {
-              setInstalling(false);
-            }
-          }}
-        >
-          {installing ? "Installing…" : `Install the ${KIND_LABEL[kind]} driver`}
-        </Button>
+      {load.state === "loading" ? (
+        "Loading…"
+      ) : (
+        <ErrorText
+          error={load.msg}
+          look="line"
+          actions={
+            missing && (
+              <Button
+                size="sm"
+                disabled={installing}
+                onClick={async () => {
+                  setInstalling(true);
+                  try {
+                    await api.installDriver(kind);
+                    onRetry?.();
+                  } catch (e) {
+                    // The Tauri webview has no alert → show inline
+                    setInstallErr(String(e));
+                  } finally {
+                    setInstalling(false);
+                  }
+                }}
+              >
+                {installing ? "Installing…" : `Install the ${KIND_LABEL[kind]} driver`}
+              </Button>
+            )
+          }
+        />
       )}
-      {installErr && <Notice tone="danger">{installErr}</Notice>}
+      {installErr && <ErrorText error={installErr} />}
       {load.state === "error" && (
         <TlsFix
           conn={conn}

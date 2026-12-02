@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { ColumnDef, ConnectionView, ddl, ForeignKeyDef, IndexDef, NewObject, TableDef } from "../lib/api";
 import { ask, notice } from "../lib/dialogs";
-import { Button, Checkbox, ComboBox, Field, Hint, IconButton, Modal, Notice, SectionTitle, Select, Table, Tabs, Td, Text, TextArea, TextInput, Th } from "../ui";
+import { Button, Checkbox, ComboBox, Field, Hint, IconButton, Modal, SectionTitle, Select, Table, Tabs, Td, Text, TextArea, TextInput, Th } from "../ui";
 import { SqlBlock } from "./SqlBlock";
+import { ErrorText } from "./ErrorText";
 
 /** Suggestions for the type field (any other type can be typed) */
 const TYPES: Record<string, string[]> = {
@@ -59,7 +60,7 @@ export function TableDesigner({ target, conn, schema, table, onDone, onOpenConso
   const preview = usePreview(def, (d) => (d ? ddl.table(target, before, d) : Promise.resolve([])));
   const types = TYPES[conn.kind] ?? TYPES.postgres;
 
-  if (!def) return <Modal title={`Modify Table: ${schema}.${table}`} size="xl" className="designer" fixed onClose={onClose}>{err ? <Notice tone="danger">{err}</Notice> : <Text tone="muted">Reading the table…</Text>}</Modal>;
+  if (!def) return <Modal title={`Modify Table: ${schema}.${table}`} size="xl" className="designer" fixed onClose={onClose}>{err ? <ErrorText error={err} /> : <Text tone="muted">Reading the table…</Text>}</Modal>;
   const set = (patch: Partial<TableDef>) => setDef({ ...def, ...patch });
   const setCol = (i: number, patch: Partial<ColumnDef>) => {
     const old = def.columns[i];
@@ -276,7 +277,7 @@ export function TableDesigner({ target, conn, schema, table, onDone, onOpenConso
       </div>
       <SectionTitle>SQL</SectionTitle>
       {preview.err ? <Hint>{preview.err}</Hint> : <SqlBlock className="designer-sql" sql={preview.sql.length ? preview.sql.map((s) => `${s};`).join("\n\n") : "-- no changes"} kind={conn.kind} />}
-      {err && <Notice tone="danger">{err}</Notice>}
+      {err && <ErrorText error={err} />}
     </Modal>
   );
 }
@@ -349,7 +350,7 @@ export function NewObjectDialog({ kind, target, conn, schema, onDone, onOpenCons
       )}
       <SectionTitle>SQL</SectionTitle>
       {preview.err ? <Hint>{preview.err}</Hint> : <SqlBlock sql={preview.sql.map((s) => `${s};`).join("\n\n")} kind={conn.kind} />}
-      {err && <Notice tone="danger">{err}</Notice>}
+      {err && <ErrorText error={err} />}
     </Modal>
   );
 }
