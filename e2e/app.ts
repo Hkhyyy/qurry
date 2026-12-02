@@ -1,4 +1,4 @@
-import { test as base, expect, type Page } from "@playwright/test";
+import { test as base, expect, type Locator, type Page } from "@playwright/test";
 
 /** Every spec runs the app as on macOS (the shipped platform): ⌘⌥⌃⇧ labels and ⌘ shortcuts on any OS */
 export const test = base.extend({
@@ -129,4 +129,10 @@ export async function spyCancels(page: Page) {
     w.__TAURI_INTERNALS__.invoke = (cmd: string, args: any) => (cmd === "cancel_query" && w.__cancels++, orig(cmd, args));
   });
   return () => page.evaluate(() => (window as any).__cancels as number);
+}
+
+/** Error Details (#240): opens the Details… popover of the error line `err` (`.ui-err`) and returns it */
+export async function errorDetails(page: Page, err: Locator) {
+  await err.getByRole("button", { name: "Details…" }).click();
+  return page.getByRole("region", { name: "Error Details" });
 }

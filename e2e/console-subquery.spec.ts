@@ -1,4 +1,4 @@
-import { dialog, editor, expect, openApp, openConsole, resultTabs, test, typeSql, work } from "./app";
+import { dialog, editor, errorDetails, expect, openApp, openConsole, resultTabs, test, typeSql, work } from "./app";
 import type { Page } from "@playwright/test";
 
 // Run a subquery (⌘↩ inside one offers it after the whole statement, DataGrip) and the server's error marked in the editor.
@@ -106,7 +106,12 @@ test("a failed statement after the first: the error is marked at the server's po
   await expect(page.locator(".monaco-hover:visible")).toContainText("Fix the statement and run it again");
   // The mark is the spot: the hover leaves out the position Output has
   await expect(page.locator(".monaco-hover:visible")).not.toContainText("(position");
-  await expect(work(page).locator(".output-log")).toContainText(`does not exist (position ${at + 1})`);
+  // Output: the error's one line; the position is in its Details (#240)
+  const err = work(page).locator(".output-log .ui-err").last();
+  await expect(err.locator(".ui-err-text")).toHaveText('ERROR: relation "no_such_table" does not exist');
+  await expect(await errorDetails(page, err)).toContainText(`Position: ${at + 1}`);
+  await page.keyboard.press("Escape");
+  await editor(page).locator("textarea").focus();
   // An edit clears it; Output keeps the error
   await caretTo(page, 3, 1);
   await page.keyboard.type(" ");

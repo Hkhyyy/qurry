@@ -19,6 +19,12 @@ pub(super) fn grid_key(app: &mut App, k: KeyEvent) {
         return app.run_action(a);
     }
     let Some(k) = plain(k) else { return };
+    // i: the Details of the error the pane shows (#240)
+    if k.code == KeyCode::Char('i')
+        && let Some((e, sql)) = app.shown_error()
+    {
+        return app.error_details(&e, sql.as_deref());
+    }
     let Some(t) = app.tabs.get_mut(app.active) else {
         app.focus = Focus::Tree;
         return;

@@ -1192,6 +1192,7 @@ async fn all_scenes() -> Vec<Value> {
     scenes.push(temporary_scene().await);
     search_scenes(&mut scenes).await;
     export::export_scenes(&mut scenes).await;
+    error_scenes(&mut scenes).await;
     scenes
 }
 
@@ -1297,6 +1298,47 @@ async fn reconnect_scenes(scenes: &mut Vec<Value>) {
 }
 
 /// `qurry-tui --read-only postgres://…`: the temporary source at the top of the explorer, its mark before the long URL name
+/// Errors (#240): one line where they happen, i for Error Details (the GUI's Details… popover)
+async fn error_scenes(scenes: &mut Vec<Value>) {
+    use qurry_shared::error_text::{with_fields, ServerFields};
+    let mut h = Harness::new().await;
+    explorer(&mut h).await;
+    let drop = with_fields(
+        "error returned from database: cannot drop table users because other objects depend on it",
+        &ServerFields { code: Some("2BP01".into()), severity: Some("ERROR".into()), detail: Some("constraint orders_user_id_fkey on table orders depends on table users".into()), hint: Some("Use DROP ... CASCADE to drop the dependent objects too.".into()), ..Default::default() },
+    );
+    let id = h.console_with("-- clean up the test tables\ndrop table users;", 1, 17);
+    if let Some(crate::app::TabKind::Console(c)) = h.app.tabs.iter_mut().find(|t| t.id == id).map(|t| &mut t.kind) {
+        for (e, l) in [(false, "> select count(*) from orders".to_string()), (false, "1 row(s) retrieved in 4 ms".into()), (false, "> drop table users".into()), (true, drop.clone())] {
+            c.log(e, l);
+        }
+    }
+    (h.app.focus, h.app.status) = (crate::app::Focus::Grid, drop.clone());
+    scenes.push(app_scene(&mut h, "Errors: Output", "A failed statement in Output: one line, the server's message with its SQLSTATE in brackets as DataGrip writes it; i (Output focused) opens its Details. The status line says the line only", 120, 22));
+    h.key("i");
+    scenes.push(app_scene(&mut h, "Errors: Error Details", "i: Error Details, the whole text: the server's message with DETAIL and HINT (and WHERE, the position, the statement when there are); y copies it, Esc closes", 120, 22));
+    h.app.themes.theme = Some("light".into());
+    scenes.push(app_scene(&mut h, "Errors: Error Details (light)", "Theme Light: the same", 120, 22));
+    h.app.themes.theme = None;
+    h.key("Esc");
+    h.app.close_tab_now(h.app.active);
+    // The explorer: a load's error under its node, its first sentence only
+    h.app.tree.children.insert("prod|shop".into(), vec![crate::tree::Node::info("prod|shop", "prod", format!("⚠ {}", qurry_shared::errors::needs_tls_pg()))]);
+    h.app.tree.sel = 2;
+    (h.app.focus, h.app.status) = (crate::app::Focus::Tree, String::new());
+    scenes.push(app_scene(&mut h, "Errors: explorer", "A load that failed (here: no TLS): Qurry's first sentence under the node, cut at the explorer's edge; i on it opens the rest", 120, 22));
+    // The data source form: a failed test's line with ⌃d (i types into a field), the form's way on under it
+    let mut lan: ConnectionConfig = conn("lan", "LAN dev", "#28406e", false);
+    lan.host = "10.0.0.12".into();
+    h.app.conn_form(Some(lan));
+    if let Some(Popup::ConnForm(f)) = h.app.popup.as_mut() {
+        f.message = Some((false, format!("✕ {}\n(error communicating with database: TLS required)", qurry_shared::errors::needs_tls_pg())));
+        f.hint = Some("On a trusted network, Space turns on \"Allow unencrypted\" (selected), then ⌃t tests again.".into());
+    }
+    scenes.push(app_scene(&mut h, "Errors: data source form", "Test Connection failed: its line with ⌃d for the Details, then how to go on (Allow unencrypted); the form keeps its size", 120, 36));
+    h.app.popup = None;
+}
+
 async fn temporary_scene() -> Value {
     let mut h = Harness::new().await;
     explorer(&mut h).await;

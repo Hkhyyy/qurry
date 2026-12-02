@@ -840,15 +840,13 @@ impl Grid {
             .border_style(if focused { Style::default().fg(Color::Cyan) } else { Style::default().fg(Color::DarkGray) });
         let mut inner = block.inner(area);
         f.render_widget(block, area);
-        // Why no more rows came, in the grid so it stays in sight (the status line is overwritten by the next message): wrapped on
-        // its last lines, up to half of them, so the reason and how to run it again show at usual widths
+        // Why no more rows came, in the grid so it stays in sight (the status line is overwritten by the next message): one line on
+        // its last row, the rest behind i (Error Details, #240)
         if let Some(e) = &self.more_error
             && inner.height > 3
         {
-            let lines = ratatui::text::Text::styled(format!("✗ {e}"), Style::default().fg(crate::kit::DANGER)).lines;
-            let h = crate::kit::wrapped_height(&lines, inner.width).clamp(1, inner.height / 2);
-            inner.height -= h;
-            f.render_widget(ratatui::widgets::Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }), Rect { y: inner.y + inner.height, height: h, ..inner });
+            inner.height -= 1;
+            f.render_widget(ratatui::widgets::Paragraph::new(crate::kit::error_line(e, Some("i"), &[], inner.width)), Rect { y: inner.y + inner.height, height: 1, ..inner });
         }
         if inner.height < 2 || self.visible_cols() == 0 {
             return;

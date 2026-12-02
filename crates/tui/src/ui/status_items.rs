@@ -148,7 +148,8 @@ pub(super) fn draw_status(f: &mut Frame, app: &mut App, area: Rect) {
     let progress = busy.is_some() || !app.jobs.is_empty() || retry;
     let status = match busy {
         Some(b) => b,
-        None if app.jobs.is_empty() => disp(&app.status),
+        // An error's one line only (#240): its Details are where it happened
+        None if app.jobs.is_empty() => disp(&qurry_shared::error_text::status_text(&app.status)),
         None => app.jobs.iter().map(|(_, label, j)| job_line(label, j.progress())).collect::<Vec<_>>().join("  ·  "),
     };
     // Status text claims up to half the screen width first (so error·result messages aren't cut); only a third when an item of the

@@ -59,7 +59,8 @@ The light and high-contrast themes give the same names other values.
 | `SearchField` | ⌕ + input (+ loading ◌). `bare` = larger, without a border, like a popover header |
 | `HighlightInput` | One-line input whose text is drawn in SQL colors (`spans`: UTF-16 ranges with keyword · function · number · string · comment, from `shared().highlight`). The input's own text is transparent and a colored copy is drawn over it in the same font and padding, following its scroll: caret, selection and keys stay the input's (the table tab's WHERE / ORDER BY) |
 | `Tabs` · `SectionTitle` · `KeyHints` | Switch sections (`size` sm) / a small title inside a list or window / "↩ Open · ⇥ Next tab" |
-| `Notice` · `EmptyState` | One block of info · warning · error / when there is nothing |
+| `Notice` · `EmptyState` | One block of info · warning / when there is nothing (an error is an `ErrorLine`) |
+| `ErrorLine` | Every error where it happened (#240): one line — the server's message with its SQLSTATE in brackets (`[42P01] ERROR: …`, MySQL `[42S02][1146] …`) or Qurry's first sentence, … when narrow — then Details… (a popover with the whole text and Copy; ⎋ closes it) and the actions that go on (Run again, Retry …), never hidden in Details. `look`: bar (under or above a grid) · line (a log, a tree) · block (a dialog, a toast). The parts come from `qurry_shared::error_text` (screens use `components/ErrorText` with the error as it came); the status bar shows the line only |
 | `ListItem` | One list row: [lead (check)] [color strip] [icon] title description ……… right, a second line (`subtitle`), `selected` · `dim` · `mono` |
 | `TreeRow` | One tree row: indent ▸ [lead] icon name [badge] description ……… right |
 | `DetailRow` | Code + a value on the right (row count · pid · version), value `tone`, a `note` under the code (why it asks) |
@@ -91,7 +92,7 @@ The same names and colors as the GUI. Screen code doesn't use `Color::Rgb(…)` 
 | Level | Pieces |
 |---|---|
 | Atoms (`atoms.rs`) | Color tokens `ACCENT` `DIM` `SEL` `SEL_BLUR` `SURFACE` `POPUP_BG` `OK` `WARN` `DANGER` `NUMBER` `C_DB` … · `selected(focused)` · `key` · `muted` · `icon` · `swatch` · `badge` · `fit_spans` (exactly the width, handles a double-width character at the edge) · `clear` |
-| Molecules (`molecules.rs`) | `Row` (indent · ▸ · lead pieces · name · description · right · color · selection → `line()` / `fit(skip, width)`) · `key_row` · `field_row` · `key_hint` · `key_hints` · `section` |
+| Molecules (`molecules.rs`) | `Row` (indent · ▸ · lead pieces · name · description · right · color · selection → `line()` / `fit(skip, width)`) · `key_row` · `field_row` · `key_hint` · `key_hints` · `section` · `error_line` (an error's one line cut with … so its keys fit, `i details` first when Details say more; the GUI's ErrorLine) |
 | Organisms (`organisms.rs`) | `panel(title, focused)` · `centered` · `popup` · `popup_danger` · `confirm_lines` (row count colors: 0 dim · 1–99 WARN · 100+ DANGER) · `wrapped_height` (height including wrapped lines) |
 
 After changing a TUI screen, redraw the Storybook scenes with `pnpm tui-snapshots` and commit them with it (`crates/tui/src/kit_snapshots.rs`).

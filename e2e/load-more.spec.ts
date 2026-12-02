@@ -1,8 +1,8 @@
 import type { Page } from "@playwright/test";
-import { expect, openApp, openConsole, resultTabs, runAll, test, treeItem, typeSql, work } from "./app";
+import { errorDetails, expect, openApp, openConsole, resultTabs, runAll, test, treeItem, typeSql, work } from "./app";
 
-// Loading more rows fails (#157: the core asks to run the query again after a reconnect): the whole reason sits below the grid
-// with Run again, which runs it again and gives the keys back to the grid
+// Loading more rows fails (#157: the core asks to run the query again after a reconnect): one line below the grid with its Details
+// and Run again, which runs it again and gives the keys back to the grid (#240)
 const ERR =
   "The data source reconnected since this result was read (settings saved, disconnected, idle or connection lost), and the console's old session had a setting a new connection doesn't (it ran SET). Run the query again to load more rows.";
 
@@ -13,14 +13,18 @@ const scrollToEnd = (page: Page) => grid(page).evaluate((el) => (el.scrollTop = 
 const notice = (page: Page) => work(page).locator(".grid-more-error-row");
 const pos = (page: Page) => page.locator(".statusbar .ui-status-item").filter({ hasText: /^Row / });
 
-/** The reason in full (not cut), below the scrolling rows and covering none */
+/** The reason's line (not cut), below the scrolling rows and covering none, and the whole reason in its Details (#240) */
 async function reasonBelowTheGrid(page: Page) {
-  await expect(notice(page).locator(".grid-more-error")).toHaveText(`Couldn't load more rows: ${ERR}`);
-  const text = notice(page).locator(".grid-more-error");
+  await expect(notice(page).locator(".ui-err-text")).toHaveText("Couldn't load more rows");
+  const text = notice(page).locator(".ui-err-text");
   expect(await text.evaluate((el) => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight + 1)).toBe(true);
   const rows = (await grid(page).boundingBox())!;
   const box = (await notice(page).boundingBox())!;
   expect(box.y).toBeGreaterThanOrEqual(rows.y + rows.height - 1);
+  const details = await errorDetails(page, notice(page));
+  await expect(details).toContainText(ERR);
+  await page.keyboard.press("Escape");
+  await expect(details).toHaveCount(0);
 }
 
 /** Run again: the reason goes, and the grid has the keys right away */
@@ -108,7 +112,9 @@ test("an earlier result that can't load more says why at once, and its + doesn't
   await typeSql(page, "select * from users;\ncommit;");
   await runAll(page);
   await resultTabs(page).nth(1).click();
-  await expect(notice(page).locator(".grid-more-error")).toHaveText(`Couldn't load more rows: ${why}`);
+  await expect(notice(page).locator(".ui-err-text")).toHaveText("Couldn't load more rows");
+  await expect(await errorDetails(page, notice(page))).toContainText(why);
+  await page.keyboard.press("Escape");
   await expect(work(page).locator(".tb-info").first()).toHaveText("500+ rows");
   await expect(work(page).locator(".ui-rowcount-more")).toHaveCount(0);
   await scrollToEnd(page);

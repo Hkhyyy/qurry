@@ -90,7 +90,7 @@ impl App {
                 let pk = cols.iter().filter(|c| c.is_pk).map(|c| c.name.clone()).collect::<Vec<_>>();
                 let names: Vec<(String, String)> = cols.iter().map(|c| (c.name.clone(), c.data_type.clone())).collect();
                 let loaded = (!cols.is_empty()).then(|| super::status_items::loaded(cols));
-                let r = r.map_err(err);
+                let r = r.map_err(app_err);
                 (pk, (names, loaded), r)
             },
             move |a, (pk, (cols, loaded), r), seen| {
@@ -256,7 +256,7 @@ impl App {
         let Some((schema, table)) = tt.ddl_of.clone().filter(|_| tt.has_structure()) else { return };
         tt.structure = None;
         let st = self.state.clone();
-        self.spawn(async move { st.table_structure(target, schema, table).await.map_err(err) }, move |a, r| {
+        self.spawn(async move { st.table_structure(target, schema, table).await.map_err(app_err) }, move |a, r| {
             if let Some(TabKind::Text(tt)) = a.tab_mut(id).map(|t| &mut t.kind) {
                 tt.structure = Some(r);
             }
@@ -473,7 +473,7 @@ impl App {
                 let r = match fake {
                     // Tests: the stand-in database gets the statements, in order
                     Some(f) => stmts.iter().try_fold(0, |n, s| f(s).map(|r| n + r.rows_affected)).map(|rows| qurry_core::app::BatchResult { rows, warning: None }),
-                    None => st.submit_edits(target.clone(), tab.clone(), stmts).await.map_err(err),
+                    None => st.submit_edits(target.clone(), tab.clone(), stmts).await.map_err(app_err),
                 };
                 // Pending now, or ended by the failure (a deadlock, a lost connection)
                 let in_tx = match &tab {

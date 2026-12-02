@@ -2,7 +2,8 @@ import { useEffect, useMemo, useState } from "react";
 import { api, type ExportOptions, type ExportPrefs, type ExportPreview, type ExportRows } from "../lib/api";
 import { dirOf, scopedRows, withExt, type GridRows, type RowsScope } from "../lib/exportRows";
 import { formatOf, FORMATS, type DataFormat } from "../lib/transfer";
-import { Button, Checkbox, CodeBlock, confirm, FormGrid, FormSection, Modal, Named, Notice, RadioGroup, Select, Table, Td, Text, TextInput, Th } from "../ui";
+import { Button, Checkbox, CodeBlock, confirm, FormGrid, FormSection, Modal, Named, RadioGroup, Select, Table, Td, Text, TextInput, Th } from "../ui";
+import { ErrorText } from "./ErrorText";
 
 /** What to export: the source (its query, name, table for SQL INSERT) and, from a grid, its loaded rows and selection */
 export interface ExportReq {
@@ -314,7 +315,7 @@ export function ExportDialog({ req, onExport, onClose }: { req: ExportReq; onExp
         <Text as="div" size="sm" strong className="export-head">
           Preview
         </Text>
-        {err ? <Notice tone="danger">{err}</Notice> : <Preview preview={preview} />}
+        {err ? <ErrorText error={err} /> : <Preview preview={preview} />}
       </div>
     </Modal>
   );

@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api, isReleaseUrl, openExternal, UpdateInfo } from "../lib/api";
-import { Button, Hint, Modal, Notice, Spacer, Text } from "../ui";
+import { Button, Hint, Modal, Spacer, Text } from "../ui";
+import { ErrorText } from "./ErrorText";
 
 /** New version notice: release notes + Update & Restart (downloads, replaces and restarts in the app). If that fails, download from the release page */
 /** beforeInstall: what to do before restarting (save the workspace, ask about uncommitted changes). false cancels */
@@ -69,7 +70,7 @@ export function UpdateDialog({ info, onClose, beforeInstall }: { info: UpdateInf
         )}
       </div>
       {progress && <Hint>{progress}</Hint>}
-      {error && <Notice tone="danger">{error}</Notice>}
+      {error && <ErrorText error={error} />}
     </Modal>
   );
 }

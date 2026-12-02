@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 import { ask, askText } from "../lib/dialogs";
 import { ConnectionView, DataDiff, defaultDbOf, meta, migrate, Migration, SchemaChange, targetId } from "../lib/api";
-import { Button, Checkbox, List, ListItem, Named, Notice, Row, Select, Spacer, Table, Tabs, Td, Text, Th } from "../ui";
+import { Button, Checkbox, List, ListItem, Named, Row, Select, Spacer, Table, Tabs, Td, Text, Th } from "../ui";
 import { SqlBlock } from "./SqlBlock";
+import { ErrorText } from "./ErrorText";
 
 /** Compare·migration target: Data Source · DB · schema (· table) */
 interface End {
@@ -132,7 +133,7 @@ export function MigrateView(p: { conns: ConnectionView[]; initialConnId: string;
       />
       {tab !== "files" && <EndPicker label="Source" conns={p.conns} value={src} onChange={setSrc} table={tab === "data"} />}
       <EndPicker label={tab === "files" ? "Database" : "Target"} conns={p.conns} value={dst} onChange={setDst} table={tab === "data"} noSchema={tab === "files"} />
-      {err && <Notice tone="danger">{err}</Notice>}
+      {err && <ErrorText error={err} />}
 
       {tab === "schema" && (
         <>

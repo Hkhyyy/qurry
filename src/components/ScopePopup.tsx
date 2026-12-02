@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { ConnectionView, isSystemDb, meta, Scope, SCOPE_ALL, SCOPE_DEFAULT, SchemaInfo, targetId } from "../lib/api";
 import { toggleScoped } from "../lib/scopeToggle";
-import { Badge, Checkbox, Hint, IconButton, Notice, Spacer, Text, Toolbar, TreeRow } from "../ui";
+import { Badge, Checkbox, Hint, IconButton, Spacer, Text, Toolbar, TreeRow } from "../ui";
+import { ErrorText } from "./ErrorText";
 
 /**
  * DataGrip's schema selection popup (opens when clicking the "N of M" badge on a Data Source / DB node).
@@ -148,7 +149,7 @@ export function ScopePopup({ conn, dbs, defaultDb, focusDb, x, y, onApply, onClo
               {isOpen && (
                 <>
                   {sch === "loading" && <TreeRow depth={1} leaf label={<Text tone="muted">Loading…</Text>} />}
-                  {typeof sch === "string" && sch !== "loading" && <Notice tone="danger">{sch}</Notice>}
+                  {typeof sch === "string" && sch !== "loading" && <ErrorText error={sch} />}
                   {Array.isArray(sch) && (
                     <>
                       <TreeRow depth={1} leaf leading={<Checkbox checked={cur.includes(SCOPE_ALL)} onChange={() => toggleSch(db, SCOPE_ALL)} />} label="All schemas" />

@@ -6,6 +6,7 @@ import { forwardRef, HTMLAttributes, InputHTMLAttributes, KeyboardEvent, MouseEv
 import { createPortal } from "react-dom";
 import { Avatar, Badge, Button, hlNodes, HlSpan, IconButton, Kbd, Radio, Swatch, Text, TextInput } from "./atoms";
 import { cx } from "./cx";
+import { ErrorLine } from "./errorLine";
 import { Chevron, IcInfo, IcStop } from "./icons";
 import { placePopup } from "./popup";
 
@@ -361,7 +362,7 @@ export function TlsOptIn({ host, production, inDialog, onAllow }: { host: string
         {busy ? "Allowing…" : "Allow unencrypted for this data source"}
       </Button>
       <span className="ui-tls-optin-detail">The password will be sent unencrypted to {host}. Use only on a network you trust.</span>
-      {err && <Notice tone="danger">{err}</Notice>}
+      {err && <ErrorLine view={{ summary: err, fields: [], details: err }} />}
     </div>
   );
 }

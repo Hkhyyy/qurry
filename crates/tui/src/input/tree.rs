@@ -6,6 +6,12 @@ pub(super) fn tree_key(app: &mut App, k: KeyEvent) {
         return app.run_action(a);
     }
     let Some(k) = plain(k) else { return };
+    // i on a load's error: its Details (#240)
+    if k.code == KeyCode::Char('i')
+        && let Some(e) = app.tree.selected().filter(|n| n.kind == crate::tree::NodeKind::Info).and_then(|n| n.label.strip_prefix("⚠ ").map(str::to_string))
+    {
+        return app.error_details(&e, None);
+    }
     let n = app.tree.visible().len();
     // Typing a speed search
     if !app.tree.filter.is_empty() || k.code == KeyCode::Char('/') {

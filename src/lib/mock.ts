@@ -27,7 +27,7 @@ const conns = [
 ];
 // The core's NEEDS_TLS for PostgreSQL (qurry_shared::errors::needs_tls_pg); the GUI recognises it through wasm tlsOptIn
 const NEEDS_TLS =
-  'This server didn\'t set up an encrypted (TLS) connection, so Qurry didn\'t send the password. If it\'s an old server and the network is trusted, turn on "Allow unencrypted connection" for this data source (GUI: Options tab · TUI: data source form, "Allow unencrypted").\n(error communicating with database: TLS required)';
+  'The server didn\'t set up TLS, so Qurry didn\'t send the password. If it\'s an old server and the network is trusted, turn on "Allow unencrypted connection" for this data source (GUI: Options tab · TUI: data source form, "Allow unencrypted").\n(error communicating with database: TLS required)';
 // The core's error for a missing Session Manager plugin (ssm::explain): one of the longest, and what to do comes last
 const SSM_NO_PLUGIN =
   "The AWS Session Manager plugin is not installed. Install it (macOS: brew install --cask session-manager-plugin; others: https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html), then try again.";

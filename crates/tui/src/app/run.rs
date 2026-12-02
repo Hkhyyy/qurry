@@ -39,7 +39,7 @@ fn editor_at(at: Option<usize>, sql: &str, lines: &[String], from: (usize, usize
 pub(super) async fn console_query(st: &AppState, fake: Option<FakeDb>, target: &str, q: String, limit: Option<usize>, session: &str) -> Result<QueryResult, String> {
     match fake {
         Some(f) => f(&q),
-        None => st.run_query(target.into(), q, limit, Some(session.into())).await.map_err(err),
+        None => st.run_query(target.into(), q, limit, Some(session.into())).await.map_err(app_err),
     }
 }
 
@@ -672,7 +672,7 @@ impl App {
         let fake = self.fake_more;
         #[cfg(not(test))]
         let fake: Option<FakeDb> = None;
-        self.spawn(async move { match fake { Some(f) => f(&result.map(|r| r.to_string()).unwrap_or_default()), None => st.fetch_more(session, result, Some(500)).await.map_err(err) } }, move |a, r| {
+        self.spawn(async move { match fake { Some(f) => f(&result.map(|r| r.to_string()).unwrap_or_default()), None => st.fetch_more(session, result, Some(500)).await.map_err(app_err) } }, move |a, r| {
             let Some(t) = a.tab_mut(id) else { return };
             let g = match &mut t.kind {
                 // The result tab asked for, shown or not
@@ -757,7 +757,7 @@ impl App {
             Action::Commit | Action::Rollback => {
                 let commit = what == Action::Commit;
                 self.spawn(
-                    async move { if commit { st.commit_tx(session).await } else { st.rollback_tx(session).await }.map_err(err) },
+                    async move { if commit { st.commit_tx(session).await } else { st.rollback_tx(session).await }.map_err(app_err) },
                     move |a, r| match r {
                         Ok(warning) => {
                             let done = if commit { "Committed" } else { "Rolled back" };

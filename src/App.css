@@ -133,7 +133,6 @@ a { color: var(--c-548af7); cursor: pointer; }
 .main { flex: 1; min-height: 0; }
 .statusbar { height: 24px; display: flex; align-items: center; gap: 2px; padding: 0 12px 0 4px; background: var(--panel); border-top: 1px solid var(--border); color: var(--muted); font-size: 12px; }
 /* A reconnect toast's reason (ReconnectToasts): the core's message as it is, lines kept */
-.reconnect-reason { white-space: pre-wrap; }
 .resize-h { width: 1px; background: var(--border); }
 .resize-v { height: 1px; background: var(--border); }
 .resize-h:hover, .resize-h[data-separator="active"], .resize-h[data-separator="focus"] { background: var(--accent); width: 2px; }
@@ -245,8 +244,6 @@ button.small { padding: 1px 8px; font-size: 12px; font-weight: 400; }
 .grid-toolbar .muted { margin-left: 8px; }
 .grid-loading { position: sticky; left: 0; bottom: 0; padding: 4px 12px; color: var(--muted); background: var(--panel); font-size: 12px; }
 /* A failed load-more below the rows (it covers none), the whole reason beside Run again */
-.grid-more-error-row { flex: none; display: flex; align-items: center; gap: 8px; margin: 4px; }
-.grid-more-error { flex: 1; min-width: 0; overflow-wrap: anywhere; user-select: text; }
 .sql-preview { max-height: 360px; }
 input:disabled, select:disabled { opacity: .45; }
 .ssh-badge { flex: none; font-size: 9px; font-weight: 700; padding: 0 4px; border-radius: 3px; border: 1px solid var(--c-8a8d93); color: var(--c-c9ccd1); }
@@ -413,7 +410,11 @@ pre.grid-overlay { text-align: left; background: var(--bg); }
 .ol.sql { color: var(--c-a9b7c6); }
 .ol.info { color: var(--c-5fb865); }
 .ol.warn { color: var(--ui-warn); }
-.ol.error { color: var(--danger); }
+.ol.error { display: flex; align-items: baseline; gap: 0.6em; color: var(--danger); white-space: normal; }
+.ol.error .ts { flex: none; }
+.ol.error .ui-err { flex: 1; }
+/* The error line keeps the log's font and size */
+.ol .ui-err { font-size: inherit; }
 .plan-view { position: absolute; inset: 0; display: flex; }
 .plan-view .plan-table { flex: 1; overflow: auto; min-width: 0; }
 .plan-summary { padding: 6px 10px; font-size: 12px; color: var(--c-e5c07b, #e5c07b); border-bottom: 1px solid var(--border); }
@@ -646,8 +647,6 @@ pre.grid-overlay { text-align: left; background: var(--bg); }
 /* A load's place while its result isn't there (#220): Loading… with ■, or the failure with Retry (the grid's) */
 .rd-load { display: flex; align-items: center; justify-content: center; gap: 6px; padding: 16px; }
 .rd-term-out .rd-load { justify-content: flex-start; padding: 0 0 2px; }
-.rd-load-error { flex: none; display: flex; align-items: center; gap: 8px; margin: 4px; }
-.rd-load-why { flex: 1; min-width: 0; overflow-wrap: anywhere; user-select: text; }
 .rd-pattern { flex: 1; min-width: 120px; font-family: 'JetBrains Mono', Menlo, monospace; }
 /* The filter and its ⓘ take the toolbar's spare width together */
 .ui-named:has(> .rd-pattern) { flex: 1; }

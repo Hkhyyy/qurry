@@ -6,7 +6,8 @@ import { fuzzyScore } from "../lib/fuzzy";
 import { useSharedReady } from "../lib/shared";
 import { objectIcon } from "../ui/icons";
 import { bindable, cmd, eventSpec, hit } from "../lib/shortcuts";
-import { InfoTip, Kbd, KeyHints, List, ListGroup, ListItem, Notice, Overlay, Popover, Row, SearchField, Select, Spacer, Tabs } from "../ui";
+import { InfoTip, Kbd, KeyHints, List, ListGroup, ListItem, Overlay, Popover, Row, SearchField, Select, Spacer, Tabs } from "../ui";
+import { ErrorText } from "./ErrorText";
 
 /** First key of a command, for the key hints */
 const sk = (id: string) => cmd(id).shortcut;
@@ -382,9 +383,7 @@ export function SearchEverywhere(p: Props) {
             );
           })}
           {errors.map((er) => (
-            <Notice key={er} tone="danger">
-              {er}
-            </Notice>
+            <ErrorText key={er} error={er} />
           ))}
         </List>
       </Popover>

@@ -7,6 +7,7 @@ import { Button, cx, Named, normalizeHex, Notice, Select, Text, TextInput } from
 import { sameImages, type ThemeImages } from "../../lib/themeImages";
 import { ThemeImagesSection } from "./ThemeImages";
 import { ThemePreview } from "./ThemePreview";
+import { ErrorText } from "../../components/ErrorText";
 
 // Settings › Appearance › Theme › Edit Colors…: a custom theme made from any theme (a built-in one, or a custom one to change).
 // Basic colors first, the rest behind "Advanced colors"; each color has a picker and its hex. The whole window draws the colors being
@@ -287,7 +288,7 @@ export function ThemeEditor({ start, onBack, onDirty, commit }: { start: string;
             </div>
             {/* Its own line, kept (an empty one too) so a message doesn't move the color list; it is never cut */}
             <div className="theme-editor-msg" role="status">
-              {msg && <Notice tone={msg.tone}>{msg.text}</Notice>}
+              {msg && (msg.tone === "danger" ? <ErrorText error={msg.text} /> : <Notice tone={msg.tone}>{msg.text}</Notice>)}
             </div>
           </div>
         </div>

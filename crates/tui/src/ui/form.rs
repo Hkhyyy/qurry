@@ -25,7 +25,7 @@ fn empty_field_note(label: &str, ssh_auth: &str) -> Option<&'static str> {
 const FORM_MESSAGE_ROWS: u16 = 3;
 
 /// The data source form's message: the running test with its elapsed time and how to cancel it, or the last result
-fn conn_form_message(form: &crate::app::ConnForm) -> Vec<Line<'static>> {
+fn conn_form_message(form: &crate::app::ConnForm, width: u16) -> Vec<Line<'static>> {
     let (ok, m) = match (&form.testing, &form.message) {
         (Some((started, _)), _) => (true, format!("Testing… {}s · ⌃t / Esc cancel", started.elapsed().as_secs())),
         (None, Some((ok, m))) => (*ok, disp(m)),
@@ -35,8 +35,13 @@ fn conn_form_message(form: &crate::app::ConnForm) -> Vec<Line<'static>> {
             return hint.map(|h| vec![Line::styled(h, Style::default().fg(WARN))]).unwrap_or_default();
         }
     };
-    // One row per line of it (a TLS error is followed by its hint)
-    m.lines().map(|l| Line::styled(l.to_string(), Style::default().fg(if ok { OK } else { DANGER }))).collect()
+    if ok {
+        return m.lines().map(|l| Line::styled(l.to_string(), Style::default().fg(OK))).collect();
+    }
+    // A failure: its one line with ⌃d for the Details (#240), then the form's own way on
+    let mut lines = vec![error_line(m.trim_start_matches("✕ "), Some(&disp("⌃d")), &[], width)];
+    lines.extend(form.hint.iter().map(|h| Line::styled(disp(h), Style::default().fg(WARN))));
+    lines
 }
 
 /// Data Source form. Only the chosen Tunnel's fields show. The size stays the same whatever the Tunnel and the message (a test
@@ -81,7 +86,7 @@ pub(super) fn draw_conn_form(f: &mut Frame, area: Rect, form: &crate::app::ConnF
             Line::from(spans)
         })
         .collect();
-    let msg = conn_form_message(form);
+    let msg = conn_form_message(form, w);
     let t = if form.edit.is_some() { " Data Source Properties " } else { " New Data Source " };
     let block = panel(t, true);
     let inner = block.inner(r);
@@ -180,7 +185,8 @@ mod tests {
         assert!(s.lines().any(|l| l.contains("SSH secret") && l.contains("(ssh-agent)")), "{s}");
     }
 
-    /// A long test message at the minimum size: the key hints and the focused field stay, the message ends in ⋯
+    /// A long test message at the minimum size: the key hints and the focused field stay, the message is one line (#240) with ⌃d
+    /// for the rest
     #[tokio::test]
     async fn conn_form_keeps_its_hints_under_a_long_message() {
         let mut h = crate::testkit::Harness::new().await;
@@ -189,8 +195,13 @@ mod tests {
         f.message = Some((false, "Connection failed: could not connect to server: Connection refused. Is the server running on host db.example.com and accepting TCP/IP connections on port 5432?".into()));
         let (w, ht) = MIN_SIZE;
         let s = h.screen(w, ht);
-        assert!(s.contains("Esc cancel") && s.contains("Name ▏") && s.contains("Connection failed") && s.contains('⋯'), "{s}");
+        assert!(s.contains("Esc cancel") && s.contains("Name ▏") && s.contains("✗ Connection failed") && s.contains("⌃d details"), "{s}");
         let s = h.screen(80, 24);
-        assert!(s.contains("Esc cancel") && s.contains("port 5432?") && !s.contains('⋯'), "{s}");
+        assert!(s.contains("Esc cancel") && s.contains("✗ Connection failed: could not connect to server") && s.contains("⌃d details") && !s.contains("port 5432?"), "{s}");
+        // ⌃d: the whole text, and Esc goes back to the form
+        h.key("Ctrl+d");
+        assert!(h.screen(80, 24).contains("port 5432?") && matches!(&h.app.popup, Some(Popup::Note { title, .. }) if title == crate::app::ERROR_DETAILS));
+        h.key("Esc");
+        assert!(matches!(h.app.popup, Some(Popup::ConnForm(_))));
     }
 }

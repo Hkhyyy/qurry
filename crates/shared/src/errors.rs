@@ -1,10 +1,10 @@
 //! Error texts the GUI recognises (through WASM) to offer a way out, kept next to the check so the two can't drift apart
 
 /// When the server dropped the connection while TLS was required (the cause isn't known for sure)
-pub const DROPPED_TLS: &str = "The server closed the connection while setting up encryption — it may be an old MySQL without TLS 1.2 (then, on a network you trust, turn on \"Allow unencrypted connection\" for this data source: GUI: Options tab · TUI: data source form, \"Allow unencrypted\"), or check the host, port and any proxy in between.";
+pub const DROPPED_TLS: &str = "The server closed the connection while setting up encryption. It may be an old MySQL without TLS 1.2 (then, on a network you trust, turn on \"Allow unencrypted connection\" for this data source: GUI: Options tab · TUI: data source form, \"Allow unencrypted\"), or check the host, port and any proxy in between.";
 
 /// When not falling back to plaintext on a server without TLS
-pub const NEEDS_TLS: &str = "This server didn't set up an encrypted (TLS) connection, so Qurry didn't send the password. If it's an old server without TLS 1.2 and the network is trusted, turn on \"Allow unencrypted connection\" for this data source (GUI: Options tab · TUI: data source form, \"Allow unencrypted\").";
+pub const NEEDS_TLS: &str = "The server didn't set up TLS, so Qurry didn't send the password. If it's an old server without TLS 1.2 and the network is trusted, turn on \"Allow unencrypted connection\" for this data source (GUI: Options tab · TUI: data source form, \"Allow unencrypted\").";
 
 /// NEEDS_TLS for PostgreSQL (TLS 1.2 is a MySQL 5.7 matter)
 pub fn needs_tls_pg() -> String {
@@ -239,6 +239,7 @@ pub fn with_position(msg: &str, pos: usize) -> String {
 
 /// `msg` without the position [`with_position`] added: for where the error is shown next to its mark (the mark is the spot)
 pub fn without_position(msg: &str) -> &str {
+    let msg = crate::error_text::plain(msg);
     let t = msg.trim_end();
     t.strip_suffix(')').and_then(|r| r.rfind(" (position ").filter(|&i| r[i + 11..].parse::<usize>().is_ok()).map(|i| &t[..i])).unwrap_or(msg)
 }
@@ -247,7 +248,8 @@ pub fn without_position(msg: &str) -> &str {
 /// ([`with_position`]), MySQL's "near '…' at line N" (the quoted text is the rest of the statement from the spot, cut short after
 /// 80 characters; `near ''` is its end). None when the error doesn't say (the console then marks the whole statement)
 pub fn error_position(msg: &str, sql: &str) -> Option<usize> {
-    let msg = msg.trim_end();
+    // Without the fields the core adds for the apps (error_text::with_fields)
+    let msg = crate::error_text::plain(msg).trim_end();
     if let Some(rest) = msg.strip_suffix(')')
         && let Some(i) = rest.rfind(" (position ")
         && let Ok(n) = rest[i + 11..].parse::<usize>()
@@ -335,6 +337,10 @@ mod tests {
         assert_eq!(error_position(&with_position("syntax error at or near \"t\"", 16), sql), Some(sql.find(" t").unwrap() + 1));
         assert_eq!(error_position(&with_position("x", 1), sql), Some(0));
         assert_eq!(error_position(&with_position("x", 99), sql), None);
+        // With the fields the core adds for the apps (#240)
+        let f = crate::error_text::ServerFields { code: Some("42601".into()), ..Default::default() };
+        assert_eq!(error_position(&crate::error_text::with_fields(&with_position("x", 1), &f), sql), Some(0));
+        assert_eq!(without_position(&crate::error_text::with_fields(&with_position("x", 1), &f)), "x");
         // MySQL: the line, then the quoted rest of the statement on it
         let sql = "select a,\n  b fro t\nwhere x";
         let my = |near: &str, line| format!("1064 (42000): You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '{near}' at line {line}");

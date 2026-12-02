@@ -663,6 +663,8 @@ pub struct ConnForm {
     pub fields: Vec<Field>,
     pub sel: usize,
     pub message: Option<(bool, String)>,
+    /// Under a failed test's line: the form's own way on (⌃y, Allow unencrypted), always shown (#240: the error itself is one line)
+    pub hint: Option<String>,
     /// The Test Connection running now: when it started, and how to cancel it (dropping it stops its SSH / SSM tunnel)
     pub testing: Option<(std::time::Instant, tokio::task::AbortHandle)>,
 }
@@ -1097,6 +1099,14 @@ pub fn fuzzy(q: &str, text: &str) -> Option<i64> {
 pub(crate) fn err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
 }
+
+/// An error where it is shown (#240): its text with the database's fields (SQLSTATE, DETAIL, HINT …) for its Details
+pub(crate) fn app_err(e: qurry_core::error::AppError) -> String {
+    e.app_text()
+}
+
+/// The Error Details popup's title (App::error_details)
+pub const ERROR_DETAILS: &str = "Error Details";
 
 fn color_of(c: &ConnectionView) -> Option<String> {
     c.config.color.clone()

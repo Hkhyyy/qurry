@@ -16,9 +16,31 @@ pub enum AppError {
     Quoted { text: String, log: String },
 }
 
+/// The GUI gets [`AppError::app_text`]
 impl Serialize for AppError {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&self.to_string())
+        s.serialize_str(&self.app_text())
+    }
+}
+
+impl AppError {
+    /// The text the apps show (#240): the error's words, then the database's own fields (SQLSTATE, MySQL's error number, DETAIL,
+    /// HINT, WHERE) for the error's Details (qurry_shared::error_text). MCP and the logs keep `Display`, without them
+    pub fn app_text(&self) -> String {
+        qurry_shared::error_text::with_fields(&self.to_string(), &self.server_fields())
+    }
+
+    fn server_fields(&self) -> qurry_shared::error_text::ServerFields {
+        use qurry_shared::error_text::ServerFields;
+        let AppError::Db(sqlx::Error::Database(d)) = self else { return ServerFields::default() };
+        let own = |s: Option<&str>| s.map(str::to_string);
+        if let Some(p) = d.try_downcast_ref::<sqlx::postgres::PgDatabaseError>() {
+            return ServerFields { code: Some(p.code().to_string()), severity: Some(format!("{:?}", p.severity()).to_uppercase()), detail: own(p.detail()), hint: own(p.hint()), where_: own(p.r#where()), ..Default::default() };
+        }
+        if let Some(m) = d.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>() {
+            return ServerFields { code: own(m.code()), number: Some(m.number().to_string()), ..Default::default() };
+        }
+        ServerFields { code: d.code().map(|c| c.to_string()), ..Default::default() }
     }
 }
 
@@ -52,4 +74,38 @@ pub fn in_statement(e: AppError, st: &str) -> AppError {
         Some(d) => format!("{e}\n{d}\n→ {st}"),
         None => format!("{e}\n→ {st}"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::store::DbKind;
+
+    /// What the apps get of a server error (#240): PostgreSQL's SQLSTATE, severity and HINT, MySQL's SQLSTATE and number, after the
+    /// same text MCP and the logs keep
+    async fn app_text_of(kind: DbKind, sql: &str) -> Option<(String, String)> {
+        let crate::testenv::Server { mut cfg, password } = crate::testenv::server(kind)?;
+        cfg.id = "e".into();
+        let st = crate::open_state(Some(std::env::temp_dir().join(format!("qurry-error-{}", uuid::Uuid::new_v4())))).unwrap();
+        st.save_connection(cfg, password, None).await.unwrap();
+        let e = st.run_query("e".into(), sql.into(), Some(10), None).await.unwrap_err();
+        Some((e.to_string(), e.app_text()))
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn pg_app_text_has_the_fields() {
+        let Some((plain, app)) = app_text_of(DbKind::Postgres, "select lower(42)").await else { return };
+        assert_eq!(qurry_shared::error_text::plain(&app), plain);
+        let v = qurry_shared::error_text::error_view(&app, None);
+        assert_eq!(v.summary, "[42883] ERROR: function lower(integer) does not exist");
+        assert!(v.fields.iter().any(|(k, x)| k == "Hint" && x.contains("explicit type casts")) && v.fields.iter().any(|(k, x)| k == "Position" && x == "8"), "{v:?}");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn mysql_app_text_has_the_codes() {
+        let Some((plain, app)) = app_text_of(DbKind::Mysql, "select * from no_such_table_240").await else { return };
+        assert_eq!(qurry_shared::error_text::plain(&app), plain);
+        assert!(qurry_shared::error_text::error_view(&app, None).summary.starts_with("[42S02][1146] Table '"), "{app}");
+    }
 }

@@ -21,7 +21,7 @@ import { draftAt, toggleJsonLayout, type PanelDraft } from "../lib/valuePanel";
 import { ResultChart } from "./ResultChart";
 import { SqlBlock } from "./SqlBlock";
 import { ValuePanel } from "./ValuePanel";
-import { Button, CellEditor, CheckListPopover, FixSql, GridCell, GridHead, GridHeaderCell, GridHeaderRow, GridRow, IconButton, JsonText, Modal, Notice, RowCount, RowNumberCell, SearchField, Spacer, Text, ToolButton, Toolbar, ToolbarSep } from "../ui";
+import { Button, CellEditor, CheckListPopover, FixSql, GridCell, GridHead, GridHeaderCell, GridHeaderRow, GridRow, IconButton, JsonText, Modal, RowCount, RowNumberCell, SearchField, Spacer, Text, ToolButton, Toolbar, ToolbarSep } from "../ui";
 import {
   IcChart, IcClock, IcExport, IcGear, IcMinus, IcPlus, IcPreview, IcReload, IcRevert, IcSearch, IcStop, IcSubmit, IcTranspose, IcView,
 } from "../ui/icons";
@@ -35,6 +35,7 @@ import { useGridStatus } from "../features/grid/useGridStatus";
 import { useGridWidths } from "../features/grid/useGridWidths";
 import { useSortOrder } from "../features/grid/useSortOrder";
 import { useValuePanel } from "../features/grid/useValuePanel";
+import { ErrorText } from "./ErrorText";
 
 const ROW_H = 24;
 const HEADER_H = 26;
@@ -804,13 +805,16 @@ export function ResultGrid(p: Props) {
           </>
         )}
       </Group>
-      {/* A failed load-more, below the rows (covering none), in full: why no more rows came (the status bar says it too), and
-          running the statement again starts over */}
+      {/* A failed load-more, below the rows (covering none): why no more rows came in one line, the rest in Details, and Run
+          again, which runs the statement again and starts over */}
       {!loadingMore && result.moreError && (
-        <Notice tone="danger" className="grid-more-error-row">
-          <span className="grid-more-error">{result.moreError}</span>
-          <Button size="sm" onClick={runAgain} disabled={p.running}>Run again</Button>
-        </Notice>
+        <ErrorText
+          error={result.moreError}
+          statement={p.query ?? undefined}
+          look="bar"
+          className="grid-more-error-row"
+          actions={<Button size="sm" onClick={runAgain} disabled={p.running}>Run again</Button>}
+        />
       )}
 
       {menu && <ContextMenu menu={menu} onClose={() => setMenu(null)} />}
@@ -855,7 +859,7 @@ export function ResultGrid(p: Props) {
           }
         >
           <SqlBlock className="sql-preview" sql={preview.sql.join("\n")} kind={D.quoting} />
-          {submitErr && <Notice tone="danger">{submitErr}</Notice>}
+          {submitErr && <ErrorText error={submitErr} />}
           {fix && <FixSql {...fix} />}
         </Modal>
       )}

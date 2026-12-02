@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { FtsHit, FtsRequest } from "../lib/api";
-import { Button, Checkbox, EmptyState, FormGrid, IconButton, Modal, Notice, Select, Spacer, Table, Td, Text, TextInput, Th } from "../ui";
+import { Button, Checkbox, EmptyState, FormGrid, IconButton, Modal, Select, Spacer, Table, Td, Text, TextInput, Th } from "../ui";
+import { ErrorText } from "./ErrorText";
 
 export interface FtsScope {
   connId: string;
@@ -137,7 +138,7 @@ export function FindPanel({ runs, active, onActive, onClose, onCloseRun, onPin, 
       <div className="find-body">
         {!run && <EmptyState>No search results. Use Full-text Search (⌥⇧⌘F).</EmptyState>}
         {run?.running && <EmptyState>Searching {run.scope.connName} · {run.scope.db}…</EmptyState>}
-        {run?.error && <Notice tone="danger">{run.error}</Notice>}
+        {run?.error && <ErrorText error={run.error} />}
         {run && !run.running && !run.error && (
           <>
             <div className="find-summary">

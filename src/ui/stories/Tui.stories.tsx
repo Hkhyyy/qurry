@@ -167,3 +167,9 @@ export const ExportExcelLight = { ...by("Export form: Excel (light)"), name: "Ex
 export const ExportSql = { ...by("Export form: SQL INSERT"), name: "Export · SQL INSERT" };
 export const ExportJson = { ...by("Export form: JSON"), name: "Export · JSON" };
 export const ExportClipboard = { ...by("Export form: TSV selection to clipboard"), name: "Export · TSV selection to the clipboard" };
+// #240: an error is one line where it happens; i opens Error Details (the GUI's Details… popover)
+export const ErrorsOutput = { ...by("Errors: Output"), name: "Screen · Errors: Output (one line, i details)" };
+export const ErrorsDetails = { ...by("Errors: Error Details"), name: "Screen · Errors: Error Details (i)" };
+export const ErrorsDetailsLight = { ...by("Errors: Error Details (light)"), name: "Light · Errors: Error Details (i)" };
+export const ErrorsExplorer = { ...by("Errors: explorer"), name: "Screen · Errors: explorer" };
+export const ErrorsForm = { ...by("Errors: data source form"), name: "Screen · Errors: data source form (⌃d)" };

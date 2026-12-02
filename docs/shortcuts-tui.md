@@ -222,6 +222,7 @@ The per-screen keys in the tables after the commands stay fixed: they move, open
 | `F5` | Refresh (the run key refreshes in the explorer) |
 | `y  ⌘c` | Copy reference: schema.name, as the GUI's Copy Reference (OSC 52 clipboard; marked nodes: one per line) |
 | `PgUp / PgDn · Home / End` | Page · first / last node |
+| `i` | On a load's error (⚠): Error Details, the whole text (y copies it, Esc closes) |
 | `Tab / Esc` | Go to the open tab (Esc clears the marks first) |
 
 ## Query console
@@ -261,6 +262,7 @@ The per-screen keys in the tables after the commands stay fixed: they move, open
 | `y  ⌘c` | Copy cell value (a selected range or marked rows: as TSV, pastes into spreadsheets as cells) |
 | `⌘v` | Paste into cells from the selected one (TSV or CSV fills several, an empty field is NULL; extra lines add rows; table data) |
 | `…  (dim, at a value's end)` | Cut at ⌃k › Grid Long Values… (PostgreSQL, MySQL): v, Enter and y read the whole value by the primary key |
+| `i` | Error Details of the error the pane shows (a failed load-more or query, the last error in Output, a report's or a Redis load's): the server's DETAIL, HINT and position and the statement; y copies it, Esc closes |
 | `Esc` | Back (query results: to the editor) |
 
 ## DDL / routine view
@@ -312,6 +314,7 @@ The per-screen keys in the tables after the commands stay fixed: they move, open
 | `Space / ← →` | Toggle on/off · change choice (Type, Color, SSL mode, Redis mode…) |
 | `⌃t` | Test connection |
 | `⌃y` | Trust the SSH server's host key (after ⌃t showed its fingerprint) |
+| `⌃d` | A failed test's Error Details: the whole text (y copies it, Esc goes back to the form) |
 | `Enter / ⌃s` | Save |
 | `Esc` | Cancel |
 

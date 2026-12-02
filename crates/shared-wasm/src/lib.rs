@@ -100,6 +100,19 @@ pub fn tls_opt_in(msg: &str) -> bool {
     qurry_shared::errors::tls_opt_in(msg)
 }
 
+/// An error as the apps show it (#240, qurry_shared::error_text): { summary, head, explanation, server, fields, statement, details }
+/// (details: the text Details shows and Copy copies, the TUI's)
+#[wasm_bindgen(js_name = errorView)]
+pub fn error_view(text: &str, statement: Option<String>) -> Result<JsValue, JsError> {
+    to(&qurry_shared::error_text::error_view(text, statement.as_deref()))
+}
+
+/// What the status bar shows of a message: an error's summary (qurry_shared::error_text::status_text, the TUI's)
+#[wasm_bindgen(js_name = statusText)]
+pub fn status_text(text: &str) -> String {
+    qurry_shared::error_text::status_text(text)
+}
+
 /// The data source form's hint for a local Host with AWS SSM (the instance itself), or undefined (the TUI's words)
 #[wasm_bindgen(js_name = ssmLocalHost)]
 pub fn ssm_local_host(host: &str) -> Option<String> {

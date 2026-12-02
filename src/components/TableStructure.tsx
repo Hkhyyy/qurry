@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { meta, type ForeignKeyMeta, type TableStructure } from "../lib/api";
 import { constraintLabel, fkSide, noneNote } from "../lib/structure";
-import { Button, Hint, Notice, Row, SectionTitle, Table, Td, Text, Th } from "../ui";
+import { Button, Hint, SectionTitle, Table, Td, Text, Th } from "../ui";
 import { KeyIcon } from "../ui/icons";
+import { ErrorText } from "./ErrorText";
 
 /** DDL tab → Structure: a read-only view of a table in sections (DataGrip's object editor, without the editing).
  *  Kept mounted while hidden: it loads when first visible and keeps what it loaded (Retry reloads) */
@@ -30,16 +31,18 @@ export function TableStructureView({ target, schema, table, visible, onShowSql }
   if (state.err)
     return (
       <div className="ddl-structure" style={style}>
-        <Notice tone="danger" className="ddl-structure-error">
-          <div role="alert">
-            Couldn't load the structure of {schema}.{table}: {state.err}
-            <Row gap={3} style={{ marginTop: 8 }}>
+        <ErrorText
+          className="ddl-structure-error"
+          error={`Couldn't load the structure of ${schema}.${table}: ${state.err}`}
+          actions={
+            <>
               <Button size="sm" onClick={load}>Retry</Button>
-              <Button size="sm" onClick={onShowSql}>Show SQL</Button>
-              <Text tone="muted">The SQL view still has the full DDL.</Text>
-            </Row>
-          </div>
-        </Notice>
+              <Button size="sm" title="The SQL view still has the full DDL" onClick={onShowSql}>
+                Show SQL
+              </Button>
+            </>
+          }
+        />
       </div>
     );
   const s = state.s;

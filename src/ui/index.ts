@@ -9,5 +9,6 @@ export * from "./atoms";
 export * from "./molecules";
 export * from "./organisms";
 export * from "./grid";
+export * from "./errorLine";
 export { cx } from "./cx";
 export { listKey } from "./popup";

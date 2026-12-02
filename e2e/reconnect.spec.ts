@@ -1,4 +1,4 @@
-import { expect, openApp, test, treeItem } from "./app";
+import { errorDetails, expect, openApp, test, treeItem } from "./app";
 import type { Page } from "@playwright/test";
 
 // #135: a table tab opens at once and loads inside it; while its source reconnects, the status bar's running indicator and a toast
@@ -45,7 +45,10 @@ test("a failed reconnect keeps the reason and Retry; Retry loads the table", asy
   await expect(toast(page)).toContainText(WAITING);
   await expect(toast(page)).toHaveAttribute("role", "alert");
   await expect(toast(page)).toContainText("Couldn't reconnect [DEV] shop_app through SSH");
-  await expect(toast(page)).toContainText(reason);
+  // The reason's first sentence; what to do is in its Details (#240)
+  await expect(toast(page).locator(".ui-err-text")).toHaveText(reason.split(". Check")[0]);
+  await expect(await errorDetails(page, toast(page).locator(".ui-err"))).toContainText("Check the SSH server, then run it again.");
+  await page.keyboard.press("Escape");
   await expect(page.locator(".statusbar")).toContainText(`Couldn't reconnect [DEV] shop_app through SSH: ${reason}`);
   await expect(tableBody(page).getByText("Loading…", { exact: true })).toHaveCount(0);
 
@@ -63,7 +66,7 @@ test("an explorer list waiting on a reconnect shows only Loading… in the tree;
   await expect(page.locator(".ws-explorer.on .tree-status")).toHaveText("Loading…");
   await expect(toast(page)).toContainText(WAITING);
   await toast(page).getByRole("button", { name: "Cancel" }).click();
-  await expect(page.locator(".ws-explorer.on .tree-status")).toHaveText("Cancelled while reconnecting [DEV] shop_app through SSH.");
+  await expect(page.locator(".ws-explorer.on .tree-status .ui-err-text")).toHaveText("Cancelled while reconnecting [DEV] shop_app through SSH");
 });
 
 const stop = (page: Page) => page.locator(".work-layer:visible").getByTitle(/^Cancel/);
