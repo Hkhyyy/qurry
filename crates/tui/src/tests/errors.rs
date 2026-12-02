@@ -65,8 +65,11 @@ async fn a_failed_load_more_is_one_line_and_its_details_have_the_statement() {
     // The reason in the line (#240 review), cut with … at 80 columns; at 160 what to do follows it, dimmer
     let s = h.screen(80, 24);
     assert!(s.lines().any(|l| l.contains("✗ Couldn't load more rows: the data") && l.contains("…  i details")), "{s}");
-    let s = h.screen(160, 24);
+    let s = h.screen(200, 24);
     assert!(s.contains("✗ Couldn't load more rows: the data source reconnected and it was read in a transaction. Run the query again to load more rows.  i details"), "{s}");
+    // Narrower, what to do gives way first
+    let s = h.screen(160, 24);
+    assert!(s.contains("it was read in a transaction. Run the query aga…  i details"), "{s}");
     h.key("i");
     let text = details(&h).expect("Error Details");
     assert!(text.starts_with("Couldn't load more rows: the data source reconnected and it was read in a transaction.\n\nRun the query again") && text.ends_with("Statement:\nselect id from t"), "{text}");

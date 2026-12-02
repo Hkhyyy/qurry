@@ -19,7 +19,7 @@ async fn production_confirm_waits_under_a_notice() {
     let i = h.app.tab_index(id).unwrap();
     h.app.activate(i);
     h.key("F5");
-    h.app.notice("Commit outcome unknown".into(), "connection lost while committing".into());
+    h.app.notice("Commit outcome unknown".into(), "the commit's outcome is unknown: the connection was lost while committing".into());
     for _ in 0..100 {
         h.settle().await;
         if matches!(&h.app.popup, Some(Popup::Note { .. })) {
@@ -98,7 +98,7 @@ async fn production_confirm_takes_enter_only_after_a_pause() {
 #[tokio::test]
 async fn a_second_enter_on_a_notice_doesnt_answer_the_confirm_under_it() {
     let mut h = Harness::new().await;
-    h.app.notice("Commit outcome unknown".into(), "connection lost while committing".into());
+    h.app.notice("Commit outcome unknown".into(), "the commit's outcome is unknown: the connection was lost while committing".into());
     h.app.open_after_notices(production_confirm());
     // Even long after it was queued
     let Some(Popup::Note { back, .. }) = &mut h.app.popup else { panic!("notice gone") };
