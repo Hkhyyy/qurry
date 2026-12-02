@@ -6,6 +6,7 @@ pub mod audit;
 pub mod automap;
 pub mod chart;
 pub mod complete;
+pub mod error_text;
 pub mod errors;
 pub mod exec;
 pub mod explain;
