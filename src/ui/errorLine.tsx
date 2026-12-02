@@ -115,7 +115,7 @@ export function ErrorLine({ view, actions, look = "block", open: initial, classN
       </div>
       {open &&
         createPortal(
-          <div ref={pop} id={id} role="dialog" aria-label="Error Details" className="ui-menu ui-err-pop" style={at ?? { left: 0, top: 0, visibility: "hidden" }}>
+          <div ref={pop} id={id} role="region" aria-label="Error Details" className="ui-menu ui-err-pop" style={at ?? { left: 0, top: 0, visibility: "hidden" }}>
             <div className="ui-err-pop-head">
               <span className="ui-err-pop-title">Error Details</span>
               <CopyButton text={view.details} />

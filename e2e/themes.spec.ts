@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
 import TABLE from "../crates/shared/src/themes.json" with { type: "json" };
-import { dialog, expect, openApp, openConsole, openInTheme, test, typeSql, work } from "./app";
+import { dialog, errorDetails, expect, openApp, openConsole, openInTheme, test, typeSql, work } from "./app";
 
 // Themes (#103): the seven built-in ones, custom themes made in Settings › Appearance › Theme › Edit Colors…, Sync with OS with a dark
 // and a light theme of the user's choice, Quick Switch Theme. The pick and the custom themes live in settings.json, shared with the TUI
@@ -190,7 +190,7 @@ test("Save as new theme under a name another theme has is refused with why; a fr
   await openInTheme(page, "custom-1", [{ id: "custom-1", name: "Night shift", base: "dracula", colors: { bg: "#1d1e26" } }]);
   await settings(page);
   await dialog(page).getByRole("button", { name: "Edit Colors…" }).click();
-  const message = dialog(page).locator(".theme-editor-actions .ui-notice");
+  const message = dialog(page).locator(".theme-editor-actions .ui-notice, .theme-editor-actions .ui-err-text");
   for (const name of ["Night shift", "night shift ", "Dark"]) {
     await dialog(page).getByRole("textbox", { name: "Theme name" }).fill(name);
     await dialog(page).getByRole("button", { name: "Save as new theme" }).click();
@@ -212,7 +212,7 @@ test("Import… / Export… a theme file: checked strictly, loaded into the edit
   await openApp(page);
   await settings(page);
   await dialog(page).getByRole("button", { name: "Edit Colors…" }).click();
-  const message = dialog(page).locator(".theme-editor-actions .ui-notice");
+  const message = dialog(page).locator(".theme-editor-actions .ui-notice, .theme-editor-actions .ui-err-text");
   // Refused, with why: a bad hex, an unknown color, a file too large
   for (const [file, why] of [
     ['{"qurryTheme": 1, "name": "A", "base": "dark", "colors": {"bg": "red"}}', /"bg" is "red": colors are written #rrggbb/],
@@ -221,7 +221,13 @@ test("Import… / Export… a theme file: checked strictly, loaded into the edit
   ] as const) {
     await page.evaluate((f) => ((window as any).__mockThemeFile = f), file);
     await dialog(page).getByRole("button", { name: "Import…" }).click();
-    await expect(message).toHaveText(why);
+    // One line; a why too long for it is in its Details (#240)
+    await expect(message).toHaveText(/^Not imported/);
+    const err = dialog(page).locator(".theme-editor-actions .ui-err");
+    if (await err.getByRole("button", { name: "Details…" }).count()) {
+      await expect(await errorDetails(page, err)).toContainText(why);
+      await page.keyboard.press("Escape");
+    } else await expect(message).toHaveText(why);
   }
   await page.evaluate(() => ((window as any).__mockThemeFile = JSON.stringify({ qurryTheme: 1, name: "Paper", base: "solarized-light", colors: { text: "#3D4F55" } })));
   await dialog(page).getByRole("button", { name: "Import…" }).click();

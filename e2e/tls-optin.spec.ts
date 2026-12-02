@@ -55,7 +55,7 @@ test("dialog: a failed Test Connection ticks the form's Allow unencrypted checkb
   await page.keyboard.press("Meta+;");
   await expect(dialog(page)).toBeVisible();
   await dialog(page).getByRole("button", { name: "Test Connection" }).click();
-  await expect(dialog(page).locator(".ui-notice")).toContainText("didn't set up TLS");
+  await expect(dialog(page).locator(".ui-err")).toContainText("didn't set up TLS");
   await expect(dialog(page).locator(".ui-tls-optin-detail")).toHaveText(DETAIL);
   await dialog(page).getByRole("button", { name: ALLOW }).click();
   await expect(dialog(page).locator(".ui-notice")).toContainText("✓ PostgreSQL");
@@ -70,6 +70,9 @@ test("tree: keyboard only — Tab to the button, Enter allows it, and the keys s
   const tree = lanTree(page);
   await expect(tree.getByRole("button", { name: ALLOW })).toBeVisible();
   // WebKit (Safari, the macOS WebView) moves to buttons with ⌥⇥ unless “Press Tab to highlight each item” is on
+  // The error line's Details… first (#240), then the way on
+  await page.keyboard.press(browserName === "webkit" ? "Alt+Tab" : "Tab");
+  await expect(tree.getByRole("button", { name: "Details…" })).toBeFocused();
   await page.keyboard.press(browserName === "webkit" ? "Alt+Tab" : "Tab");
   await expect(tree.getByRole("button", { name: ALLOW })).toBeFocused();
   // Letters on the button aren't the tree's speed search

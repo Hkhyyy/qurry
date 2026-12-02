@@ -64,7 +64,7 @@ function Looks() {
 const openDetails = async ({ canvasElement }: { canvasElement: HTMLElement }) => {
   const c = within(canvasElement);
   await userEvent.click((await c.findAllByRole("button", { name: "Details…" }))[0]);
-  await waitFor(() => expect(within(canvasElement.ownerDocument.body).getByRole("dialog", { name: "Error Details" })).toBeTruthy());
+  await waitFor(() => expect(within(canvasElement.ownerDocument.body).getByRole("region", { name: "Error Details" })).toBeTruthy());
 };
 export const ErrorLooks: S = { name: "Error line — every look (dark)", ...themed("dark"), render: () => <Looks /> };
 export const ErrorLooksLight: S = { name: "Error line — every look (light)", ...themed("light"), render: () => <Looks /> };

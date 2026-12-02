@@ -58,7 +58,7 @@ test("Data Source Properties: every tab, and a long Test Connection error, keep 
   await dialog(page).getByRole("combobox", { name: "Tunnel" }).selectOption("ssm");
   await dialog(page).getByRole("textbox", { name: "Instance id" }).fill("i-0000000000000dead");
   await dialog(page).getByRole("button", { name: "Test Connection" }).click();
-  await expect(dialog(page).locator(".ui-notice.tone-danger")).toContainText("then try again.");
+  await expect(dialog(page).locator(".ui-err")).toContainText("The AWS Session Manager plugin is not installed");
   await fits(page);
   await scrolls(page);
 });
@@ -71,7 +71,7 @@ test("a dialog moved to the bottom edge stays inside when its content grows", as
   await dialog(page).getByRole("combobox", { name: "Tunnel" }).selectOption("ssm");
   await dialog(page).getByRole("textbox", { name: "Instance id" }).fill("i-0000000000000dead");
   await dialog(page).getByRole("button", { name: "Test Connection" }).click();
-  await expect(dialog(page).locator(".ui-notice.tone-danger")).toBeVisible();
+  await expect(dialog(page).locator(".ui-err")).toBeVisible();
   await fits(page);
   await page.keyboard.press("Escape");
   await expect(dialog(page)).toHaveCount(0);

@@ -303,7 +303,7 @@ test("a reconnect shows the toast and the status bar for the scan, an edit and t
   await expect(work(page).locator(".rd-term-out").getByRole("status")).toHaveText(/^Running…/);
   await expect(toast(page)).toContainText(waiting);
   await expect(toast(page)).toContainText("Couldn't reconnect [Redis] cache through SSH");
-  await expect(toast(page)).toContainText(reason);
+  await expect(toast(page).locator(".ui-err-text")).toHaveText(reason.split(". Check")[0]);
   await expect(work(page).locator(".rd-term-out pre.err")).toHaveText(`(error) Couldn't reconnect [Redis] cache through SSH: ${reason}`);
   await expect(work(page).locator(".rd-term-out").getByRole("status")).toHaveCount(0);
   await mock(page, { __mockReconnect: null });
