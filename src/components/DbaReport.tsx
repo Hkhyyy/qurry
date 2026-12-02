@@ -5,6 +5,7 @@ import { ResultGrid } from "./ResultGrid";
 import { sharedOr } from "../lib/shared";
 import { Button, Named, Notice, Select, Toolbar } from "../ui";
 import { ErrorText } from "./ErrorText";
+import { statusText } from "../lib/errorText";
 
 const empty: QueryResult = { columns: [], rows: [], rowsAffected: 0, truncated: false, elapsedMs: 0, hasResultSet: true };
 /** Reports that reload on their own (views of current state) */
@@ -155,7 +156,7 @@ export function DbaReport(p: {
             ))}
           </Select>
         </Named>
-        <Select className="dba-db" value={p.database} onFocus={loadDbs} onMouseDown={loadDbs} onChange={(e) => p.onDatabase(e.target.value)} disabled={p.fixedDb} title={p.fixedDb ? "This data source has one database" : dbsError ?? "Database the report runs on"}>
+        <Select className="dba-db" value={p.database} onFocus={loadDbs} onMouseDown={loadDbs} onChange={(e) => p.onDatabase(e.target.value)} disabled={p.fixedDb} title={p.fixedDb ? "This data source has one database" : dbsError ? statusText(dbsError) : "Database the report runs on"}>
           {currentFirst(p.database, dbs).map((d) => (
             <option key={d} value={d} title={d}>{d || "(all schemas)"}</option>
           ))}
@@ -170,11 +171,11 @@ export function DbaReport(p: {
         )}
       </Toolbar>
       {/* Not an option: a native select is as wide as its longest option */}
-      {dbsError && <Notice tone="warn" className="dba-dbs-error">{dbsError}</Notice>}
+      {dbsError && <ErrorText error={dbsError} className="dba-dbs-error" />}
       {info?.actions.length ? <div className="dba-hint muted">Right-click a row: {info.actions.map((a) => a.label).join(" · ")}</div> : null}
       {error && result && (
         <Notice tone="warn" className="dba-stale">
-          Refresh failed, showing data from {loadedAt}: {error}
+          Refresh failed, showing data from {loadedAt}: {statusText(error)}
         </Notice>
       )}
       {error && !result ? (

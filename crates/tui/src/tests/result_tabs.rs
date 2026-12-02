@@ -355,7 +355,7 @@ async fn a_parameterised_statements_tab_follows_it_through_edits() {
 /// statement that ended its cursor says why) shows why at once on its grid's last lines, keeps its `+` and offers no count key
 #[tokio::test]
 async fn an_earlier_result_loads_its_own_rows_or_says_why_it_cant() {
-    const WHY: &str = "Its cursor ended when the next statement ran (COMMIT), and it was read in a transaction in which something had changed, which another connection doesn't see. Run it again on its own to load more rows.";
+    const WHY: &str = "it was read in a transaction that changed data. Run it again on its own to load more rows. Its cursor ended when the next statement ran (COMMIT). Another connection doesn't see that transaction's changes.";
     fn db(q: &str) -> Result<QueryResult, String> {
         let mut r = fake("select 1")?;
         let id = match q.trim_end_matches(';') {

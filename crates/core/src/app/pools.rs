@@ -62,13 +62,14 @@ pub(super) struct Kept {
 
 /// Why a result whose session was closed isn't reopened on a new one (AppState::fetch_more): None if it may be (refusal)
 pub(super) fn reopen_refused(k: &Kept, now: &ConnectionConfig, manual: bool) -> Option<String> {
-    use session::RECONNECTED;
+    use session::{RECONNECTED, RECONNECTED_WHY};
+    // The reason and what to do first (the error's one line), then why a data source reconnects
     Some(match refusal(k, now, manual)? {
-        Refusal::Statement(why) => format!("{RECONNECTED}, and {why}. Run it again yourself to load more rows."),
-        Refusal::Tx => format!("{RECONNECTED}, and it was read in a transaction (Manual mode or BEGIN) that ended with the old connection, so the next rows might not line up. Run the query again to load more rows."),
-        Refusal::Other(why) => format!("{RECONNECTED}, and {why}. Run the query again to load more rows."),
+        Refusal::Statement(reason, why) => format!("{RECONNECTED} and {reason}. Run it again yourself to load more rows. {why} {RECONNECTED_WHY}"),
+        Refusal::Tx => format!("{RECONNECTED} and it was read in a transaction. Run the query again to load more rows. The transaction (Manual mode or BEGIN) ended with the old connection, so the next rows might not line up. {RECONNECTED_WHY}"),
+        Refusal::Other(reason, why) => format!("{RECONNECTED} and {reason}. Run the query again to load more rows. {why} {RECONNECTED_WHY}"),
         // The new session has none of it: running it again there loads all its rows
-        Refusal::Session(kind) => format!("{RECONNECTED}, and the console's old session had a setting a new connection doesn't (it ran {kind}). Run the query again to load more rows."),
+        Refusal::Session(kind) => format!("{RECONNECTED} and the old session had a setting (it ran {kind}). Run the query again to load more rows. A new connection doesn't have it. {RECONNECTED_WHY}"),
     })
 }
 

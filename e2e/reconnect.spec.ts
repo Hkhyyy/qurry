@@ -46,7 +46,7 @@ test("a failed reconnect keeps the reason and Retry; Retry loads the table", asy
   await expect(toast(page)).toHaveAttribute("role", "alert");
   await expect(toast(page)).toContainText("Couldn't reconnect [DEV] shop_app through SSH");
   // The reason's first sentence; what to do is in its Details (#240)
-  await expect(toast(page).locator(".ui-err-text")).toHaveText(reason.split(". Check")[0]);
+  await expect(toast(page).locator(".ui-err-text")).toHaveText(reason);
   await expect(await errorDetails(page, toast(page).locator(".ui-err"))).toContainText("Check the SSH server, then run it again.");
   await page.keyboard.press("Escape");
   await expect(page.locator(".statusbar")).toContainText(`Couldn't reconnect [DEV] shop_app through SSH: ${reason}`);

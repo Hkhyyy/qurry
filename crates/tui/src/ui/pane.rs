@@ -233,7 +233,7 @@ pub(super) fn draw_pane(f: &mut Frame, app: &mut App, idx: usize, body: Rect, fo
                 (Some(g), Some(e)) => {
                     let [msg, rest] = Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).areas(grid);
                     let age = d.loaded.map(|t| format!(" from {} s ago", t.elapsed().as_secs())).unwrap_or_default();
-                    let text = format!(" Refresh failed, showing data{age}: {} (i: details)", qurry_shared::error_text::error_view(e, None).summary);
+                    let text = format!(" Refresh failed, showing data{age}: {} (i: details)", qurry_shared::error_text::one_line(&qurry_shared::error_text::error_view(e, None)));
                     f.render_widget(Paragraph::new(text).style(Style::default().fg(WARN)).wrap(Wrap { trim: false }), msg);
                     g.render(f, rest, title, focus == Focus::Grid, color, &align);
                     area = rest;

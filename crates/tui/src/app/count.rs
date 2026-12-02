@@ -155,11 +155,11 @@ mod tests {
     async fn a_failed_count_says_why_and_the_key_stays() {
         let mut h = Harness::new().await;
         let id = unfinished(&mut h);
-        h.app.fake_count = Some(|_| Err("Couldn't count the rows: counting runs it again, and it isn't a plain read".into()));
+        h.app.fake_count = Some(|_| Err("Couldn't count the rows: it isn't a plain read. Counting runs it again".into()));
         h.key("#");
         h.settle().await;
         assert_eq!(count(&h, id), None);
-        assert_eq!(h.app.status, "Couldn't count the rows: counting runs it again, and it isn't a plain read");
+        assert_eq!(h.app.status, "Couldn't count the rows: it isn't a plain read. Counting runs it again");
         assert!(h.screen(120, 20).contains("public.users — 2+ rows (#: count)"));
         // Through the core: a result it doesn't keep any more
         h.app.fake_count = None;

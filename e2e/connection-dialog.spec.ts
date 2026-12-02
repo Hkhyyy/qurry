@@ -90,7 +90,7 @@ test("AWS SSM: a long Test Connection error is scrolled into view in the fixed-s
   await d.getByRole("button", { name: "Test Connection" }).click();
   // One line (#240); what to do is in its Details
   const notice = d.locator(".ui-err");
-  await expect(notice.locator(".ui-err-text")).toHaveText("The AWS Session Manager plugin is not installed");
+  await expect(notice.locator(".ui-err-text")).toContainText("The AWS Session Manager plugin is not installed. Install it");
   expect(await d.boundingBox(), "the dialog keeps its size").toEqual(box);
   const body = d.locator(".ui-modal-body");
   await expect

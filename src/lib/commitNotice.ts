@@ -1,7 +1,7 @@
 import { sharedOr } from "./shared";
 
 /** The start of qurry_shared::errors::COMMIT_UNKNOWN_ERR, for when the WASM module isn't there (the test checks it against the Rust text) */
-export const COMMIT_UNKNOWN_MARK = "connection lost while committing";
+export const COMMIT_UNKNOWN_MARK = "the commit's outcome is unknown";
 
 /**
  * Title of the notice for a failed Commit, decided in Rust like the TUI's (qurry_shared::errors::commit_failed_title). Without the

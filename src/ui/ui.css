@@ -396,6 +396,8 @@ div.ui-text.ui-ellipsis, span.ui-text.ui-ellipsis { display: block; }
 .ui-err-text { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--ui-err-fg); user-select: text; }
 .ui-err-acts { flex: none; display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--ui-sp-2); }
 .ui-err-details { color: var(--ui-text); }
+/* What to do, after the line: dimmer, and the first to give way to … */
+.ui-err-action { color: var(--ui-text-muted); }
 /* Under a grid or above it */
 .ui-err-bar { flex: none; padding: var(--ui-sp-1) var(--ui-sp-3); background: var(--ui-surface-2); border-top: 1px solid color-mix(in srgb, var(--ui-danger) 45%, var(--ui-border)); }
 /* In a log or a tree: when the line doesn't fit beside them, the actions go under it */

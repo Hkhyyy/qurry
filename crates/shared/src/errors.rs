@@ -1,10 +1,10 @@
 //! Error texts the GUI recognises (through WASM) to offer a way out, kept next to the check so the two can't drift apart
 
 /// When the server dropped the connection while TLS was required (the cause isn't known for sure)
-pub const DROPPED_TLS: &str = "The server closed the connection while setting up encryption. It may be an old MySQL without TLS 1.2 (then, on a network you trust, turn on \"Allow unencrypted connection\" for this data source: GUI: Options tab · TUI: data source form, \"Allow unencrypted\"), or check the host, port and any proxy in between.";
+pub const DROPPED_TLS: &str = "The server closed the connection while setting up encryption. Check the host, port and any proxy in between. An old MySQL without TLS 1.2 does this too: on a network you trust, turn on \"Allow unencrypted connection\" for this data source (GUI: Options tab · TUI: data source form, \"Allow unencrypted\").";
 
 /// When not falling back to plaintext on a server without TLS
-pub const NEEDS_TLS: &str = "The server didn't set up TLS, so Qurry didn't send the password. If it's an old server without TLS 1.2 and the network is trusted, turn on \"Allow unencrypted connection\" for this data source (GUI: Options tab · TUI: data source form, \"Allow unencrypted\").";
+pub const NEEDS_TLS: &str = "The server didn't set up TLS, so Qurry didn't send the password. Turn on \"Allow unencrypted connection\" for this data source if the network is trusted (GUI: Options tab · TUI: data source form, \"Allow unencrypted\"). It may be an old server without TLS 1.2.";
 
 /// NEEDS_TLS for PostgreSQL (TLS 1.2 is a MySQL 5.7 matter)
 pub fn needs_tls_pg() -> String {
@@ -19,7 +19,8 @@ pub fn tls_opt_in(msg: &str) -> bool {
 }
 
 /// When the connection was lost during a COMMIT (after the server error)
-pub const COMMIT_UNKNOWN_ERR: &str = "connection lost while committing, so it is unknown whether the changes were committed. Check the data before you run them again (the next run reconnects).";
+/// (its outcome first: the one line keeps it, #240)
+pub const COMMIT_UNKNOWN_ERR: &str = "the commit's outcome is unknown: the connection was lost while committing. Check the data before you run them again (the next run reconnects).";
 
 /// What became of a console's open transaction when its connection was lost while a statement ran (core's recover, after the
 /// error and how the connection went)
@@ -55,7 +56,7 @@ pub fn tx_idle_reminder(source: &str, minutes: u64, changed: bool, timeout: Opti
 
 /// A read that ran outside a Production console's Manual transaction, in a read-only one of its own, tried to change data (a
 /// function that writes): the server refused it (after the server's error)
-pub const READ_FIRST_WROTE: &str = "Nothing was changed: on Production, a read run before the console's transaction is open runs in a read-only transaction of its own, so it can't hold locks or commit by itself, and this one tried to change data (a function that writes?). Run BEGIN first, then run it again: it then runs in the console's transaction and its changes stay pending until Commit or Roll back.";
+pub const READ_FIRST_WROTE: &str = "Nothing was changed: this read tried to change data in a read-only transaction of its own (a function that writes?). Run BEGIN first, then run it again. On Production, a read run before the console's transaction is open runs in a read-only transaction of its own, so it can't hold locks or commit by itself; after BEGIN it runs in the console's transaction and its changes stay pending until Commit or Roll back.";
 
 /// The first time a console of a Production data source starts in Manual mode (GUI Output, TUI status line)
 pub const PRODUCTION_MANUAL: &str = "Production: this console starts in Tx: Manual, so changes stay pending until you Commit or Roll back. To start them in Auto, turn off \"Production: start consoles in Manual transaction mode\" for this data source (GUI: Data Source Properties › Options · TUI: the data source form, \"Production Manual\").";
@@ -143,7 +144,7 @@ fn tunnel_way(ssm: bool) -> &'static str {
 /// The DBA report's database picker couldn't list the databases (GUI and TUI): it lists through the report's database, or the
 /// source's default one, so the way out is a default database the account can connect to
 pub fn db_list_failed(msg: &str) -> String {
-    format!("Couldn't list the databases: {}\nSet a default database you can connect to (GUI: Data Source Properties › General › Database · TUI: the data source form's Database field).", msg.trim())
+    crate::error_text::wrap(msg, |m| format!("Couldn't list the databases: {}\nSet a default database you can connect to (GUI: Data Source Properties › General › Database · TUI: the data source form's Database field).", m.trim()))
 }
 
 /// With AWS SSM the instance connects to Host:Port, so they are the database as seen from it

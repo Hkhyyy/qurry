@@ -31,11 +31,12 @@ pub fn error_line(text: &str, details: Option<&str>, keys: &[(&str, &str)], widt
     all.extend_from_slice(keys);
     let hints = if all.is_empty() { Line::default() } else { key_hints(&all) };
     let room = (width as usize).saturating_sub(hints.width() + if all.is_empty() { 2 } else { 4 });
-    let text = if v.summary.width() <= room {
-        v.summary
-    } else {
+    let cut = |t: &str, room: usize| -> String {
+        if t.width() <= room {
+            return t.to_string();
+        }
         let (mut s, mut w) = (String::new(), 0);
-        for c in v.summary.chars() {
+        for c in t.chars() {
             w += c.width().unwrap_or(0);
             if w >= room {
                 break;
@@ -44,7 +45,14 @@ pub fn error_line(text: &str, details: Option<&str>, keys: &[(&str, &str)], widt
         }
         s + "…"
     };
-    let mut spans = vec![Span::styled(format!("✗ {text}"), Style::default().fg(DANGER))];
+    // The summary first; what to do after it, dimmer, while it fits (it gives way first, as in the GUI)
+    let mut spans = vec![Span::styled(format!("✗ {}", cut(&v.summary, room)), Style::default().fg(DANGER))];
+    if let Some(a) = &v.action
+        && v.summary.width() + 2 < room
+    {
+        spans.push(Span::styled(".", Style::default().fg(DANGER)));
+        spans.push(Span::styled(format!(" {}", cut(a, room - v.summary.width() - 2)), Style::default().fg(Color::Gray)));
+    }
     if !all.is_empty() {
         spans.push(Span::raw("  "));
         spans.extend(hints.spans);

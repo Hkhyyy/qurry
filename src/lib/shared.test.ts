@@ -7,7 +7,7 @@ describe("shared wasm", () => {
   });
 
   it("titles a failed Commit's notice from the Rust error text", () => {
-    const lost = "Connection reset by peer (os error 54) — connection lost while committing, so it is unknown whether the changes were committed. Check the data before you run them again (the next run reconnects).";
+    const lost = "Connection reset by peer (os error 54) — the commit's outcome is unknown: the connection was lost while committing. Check the data before you run them again (the next run reconnects).";
     expect(shared().commitFailedTitle(lost)).toBe("Commit outcome unknown");
     expect(shared().commitFailedTitle("Session closed")).toBe("Commit failed");
   });

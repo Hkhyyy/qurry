@@ -144,7 +144,9 @@ pub(crate) fn cut_cells(rows: &mut [Vec<Value>], how: &[CutAs], at: usize) -> Ve
 }
 
 /// Why loading more needs a new session: saving the source's settings, Disconnect and the idle drop close the tab sessions (app::drop_pool)
-pub const RECONNECTED: &str = "The data source reconnected since this result was read (settings saved, disconnected, idle or connection lost)";
+pub const RECONNECTED: &str = "the data source reconnected";
+/// Why a data source reconnects: after RECONNECTED's reason and action, for Details
+pub const RECONNECTED_WHY: &str = "A data source reconnects when its settings are saved, it is disconnected or dropped for being idle, or its connection is lost; the result's session ended with the old connection.";
 
 /// A result with more rows to load, kept outside its session so loading more can reopen it on a new one after the session was
 /// closed (AppState::fetch_more)
@@ -283,7 +285,7 @@ pub(crate) fn read_first_refused(e: AppError) -> AppError {
 }
 
 /// What a result read again after its rows (reopen, #239) says when the statement tried to write in its read-only transaction
-pub(crate) const REREAD_WROTE: &str = "Nothing was changed: loading more runs the statement again in a read-only transaction, and it tried to change data (a function that writes?). Run it again on its own to load more rows.";
+pub(crate) const REREAD_WROTE: &str = "Nothing was changed: loading more ran it again in a read-only transaction and it tried to change data (a function that writes?). Run it again on its own to load more rows.";
 
 /// A statement refused in a read-only transaction (PostgreSQL 25006, MySQL 1792), with `why` after the server's words
 pub(crate) fn read_only_refused(e: AppError, why: &str) -> AppError {
@@ -292,7 +294,7 @@ pub(crate) fn read_only_refused(e: AppError, why: &str) -> AppError {
         _ => None,
     };
     if code.as_deref() == Some("25006") || crate::mysql::error_number(&e) == Some(1792) {
-        AppError::Msg(format!("{e}\n{why}"))
+        e.wrapped(format!("{e}\n{why}"))
     } else {
         e
     }
@@ -989,7 +991,7 @@ impl Session {
     /// Open a result whose session was closed (Session::more of it) on this new session, after the rows already read
     pub async fn reopen(&mut self, m: &More, limit: usize) -> AppResult<QueryResult> {
         self.reread(m, limit, false).await.map_err(|e| AppError::Quoted {
-            text: format!("{RECONNECTED}, and reopening the result on the new connection failed ({e}). Run the query again to load more rows."),
+            text: format!("{RECONNECTED} and reopening the result on the new connection failed. Run the query again to load more rows. {RECONNECTED_WHY} The error: {e}"),
             log: format!("reopening the result on a new connection failed: {}", crate::logfile::error_kind(&e)),
         })
     }

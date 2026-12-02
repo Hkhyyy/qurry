@@ -21,7 +21,7 @@ pub fn failed_lines(e: &str, color: Color) -> Vec<Line<'static>> {
     if v.details.trim() != v.summary.trim() {
         keys.extend([Span::styled(" · ", Style::default().fg(DIM)), Span::styled("i ", Style::default().fg(ACCENT)), Span::raw("details")]);
     }
-    vec![Line::styled(format!(" ✗ {}", v.summary), Style::default().fg(color)), Line::from(keys)]
+    vec![Line::styled(format!(" ✗ {}", qurry_shared::error_text::one_line(&v)), Style::default().fg(color)), Line::from(keys)]
 }
 
 /// What the key list says above its keys: why the scan failed, else why the key counts didn't come (the keys did)

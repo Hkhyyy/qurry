@@ -868,8 +868,9 @@ mod tests {
             let Some(crate::app::Popup::Message { title, text }) = &h.app.popup else { panic!("no notice: {}", h.app.status) };
             assert_eq!(title, "Submit failed");
             let fix = "\n\nThe key's sequence is behind the table's highest id; new rows get numbers that already exist.\nSELECT setval(pg_get_serial_sequence('public.users', 'id'), (SELECT max(id) FROM public.users));";
-            assert_eq!(text.ends_with(fix), hint, "{text}");
-            assert!(text.starts_with("error returned from database: duplicate key value"), "{text}");
+            // The server's line first, then its DETAIL and the fix, then the statement (#240: Error Details' text)
+            assert_eq!(text.contains(fix), hint, "{text}");
+            assert!(text.starts_with("duplicate key value violates unique constraint \"users_pkey\"\n\nKey (id)=(1) already exists.") && text.contains("Statement:\nINSERT"), "{text}");
         }
     }
 

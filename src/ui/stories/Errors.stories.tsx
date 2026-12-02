@@ -36,7 +36,7 @@ const NO_FUNCTION = withFields("error returned from database: function lower(int
 });
 const MYSQL = withFields("error returned from database: 1146 (42S02): Table 'shop.order_items' doesn't exist", { code: "42S02", number: "1146" });
 const LOAD_MORE =
-  "Couldn't load more rows: The data source reconnected since this result was read (settings saved, disconnected, idle or connection lost), and the session was changed since (SET, RESET, USE or a statement that isn't a read), so a new connection wouldn't match. Run the query again to load more rows.";
+  "Couldn't load more rows: the data source reconnected and the old session had a setting (it ran SET). Run the query again to load more rows. A new connection doesn't have it. A data source reconnects when its settings are saved, it is disconnected or dropped for being idle, or its connection is lost; the result's session ended with the old connection.";
 const REPORT =
   "The report ran into its time limit (30 s, or a stricter one set on the server). The server may be busy or the statistics very large: try again later.\n(error returned from database: canceling statement due to statement timeout)";
 

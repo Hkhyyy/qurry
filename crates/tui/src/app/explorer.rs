@@ -174,7 +174,7 @@ impl App {
                             }),
                         });
                     }
-                    a.status = if e.contains(qurry_core::tunnel::UNKNOWN_HOST) { format!("{e} — ⌃k › Trust SSH Host Key") } else { e.clone() };
+                    a.status = if e.contains(qurry_core::tunnel::UNKNOWN_HOST) { qurry_shared::error_text::append(&e, " — ⌃k › Trust SSH Host Key") } else { e.clone() };
                     a.offer_tls_opt_in(&conn_id, &e, move |a| a.reexpand(&key));
                 }
             }
