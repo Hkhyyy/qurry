@@ -33,6 +33,8 @@ pub(super) fn refusal(k: &Kept, now: &ConnectionConfig, manual: bool) -> Option<
     let setup = |c: &ConnectionConfig| (c.options.startup_script.trim().to_string(), c.options.time_zone.as_deref().map(str::trim).unwrap_or_default().to_string(), c.options.isolation.clone());
     Some(if (m.tx && k.changed) || manual {
         Refusal::Tx
+    } else if k.later {
+        Refusal::Other("a later statement changed data, so its next rows wouldn't line up")
     } else if !k.cfg.same_server(now) || k.cfg.database != now.database {
         Refusal::Other("the data source's server or database changed since")
     } else if setup(&k.cfg) != setup(now) {
@@ -90,9 +92,15 @@ impl AppState {
     /// read again on a connection of its own (load_ended) or says now why it can't be (Paging::ended); `new`, its own result with more
     /// rows, is kept by its run (Paging::result_id). One cut at `limit` rows that can't load more says why (Paging::no_more)
     pub(super) fn keep(&self, tab: &str, sql: &str, cfg: &ConnectionConfig, limit: usize, new: Option<Kept>, r: &mut AppResult<QueryResult>) {
+        // It changed data (or the session): the earlier results' next rows wouldn't line up with theirs (not COMMIT, ROLLBACK or a
+        // schema pick: session::changes_session)
+        let later = r.is_ok() && session::changes_session(sql, cfg.kind);
         let (id, ended) = {
             let mut all = self.more.lock().unwrap();
             let kept = all.entry(tab.to_string()).or_default();
+            if later {
+                kept.iter_mut().for_each(|k| k.later = true);
+            }
             let ended = kept.iter_mut().find(|k| k.ended.is_none()).map(|k| {
                 k.ended = Some(ended_by(sql));
                 k.clone()
@@ -140,10 +148,11 @@ impl AppState {
     }
 
     /// The next rows of result `k`, whose cursor in the tab's session ended (#239: a later statement ran, Commit, Roll back): its
-    /// statement again after the rows already read, on a connection of its own for this page, closed after it (so the pool's
-    /// connections keep their own schema). Unless that could give rows that don't line up or run something again (ended_refused),
-    /// by the rules of a reopen after a reconnect. The console's session, its transaction and the cursor of its newer result stay
-    /// as they are; cancel_query stops it
+    /// statement again after the rows already read, on a connection of its own, in a read-only transaction, by the rules of a reopen
+    /// after a reconnect (ended_refused). Its cursor stays open on that connection for the next pages (AppState::rereads, one per
+    /// tab), so the statement runs again once; it is closed when unused for CURSOR_IDLE (housekeeping), when the tab runs again or
+    /// closes, or another result of the tab is read again. The console's session, its transaction and its newer result stay as they
+    /// are; cancel_query stops it, also while it connects
     pub(super) async fn load_ended(&self, tab_id: &str, k: Kept, limit: usize) -> AppResult<QueryResult> {
         // The guard first: nothing reaches the server for a statement it refuses
         self.check_read_only(&k.conn_id, &k.more.sql)?;
@@ -151,19 +160,45 @@ impl AppState {
             return Err(AppError::Msg(why));
         }
         touch(self, &k.conn_id);
-        let mut s = with_pool_after(self, &k.conn_id, None, true, |p| async move { Session::open(&p).await }).await?;
-        let (r, more) = {
-            let _cancel = PageRead::new(self, tab_id, &k.conn_id, s.backend_id());
-            s.set_cut(self.console_cut());
-            let r = s.reread(&k.more, limit).await;
-            let more = match &r {
-                Ok(_) => s.more(false).await,
-                Err(_) => None,
-            };
-            (r, more)
+        let page = PageGuard::new(self, tab_id, k.run, &k.conn_id);
+        let kept = self.rereads.lock().unwrap().remove(tab_id);
+        let (mut s, open) = match kept {
+            Some(r) if r.run == k.run && r.conn_id == k.conn_id => (r.session, true),
+            other => {
+                if let Some(r) = other {
+                    close_reread(r.session).await;
+                }
+                let opened = tokio::select! {
+                    s = with_pool_after(self, &k.conn_id, None, true, |p| async move { Session::open(&p).await }) => s?,
+                    _ = page.0.stopped() => return Err(AppError::Msg(PAGE_CANCELLED.into())),
+                };
+                (opened, false)
+            }
         };
-        s.discard().await;
-        s.abandon();
+        page.0.started(s.backend_id());
+        if page.0.is_stopped() {
+            close_reread(s).await;
+            return Err(AppError::Msg(PAGE_CANCELLED.into()));
+        }
+        s.set_cut(self.console_cut());
+        let r = match open {
+            true => s.fetch(limit).await,
+            false => s.reread(&k.more, limit, true).await,
+        };
+        let more = match &r {
+            Ok(_) => s.more(false).await,
+            Err(_) => None,
+        };
+        drop(page);
+        match (&r, &more) {
+            (Ok(_), Some(_)) => {
+                let old = self.rereads.lock().unwrap().insert(tab_id.to_string(), Reread { run: k.run, conn_id: k.conn_id.clone(), session: s, used: std::time::SystemTime::now() });
+                if let Some(o) = old {
+                    close_reread(o.session).await;
+                }
+            }
+            _ => close_reread(s).await,
+        }
         match r {
             Ok(q) => {
                 self.read_on(tab_id, k.run, more);
@@ -175,22 +210,115 @@ impl AppState {
             }),
         }
     }
-}
 
-/// A load_ended page under way, for cancel_query (AppState::paging) until it ends or is dropped: an id kept after its connection
-/// closed could be another session's by then
-struct PageRead<'a>(&'a AppState, &'a str);
+    /// Mark the tab's kept results as read before a change (Kept::later): their next rows read again wouldn't line up
+    pub(super) fn changed_after(&self, tab: &str) {
+        if let Some(kept) = self.more.lock().unwrap().get_mut(tab) {
+            kept.iter_mut().for_each(|k| k.later = true);
+        }
+    }
 
-impl<'a> PageRead<'a> {
-    fn new(st: &'a AppState, tab: &'a str, conn: &str, pid: i64) -> Self {
-        st.paging.lock().unwrap().insert(tab.to_string(), (conn.to_string(), pid));
-        Self(st, tab)
+    /// Close the connections reading earlier results of tabs `which` picks (by tab and data source)
+    pub(super) async fn close_rereads(&self, which: impl Fn(&str, &str) -> bool) {
+        let gone: Vec<Reread> = {
+            let mut all = self.rereads.lock().unwrap();
+            let tabs: Vec<String> = all.iter().filter(|(t, r)| which(t, &r.conn_id)).map(|(t, _)| t.clone()).collect();
+            tabs.iter().filter_map(|t| all.remove(t)).collect()
+        };
+        for r in gone {
+            close_reread(r.session).await;
+        }
+    }
+
+    /// Housekeeping: close the re-read cursors unused for CURSOR_IDLE (they hold a read-only transaction and its snapshot)
+    pub(super) async fn close_idle_rereads(&self) {
+        let gone: Vec<Reread> = {
+            let mut all = self.rereads.lock().unwrap();
+            let tabs: Vec<String> = all.iter().filter(|(_, r)| idle_for(r.used, session::CURSOR_IDLE)).map(|(t, _)| t.clone()).collect();
+            tabs.iter().filter_map(|t| all.remove(t)).collect()
+        };
+        for r in gone {
+            close_reread(r.session).await;
+        }
+    }
+
+    /// cancel_query: the tab's re-read pages under way stop (also while they connect). → whether there was one
+    pub(super) async fn stop_pages(&self, tab: &str) -> bool {
+        let pages: Vec<std::sync::Arc<PageRead>> = self.paging.lock().unwrap().iter().filter(|((t, _), _)| t == tab).map(|(_, p)| p.clone()).collect();
+        for p in &pages {
+            p.stop();
+            let pid = *p.pid.lock().unwrap();
+            if let (Some(pid), Some(pool)) = (pid, self.pools.read().await.get(&p.conn_id).cloned()) {
+                let _ = dispatch!(pool, b => b.cancel(pid).await);
+            }
+        }
+        !pages.is_empty()
     }
 }
 
-impl Drop for PageRead<'_> {
+/// What a re-read page stopped before it read says
+const PAGE_CANCELLED: &str = "Loading more rows was cancelled";
+
+/// A connection reading an earlier result of a tab again (load_ended), with its cursor open for the next pages
+pub(super) struct Reread {
+    run: u64,
+    conn_id: String,
+    session: Session,
+    /// When its last page was read (close_idle_rereads)
+    used: std::time::SystemTime,
+}
+
+/// Its cursor and read-only transaction end; the connection goes back to the pool with its own schema (Session::discard)
+async fn close_reread(mut s: Session) {
+    s.discard().await;
+}
+
+/// A load_ended page under way (AppState::paging, by tab and result): cancel_query stops it, while it connects too, and cancels
+/// its statement on the server once it has the connection's id
+pub(super) struct PageRead {
+    conn_id: String,
+    pid: std::sync::Mutex<Option<i64>>,
+    stopped: std::sync::atomic::AtomicBool,
+    stop: tokio::sync::Notify,
+}
+
+impl PageRead {
+    fn started(&self, pid: i64) {
+        *self.pid.lock().unwrap() = Some(pid);
+    }
+    fn stop(&self) {
+        self.stopped.store(true, SeqCst);
+        self.stop.notify_one();
+    }
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(SeqCst)
+    }
+    async fn stopped(&self) {
+        if !self.is_stopped() {
+            self.stop.notified().await;
+        }
+    }
+}
+
+/// Keeps a PageRead registered until the page ends or is dropped: an id kept after its connection went back could be another
+/// session's by then
+struct PageGuard<'a>(std::sync::Arc<PageRead>, &'a AppState, (String, u64));
+
+impl<'a> PageGuard<'a> {
+    fn new(st: &'a AppState, tab: &str, run: u64, conn: &str) -> Self {
+        let p = std::sync::Arc::new(PageRead { conn_id: conn.to_string(), pid: Default::default(), stopped: Default::default(), stop: Default::default() });
+        let key = (tab.to_string(), run);
+        st.paging.lock().unwrap().insert(key.clone(), p.clone());
+        Self(p, st, key)
+    }
+}
+
+impl Drop for PageGuard<'_> {
     fn drop(&mut self) {
-        self.0.paging.lock().unwrap().remove(self.1);
+        let mut all = self.1.paging.lock().unwrap();
+        if all.get(&self.2).is_some_and(|p| std::sync::Arc::ptr_eq(p, &self.0)) {
+            all.remove(&self.2);
+        }
     }
 }
 
@@ -204,7 +332,7 @@ mod tests {
     fn an_earlier_result_says_why_it_cant_load_more() {
         use crate::store::DbKind::Postgres;
         let src = ConnectionConfig { kind: Postgres, ..silent_source("s", 5432, None) };
-        let k = |sql: &str, tx: bool, changed: bool| Kept { conn_id: "s".into(), cfg: src.clone(), run: 0, more: session::More { sql: sql.into(), fetched: 500, tx, schema: Some("public".into()) }, changed, failed: None, ended: Some(ended_by("/* why */ commit;")) };
+        let k = |sql: &str, tx: bool, changed: bool| Kept { conn_id: "s".into(), cfg: src.clone(), run: 0, more: session::More { sql: sql.into(), fetched: 500, tx, schema: Some("public".into()) }, changed, failed: None, ended: Some(ended_by("/* why */ commit;")), later: false };
         assert_eq!(ended_by("-- done\n  commit"), "Its cursor ended when the next statement ran (COMMIT)");
         // Read outside a transaction, or in one where only reads ran before it: read again elsewhere
         assert_eq!(ended_refused(&k("select * from t", false, false), &src), None);
@@ -271,9 +399,6 @@ mod tests {
         for (tab, stmts) in [
             ("commit", s(&["begin", big, "commit"])),
             ("rollback", s(&["begin", big, "rollback"])),
-            ("set", s(&[big, set])),
-            ("update", s(&[big, "update fetch_more_earlier.u set n = 1"])),
-            ("ddl", s(&[big, ddl])),
             ("select1", s(&[big, "select 1"])),
             ("open", s(&["begin", big, "select 1"])),
         ] {
@@ -318,6 +443,10 @@ mod tests {
         for (tab, stmts, why) in [
             ("txw", s(&["begin", "insert into fetch_more_earlier.u values (1)", big, "commit"]), "it was read in a transaction in which something had changed"),
             ("sleep", s(&[sleep, "select 1"]), "isn't a plain read"),
+            // A later statement changed data or the session (not COMMIT, ROLLBACK or a schema pick): its next rows wouldn't line up
+            ("set", s(&[big, set]), "a later statement changed data"),
+            ("update", s(&[big, "update fetch_more_earlier.u set n = 1"]), "a later statement changed data"),
+            ("ddl", s(&[big, ddl]), "a later statement changed data"),
         ] {
             q(schema, tab).await.unwrap();
             let mut id = None;
@@ -334,7 +463,12 @@ mod tests {
             for _ in 0..2 {
                 assert_eq!(st.fetch_more(tab.into(), id, Some(500)).await.unwrap_err().to_string(), said, "{tab}");
             }
-            assert!(st.count_rows(tab.into(), None, id).await.unwrap_err().to_string().starts_with("Couldn't count the rows: "), "{tab}");
+            // Counting reads the rows as they are now: a later change doesn't stop it
+            let count = st.count_rows(tab.into(), None, id).await;
+            match why.starts_with("a later") {
+                true => assert!(count.is_ok(), "{tab}: {count:?}"),
+                false => assert!(count.unwrap_err().to_string().starts_with("Couldn't count the rows: "), "{tab}"),
+            }
         }
 
         // Cut without a cursor: no id, and why
@@ -364,5 +498,209 @@ mod tests {
     #[ignore]
     async fn fetch_more_of_an_earlier_result_mysql() {
         fetch_more_of_an_earlier_result(crate::store::DbKind::Mysql).await;
+    }
+
+    /// A data source on the test server with schema (MySQL: database) `db` and table `t` of 1000 rows (n = 1 … 1000, flag = 0);
+    /// `extra` run after (functions, tables). MySQL 5.7 too: no WITH RECURSIVE
+    async fn fixture(kind: crate::store::DbKind, db: &str, extra: &[&str]) -> Option<(std::sync::Arc<AppState>, tempfile::TempDir, ConnectionConfig)> {
+        let crate::testenv::Server { mut cfg, password } = crate::testenv::server(kind)?;
+        (cfg.id, cfg.name) = ("k".into(), "kept-review".into());
+        let dir = tempfile::tempdir().unwrap();
+        let st = std::sync::Arc::new(crate::open_state(Some(dir.path().to_path_buf())).unwrap());
+        st.save_connection(cfg.clone(), password, None).await.unwrap();
+        let my = kind == crate::store::DbKind::Mysql;
+        let digits = "(select 0 d union all select 1 union all select 2 union all select 3 union all select 4 union all select 5 union all select 6 union all select 7 union all select 8 union all select 9)";
+        let setup = [
+            if my { format!("drop database if exists {db}") } else { format!("drop schema if exists {db} cascade") },
+            if my { format!("create database {db}") } else { format!("create schema {db}") },
+            format!("create table {db}.t (n int primary key, flag int not null default 0)"),
+            format!("insert into {db}.t (n) select a.d * 100 + b.d * 10 + c.d + 1 from {digits} a, {digits} b, {digits} c"),
+        ];
+        for x in setup.iter().map(String::as_str).chain(extra.iter().copied()) {
+            st.run_query("k".into(), x.replace("{db}", db), None, Some("setup".into())).await.unwrap_or_else(|e| panic!("{x}: {e}"));
+        }
+        st.close_session("setup".into()).await.unwrap();
+        Some((st, dir, cfg))
+    }
+
+    /// Runs `stmts` in tab `tab` in schema `db`: the id of the result of the first one with more rows, and what the last one said of it
+    async fn run_in(st: &AppState, kind: crate::store::DbKind, db: &str, tab: &str, stmts: &[&str]) -> (u64, Option<String>) {
+        let schema = if kind == crate::store::DbKind::Mysql { format!("use {db}") } else { format!("set search_path to {db}, public") };
+        st.run_query("k".into(), schema, None, Some(tab.into())).await.unwrap();
+        let (mut id, mut said) = (None, None);
+        for x in stmts {
+            let r = st.run_query("k".into(), x.to_string(), Some(500), Some(tab.into())).await.unwrap_or_else(|e| panic!("{x}: {e}"));
+            id = id.or(r.paging.result_id);
+            said = r.paging.ended.map(|e| e.why).or(said);
+        }
+        (id.expect("a result with more rows"), said)
+    }
+
+    async fn scalar(st: &AppState, sql: &str) -> i64 {
+        let r = st.run_query("k".into(), sql.into(), None, None).await.unwrap();
+        r.rows[0][0].as_i64().or_else(|| r.rows[0][0].as_str().and_then(|s| s.parse().ok())).unwrap()
+    }
+
+    async fn drop_db(st: &AppState, kind: crate::store::DbKind, db: &str) {
+        st.close_all_sessions().await;
+        let sql = if kind == crate::store::DbKind::Mysql { format!("drop database {db}") } else { format!("drop schema {db} cascade") };
+        st.run_query("k".into(), sql, None, None).await.unwrap();
+    }
+
+    /// H1: an earlier result read again runs in a read-only transaction: a function in it that writes (guard can't see inside) is
+    /// refused with why, and writes nothing more however much is scrolled.
+    /// QURRY_TEST_PG=127.0.0.1:55433:postgres:postgres QURRY_TEST_MY=127.0.0.1:13306:root:dbtool:shop cargo test -p qurry-core reread_ -- --ignored
+    async fn reread_is_read_only(kind: crate::store::DbKind) {
+        let my = kind == crate::store::DbKind::Mysql;
+        let func = match my {
+            true => "create function kr_ro.wlog(x int) returns int modifies sql data begin insert into kr_ro.log values (x); return x; end",
+            false => "create function kr_ro.wlog(x int) returns int language plpgsql as $$ begin insert into kr_ro.log values (x); return x; end $$",
+        };
+        let Some((st, _dir, _)) = fixture(kind, "kr_ro", &["create table kr_ro.log (n int)", func]).await else { return };
+        let (id, said) = run_in(&st, kind, "kr_ro", "w", &["select n, wlog(n) as w from t order by n", "select 1"]).await;
+        assert_eq!(said, None, "guard takes it for a plain read");
+        let before = scalar(&st, "select count(*) from kr_ro.log").await;
+        for _ in 0..2 {
+            let e = st.fetch_more("w".into(), Some(id), Some(500)).await.unwrap_err().to_string();
+            assert!(e.contains(session::REREAD_WROTE), "{e}");
+        }
+        assert_eq!(scalar(&st, "select count(*) from kr_ro.log").await, before, "nothing written again");
+        drop_db(&st, kind, "kr_ro").await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn reread_is_read_only_pg() {
+        reread_is_read_only(crate::store::DbKind::Postgres).await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn reread_is_read_only_mysql() {
+        reread_is_read_only(crate::store::DbKind::Mysql).await;
+    }
+
+    /// H2: a transaction that wrote before the result through a function guard takes for a read (deletes every other row) and was
+    /// rolled back: the server says it wrote, so the result isn't read again (its next rows would skip and repeat), and its count
+    /// isn't taken either. One that only read still is (fetch_more_of_an_earlier_result)
+    async fn reread_after_a_tx_that_wrote(kind: crate::store::DbKind) {
+        let func = match kind == crate::store::DbKind::Mysql {
+            true => "create function kr_tx.drop_evens() returns int modifies sql data begin delete from kr_tx.t where n % 2 = 0; return 1; end",
+            false => "create function kr_tx.drop_evens() returns int language sql as $$ delete from kr_tx.t where n % 2 = 0; select 1 $$",
+        };
+        let Some((st, _dir, _)) = fixture(kind, "kr_tx", &[func]).await else { return };
+        let (id, said) = run_in(&st, kind, "kr_tx", "p", &["begin", "select drop_evens()", "select n from t order by n", "rollback"]).await;
+        let said = said.expect("ROLLBACK says why at once");
+        assert!(said.contains("it was read in a transaction in which something had changed"), "{said}");
+        assert_eq!(st.fetch_more("p".into(), Some(id), Some(500)).await.unwrap_err().to_string(), said);
+        let e = st.count_rows("p".into(), None, Some(id)).await.unwrap_err().to_string();
+        assert!(e.contains("in which something had changed"), "{e}");
+        drop_db(&st, kind, "kr_tx").await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn reread_after_a_tx_that_wrote_pg() {
+        reread_after_a_tx_that_wrote(crate::store::DbKind::Postgres).await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn reread_after_a_tx_that_wrote_mysql() {
+        reread_after_a_tx_that_wrote(crate::store::DbKind::Mysql).await;
+    }
+
+    /// M1: a later statement of the run, or a Submit (Auto mode), changed data: the earlier result's next rows wouldn't line up
+    /// (here none would match any more), so it says why rather than end silently
+    async fn reread_after_a_later_change(kind: crate::store::DbKind) {
+        let Some((st, _dir, _)) = fixture(kind, "kr_later", &[]).await else { return };
+        let read = "select n from t where flag = 0 order by n";
+        let (id, said) = run_in(&st, kind, "kr_later", "u", &[read, "update t set flag = 1"]).await;
+        let said = said.expect("the UPDATE says why at once");
+        assert!(said.contains("a later statement changed data"), "{said}");
+        assert_eq!(st.fetch_more("u".into(), Some(id), Some(500)).await.unwrap_err().to_string(), said);
+        st.run_query("k".into(), "update kr_later.t set flag = 0".into(), None, None).await.unwrap();
+        // A Submit in Auto mode, on its own connection
+        let (id, said) = run_in(&st, kind, "kr_later", "s", &[read, "select 1"]).await;
+        assert_eq!(said, None);
+        st.submit_edits("k".into(), Some("s".into()), vec!["update kr_later.t set flag = 1 where n = 1".into()]).await.unwrap();
+        let e = st.fetch_more("s".into(), Some(id), Some(500)).await.unwrap_err().to_string();
+        assert!(e.contains("a later statement changed data"), "{e}");
+        drop_db(&st, kind, "kr_later").await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn reread_after_a_later_change_pg() {
+        reread_after_a_later_change(crate::store::DbKind::Postgres).await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn reread_after_a_later_change_mysql() {
+        reread_after_a_later_change(crate::store::DbKind::Mysql).await;
+    }
+
+    /// M2: an earlier result's pages go on on one connection: the statement isn't opened again on a new login for each page. The
+    /// data source's startup script counts the logins
+    async fn reread_keeps_its_connection(kind: crate::store::DbKind) {
+        let my = kind == crate::store::DbKind::Mysql;
+        let table = if my { "create table kr_login.logins (n int auto_increment primary key)" } else { "create table kr_login.logins (n serial primary key)" };
+        let Some((st, _dir, cfg)) = fixture(kind, "kr_login", &[table]).await else { return };
+        let script = if my { "insert into kr_login.logins values ()" } else { "insert into kr_login.logins default values" };
+        st.save_connection(ConnectionConfig { options: store::ConnOptions { startup_script: script.into(), ..cfg.options.clone() }, ..cfg.clone() }, None, None).await.unwrap();
+        let (id, _) = run_in(&st, kind, "kr_login", "l", &["select n from t order by n", "select 1"]).await;
+        let logins = || scalar(&st, "select count(*) from kr_login.logins");
+        // A pool without idle connections left from the run: each page that needs a new one logs in
+        st.disconnect("k".into()).await.unwrap();
+        let before = logins().await;
+        let first = |r: &QueryResult| r.rows[0][0].as_i64().or_else(|| r.rows[0][0].as_str().and_then(|s| s.parse().ok()));
+        for page in 0..4 {
+            let r = st.fetch_more("l".into(), Some(id), Some(100)).await.unwrap();
+            assert_eq!(first(&r), Some(501 + page * 100));
+        }
+        let new = logins().await - before;
+        assert!(new <= 1, "{new} logins for 4 pages");
+        st.save_connection(cfg, None, None).await.unwrap();
+        drop_db(&st, kind, "kr_login").await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn reread_keeps_its_connection_pg() {
+        reread_keeps_its_connection(crate::store::DbKind::Postgres).await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn reread_keeps_its_connection_mysql() {
+        reread_keeps_its_connection(crate::store::DbKind::Mysql).await;
+    }
+
+    /// M3: one ■ stops both an earlier result being read again and a statement run in the console meanwhile (PostgreSQL: a read
+    /// whose rows after the 500th are slow)
+    #[tokio::test]
+    #[ignore]
+    async fn reread_cancel_stops_the_console_too_pg() {
+        let kind = crate::store::DbKind::Postgres;
+        let Some((st, _dir, _)) = fixture(kind, "kr_cancel", &[]).await else { return };
+        let slow = "select g from generate_series(1, 2000) g where (select count(*) from generate_series(1, case when g > 500 then 3000000 else 1 end)) > 0";
+        let (id, _) = run_in(&st, kind, "kr_cancel", "c", &[slow, "select 1"]).await;
+        let later = |ms| tokio::time::sleep(std::time::Duration::from_millis(ms));
+        let more = tokio::spawn({
+            let st = st.clone();
+            async move { st.fetch_more("c".into(), Some(id), Some(500)).await }
+        });
+        later(500).await;
+        let run = tokio::spawn({
+            let st = st.clone();
+            async move { st.run_query("k".into(), "select pg_sleep(8)".into(), None, Some("c".into())).await }
+        });
+        later(500).await;
+        assert!(st.cancel_query("c".into()).await.unwrap());
+        let within = |h| tokio::time::timeout(std::time::Duration::from_secs(4), h);
+        assert!(within(run).await.expect("the console's statement stopped").unwrap().is_err());
+        assert!(within(more).await.expect("the load-more stopped").unwrap().is_err());
+        drop_db(&st, kind, "kr_cancel").await;
     }
 }

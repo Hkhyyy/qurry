@@ -53,6 +53,9 @@ pub(super) struct Kept {
     /// How its cursor in the tab's session ended (a later statement ran, #239), as said before why it can't be read again: its
     /// next rows are then read on a connection of their own (AppState::load_ended). None while the session's cursor is its own
     pub(super) ended: Option<String>,
+    /// A later statement of the tab, or a Submit, changed data (session::changes_session): its next rows read again wouldn't line
+    /// up with the ones shown (#239)
+    pub(super) later: bool,
 }
 
 /// Why a result whose session was closed isn't reopened on a new one (AppState::fetch_more): None if it may be (refusal)
@@ -209,6 +212,8 @@ async fn close_all(state: &AppState, id: &str, lost: Option<&str>, dead: bool) -
     }
     // Its counts of all rows stop first, while the pool and tunnel that carry their cancels are still open
     state.stop_counts(id, dead).await;
+    // Its re-read cursors (load_ended) close before its pools, which wait for their connections
+    state.close_rereads(|_, c| belongs(c, id)).await;
     // The tunnel goes before the pools: a connect that saw this generation and kept its pool while it was still open (keep_pool)
     // has that pool closed below
     let mut tunnel = false;

@@ -76,9 +76,10 @@ impl AppState {
     pub async fn run_query(&self, id: String, sql: String, limit: Option<usize>, tab_id: Option<String>) -> AppResult<QueryResult> {
         let limit = limit.unwrap_or(500);
         self.check_read_only(&id, &sql)?;
-        // A run in the tab replaces its result: a count of it under way stops
+        // A run in the tab replaces its result: a count of it under way stops, and the cursor reading an earlier result again closes
         if let Some(t) = &tab_id {
             let _ = self.cancel_count(t.clone()).await;
+            self.close_rereads(|x, _| x == t).await;
         }
         let cfg = self.source(&id)?;
         let watch = cfg.options.confirm_changes;
@@ -204,7 +205,12 @@ impl AppState {
                     }
                     e.changed.load(SeqCst)
                 });
-                let new = more.map(|more| Kept { conn_id: id.to_string(), cfg: cfg.clone(), run, more, changed, failed: None, ended: None });
+                // Read in a transaction: did it write before (a function guard can't see inside may have)? The server says (#239)
+                let wrote = match &more {
+                    Some(m) if m.tx => s.tx_wrote().await != Some(false),
+                    _ => false,
+                };
+                let new = more.map(|more| Kept { conn_id: id.to_string(), cfg: cfg.clone(), run, more, changed: changed || wrote, failed: None, ended: None, later: false });
                 self.keep(t, sql, cfg, limit, new, &mut r);
                 used_now(self, t).await;
                 // Last, right before the session is let go: a disconnect meanwhile marks it busy (close_all)
@@ -457,9 +463,13 @@ impl AppState {
     /// their own (execute_batch). The read-only check and the Production log are the same either way. Statements that ran go into the
     /// query history, as a console's runs do (GUI and TUI alike)
     pub async fn submit_edits(&self, id: String, tab_id: Option<String>, statements: Vec<String>) -> AppResult<BatchResult> {
-        let r = self.submit_edits_now(id.clone(), tab_id, statements.clone()).await;
+        let r = self.submit_edits_now(id.clone(), tab_id.clone(), statements.clone()).await;
         if r.is_ok() {
             self.record_edits(&id, &statements);
+            // The tab's earlier results would read changed rows on (#239)
+            if let Some(t) = &tab_id {
+                self.changed_after(t);
+            }
         }
         r
     }
@@ -542,7 +552,9 @@ impl AppState {
                 let (r, shots) = s.submit(statements, &snaps).await;
                 // Its statements closed the result's cursor (its next load-more reads it on a connection of its own, load_more), and
                 // they change data in the session: a result read after them in its transaction isn't read again elsewhere (Kept::changed)
-                if let Some(e) = self.sessions.read().await.get(t).filter(|e| std::sync::Arc::ptr_eq(&e.session, sess)) {
+                if s.in_tx()
+                    && let Some(e) = self.sessions.read().await.get(t).filter(|e| std::sync::Arc::ptr_eq(&e.session, sess))
+                {
                     e.changed.store(true, SeqCst);
                 }
                 used_now(self, t).await;
@@ -850,7 +862,7 @@ mod tests {
             } else {
                 // Loading more of a result whose session was closed runs its statement again on a new one
                 let more = session::More { sql: write.into(), fetched: 500, tx: false, schema: Some(String::new()) };
-                st.more.lock().unwrap().insert("more".into(), vec![Kept { conn_id: id.clone(), cfg: st.source(&id).unwrap(), run: 0, more, changed: false, failed: None, ended: None }]);
+                st.more.lock().unwrap().insert("more".into(), vec![Kept { conn_id: id.clone(), cfg: st.source(&id).unwrap(), run: 0, more, changed: false, failed: None, ended: None, later: false }]);
                 source(st.fetch_more("more".into(), None, None).await.unwrap_err().to_string());
             }
             let e = st.run_read_only(id.clone(), write.into(), 10).await.unwrap_err().to_string();
@@ -873,7 +885,7 @@ mod tests {
     fn reopen_only_plain_reads_outside_a_transaction() {
         use crate::store::DbKind::{Mysql, Postgres};
         let src = |kind| ConnectionConfig { kind, ..silent_source("s", 5432, None) };
-        let k = |sql: &str, kind, tx: bool| Kept { conn_id: "s".into(), cfg: src(kind), run: 0, more: session::More { sql: sql.into(), fetched: 500, tx, schema: Some("public".into()) }, changed: false, failed: None, ended: None };
+        let k = |sql: &str, kind, tx: bool| Kept { conn_id: "s".into(), cfg: src(kind), run: 0, more: session::More { sql: sql.into(), fetched: 500, tx, schema: Some("public".into()) }, changed: false, failed: None, ended: None, later: false };
         let refused = |sql: &str, kind, tx, manual| reopen_refused(&k(sql, kind, tx), &src(kind), manual);
         for (sql, kind) in [("select * from t order by id", Postgres), ("with a as (select 1) select * from a", Postgres), ("table t", Postgres), ("select * from t", Mysql)] {
             assert_eq!(refused(sql, kind, false, false), None, "{sql}");
@@ -1236,8 +1248,10 @@ mod tests {
         let slow = "select g + 10000 from generate_series(1, 2000) g, (select pg_sleep(0.5)) s order by 1";
         let (ran, queued) = tokio::join!(run(slow), async { later(100).await; st.fetch_more("t".into(), None, Some(500)).await });
         assert_eq!(first(&ran.unwrap()), Some(10001));
-        // The run ended the old result's cursor: its own next rows, read on a connection of their own (#239)
-        assert_eq!(first(&queued.unwrap()), Some(501));
+        // The run ended the old result's cursor; it isn't read again, since pg_sleep() isn't a read (a later change, #239). Never the
+        // new result's rows
+        let e = queued.unwrap_err().to_string();
+        assert!(e.contains("a later statement changed data"), "{e}");
         assert_eq!(first(&st.fetch_more("t".into(), None, Some(500)).await.unwrap()), Some(10501), "the new result's rows are contiguous");
 
         // Two load-mores after a reconnect: one reopens, the other goes on from its cursor. On a new session: pg_sleep() above isn't
