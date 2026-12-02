@@ -12,6 +12,8 @@ import { placePopup } from "./popup";
 /** An error's parts (qurry_shared::error_text::ErrorView) */
 export interface ErrorParts {
   summary: string;
+  /** What to do, after the summary while it fits (dimmer) */
+  action?: string | null;
   head?: string | null;
   explanation?: string | null;
   server?: string | null;
@@ -98,8 +100,13 @@ export function ErrorLine({ view, actions, look = "block", open: initial, classN
           <span className="ui-err-icon" aria-hidden>
             ✕
           </span>
-          <span className="ui-err-text" title={view.summary}>
+          <span className="ui-err-text" title={view.action ? `${view.summary}. ${view.action}` : view.summary}>
             {view.summary}
+            {view.action && (
+              <>
+                .<span className="ui-err-action"> {view.action}</span>
+              </>
+            )}
           </span>
         </span>
         {(more || actions) && (

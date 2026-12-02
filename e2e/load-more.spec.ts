@@ -4,7 +4,7 @@ import { errorDetails, expect, openApp, openConsole, resultTabs, runAll, test, t
 // Loading more rows fails (#157: the core asks to run the query again after a reconnect): one line below the grid with its Details
 // and Run again, which runs it again and gives the keys back to the grid (#240)
 const ERR =
-  "The data source reconnected since this result was read (settings saved, disconnected, idle or connection lost), and the console's old session had a setting a new connection doesn't (it ran SET). Run the query again to load more rows.";
+  "the data source reconnected and the old session had a setting (it ran SET). Run the query again to load more rows. A new connection doesn't have it. A data source reconnects when its settings are saved, it is disconnected or dropped for being idle, or its connection is lost; the result's session ended with the old connection.";
 
 const failLoads = (page: Page, e: string | null) => page.evaluate((x) => ((globalThis as any).__mockFetchMoreError = x ?? undefined), e);
 const grid = (page: Page) => work(page).locator(".grid-scroll").first();
@@ -13,16 +13,16 @@ const scrollToEnd = (page: Page) => grid(page).evaluate((el) => (el.scrollTop = 
 const notice = (page: Page) => work(page).locator(".grid-more-error-row");
 const pos = (page: Page) => page.locator(".statusbar .ui-status-item").filter({ hasText: /^Row / });
 
-/** The reason's line (not cut), below the scrolling rows and covering none, and the whole reason in its Details (#240) */
+/** The reason and what to do in one line (not cut), below the scrolling rows and covering none, the rest in its Details (#240) */
 async function reasonBelowTheGrid(page: Page) {
-  await expect(notice(page).locator(".ui-err-text")).toHaveText("Couldn't load more rows");
+  await expect(notice(page).locator(".ui-err-text")).toHaveText("Couldn't load more rows: the data source reconnected and the old session had a setting (it ran SET). Run the query again to load more rows.");
   const text = notice(page).locator(".ui-err-text");
   expect(await text.evaluate((el) => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight + 1)).toBe(true);
   const rows = (await grid(page).boundingBox())!;
   const box = (await notice(page).boundingBox())!;
   expect(box.y).toBeGreaterThanOrEqual(rows.y + rows.height - 1);
   const details = await errorDetails(page, notice(page));
-  await expect(details).toContainText(ERR);
+  await expect(details).toContainText(ERR.split(". ").slice(2).join(". "));
   await page.keyboard.press("Escape");
   await expect(details).toHaveCount(0);
 }
@@ -106,14 +106,14 @@ test("a run of several statements: each result tab loads its own rows", async ({
 
 test("an earlier result that can't load more says why at once, and its + doesn't count", async ({ page }) => {
   await failLoads(page, null);
-  const why = "Its cursor ended when the next statement ran (COMMIT), and it was read in a transaction in which something had changed, which another connection doesn't see. Run it again on its own to load more rows.";
+  const why = "it was read in a transaction that changed data. Run it again on its own to load more rows. Its cursor ended when the next statement ran (COMMIT). Another connection doesn't see that transaction's changes.";
   await page.evaluate((w) => ((globalThis as any).__mockEndedWhy = w), why);
   await openConsole(page);
   await typeSql(page, "select * from users;\ncommit;");
   await runAll(page);
   await resultTabs(page).nth(1).click();
-  await expect(notice(page).locator(".ui-err-text")).toHaveText("Couldn't load more rows");
-  await expect(await errorDetails(page, notice(page))).toContainText(why);
+  await expect(notice(page).locator(".ui-err-text")).toHaveText("Couldn't load more rows: it was read in a transaction that changed data. Run it again on its own to load more rows.");
+  await expect(await errorDetails(page, notice(page))).toContainText("Another connection doesn't see that transaction's changes.");
   await page.keyboard.press("Escape");
   await expect(work(page).locator(".tb-info").first()).toHaveText("500+ rows");
   await expect(work(page).locator(".ui-rowcount-more")).toHaveCount(0);

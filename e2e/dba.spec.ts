@@ -83,7 +83,7 @@ test("the picker lists through the report's database, and says what to do when i
   // The error isn't an option (a native select is as wide as its longest option): it shows above the report and as the tooltip
   const why = /^Couldn't list the databases: permission denied for database "shop_app"[\s\S]*Data Source Properties › General › Database/;
   await expect(db.locator("option")).toHaveText(["shop_app"]);
-  await expect(page.locator(".work-layer:visible .dba-dbs-error")).toHaveText(why);
+  await expect(page.locator(".work-layer:visible .dba-dbs-error .ui-err-text")).toHaveText(why);
   await expect(db).toHaveAttribute("title", why);
 });
 

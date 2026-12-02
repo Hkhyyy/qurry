@@ -700,7 +700,7 @@ export const GridLoadMoreFailed: S = {
           ...mixed,
           truncated: true,
           moreError:
-            "Couldn't load more rows: The data source reconnected since this result was read (settings saved, disconnected, idle or connection lost), and the console's old session had a setting a new connection doesn't (it ran SET). Run the query again to load more rows.",
+            "Couldn't load more rows: the data source reconnected and the old session had a setting (it ran SET). Run the query again to load more rows. A new connection doesn't have it. A data source reconnects when its settings are saved, it is disconnected or dropped for being idle, or its connection is lost; the result's session ended with the old connection.",
         }}
         running={false}
         loadingMore={false}
@@ -728,9 +728,9 @@ export const GridCantLoadMore: S = {
   render: () => (
     <div style={{ display: "flex", flexDirection: "column", gap: 6, padding: 12 }}>
       <Text size="sm" tone="muted">An earlier result of `BEGIN; UPDATE …; SELECT …; COMMIT`: the COMMIT ended its cursor</Text>
-      {cantLoadMore("Couldn't load more rows: Its cursor ended when the next statement ran (COMMIT), and it was read in a transaction in which something had changed, which another connection doesn't see. Run it again on its own to load more rows.")}
+      {cantLoadMore("Couldn't load more rows: it was read in a transaction that changed data. Run it again on its own to load more rows. Its cursor ended when the next statement ran (COMMIT). Another connection doesn't see that transaction's changes.")}
       <Text size="sm" tone="muted">An `INSERT … RETURNING` cut at the page size</Text>
-      {cantLoadMore("Couldn't load more rows: Only a query's rows (SELECT, WITH, VALUES, TABLE) load in pages; this statement would have to run again. Select the rest with a query.")}
+      {cantLoadMore("Couldn't load more rows: only a query's rows (SELECT, WITH, VALUES, TABLE) load in pages. Select the rest with a query. This statement would have to run again.")}
     </div>
   ),
 };

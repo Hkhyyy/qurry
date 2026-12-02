@@ -159,7 +159,7 @@ test.describe("Explain on other kinds", () => {
 
 // The backend's message for a Commit cut off by a lost connection (app.rs: `{e} — {COMMIT_UNKNOWN_ERR}`), and one that just failed
 const commitLost =
-  "Connection reset by peer (os error 54) — connection lost while committing, so it is unknown whether the changes were committed. Check the data before you run them again (the next run reconnects).";
+  "Connection reset by peer (os error 54) — the commit's outcome is unknown: the connection was lost while committing. Check the data before you run them again (the next run reconnects).";
 for (const [msg, title] of [
   [commitLost, "Commit outcome unknown"],
   ["Session closed", "Commit failed"],
@@ -185,7 +185,8 @@ for (const [msg, title] of [
     await expect(status(page)).toContainText(msg);
     await expect(resultTabs(page).first()).toHaveAttribute("aria-selected", "true");
     // Output: its one line, Qurry's first sentence (#240)
-    await expect(page.locator(".work-layer:visible .output-log .ui-err-text").last()).toHaveText(msg.split(". Check")[0]);
+    // Its one line keeps the outcome and what to do (#240)
+    await expect(page.locator(".work-layer:visible .output-log .ui-err-text").last()).toContainText(msg === commitLost ? "Connection reset by peer — the commit's outcome is unknown: the connection was lost while committing. Check the data" : msg);
   });
 }
 

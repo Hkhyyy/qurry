@@ -297,7 +297,7 @@ export const DetailRows: S = {
 };
 
 /** Under a connect error that needs TLS (tree status, console Output, table tab, Test Connection). The click resolves after a second here */
-const TLS_ERROR = "The server didn't set up TLS, so Qurry didn't send the password. If it's an old server and the network is trusted, turn on \"Allow unencrypted connection\" for this data source (GUI: Options tab · TUI: data source form, \"Allow unencrypted\").";
+const TLS_ERROR = "The server didn't set up TLS, so Qurry didn't send the password. Turn on \"Allow unencrypted connection\" for this data source if the network is trusted (GUI: Options tab · TUI: data source form, \"Allow unencrypted\"). It may be an old server.";
 const slow = () => new Promise((r) => setTimeout(r, 1000));
 export const TlsOptInDev: S = {
   name: "TlsOptIn · dev",

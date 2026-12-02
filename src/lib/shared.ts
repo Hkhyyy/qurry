@@ -19,8 +19,10 @@ export interface PingResponse {
 
 /** An error as the apps show it (qurry_shared::error_text::ErrorView, with details_text) */
 export interface ErrorView {
-  /** The one line: `[42P01] ERROR: …`, `[42S02][1146] …`, or Qurry's first sentence */
+  /** The one line: `[42P01] ERROR: …`, `[42S02][1146] …`, or Qurry's first sentence (cut at a clause when long) */
   summary: string;
+  /** What to do, kept after the summary while it fits */
+  action?: string | null;
   /** Qurry's first sentence whole, when the summary is Qurry's */
   head?: string | null;
   explanation?: string | null;

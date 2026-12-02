@@ -33,6 +33,18 @@ describe("errorView", () => {
     expect(errorView(`Couldn't load more rows: ${"The data source reconnected since this result was read, ".repeat(2)}so a new connection wouldn't match.`).summary).toBe("Couldn't load more rows");
   });
 
+  it("keeps the short reason in the line and what to do after it (#240 review)", () => {
+    const v = errorView(
+      "Couldn't load more rows: it was read in a transaction that changed data. Run it again on its own to load more rows. Its cursor ended when the next statement ran (COMMIT). Another connection doesn't see that transaction's changes.",
+    );
+    expect([v.summary, v.action]).toEqual(["Couldn't load more rows: it was read in a transaction that changed data", "Run it again on its own to load more rows."]);
+    expect(v.details).toContain("Another connection doesn't see that transaction's changes.");
+    // The status bar: the line, then what to do
+    expect(statusText("Couldn't list the databases: permission denied for database \"shop_app\"\nSet a default database you can connect to.")).toBe(
+      "Couldn't list the databases: permission denied for database \"shop_app\". Set a default database you can connect to.",
+    );
+  });
+
   it("reads a multi-line message: the driver's words in brackets and the statement", () => {
     const v = errorView("The report ran into its time limit. Try again later.\n(error returned from database: canceling statement due to statement timeout)\n→ select * from pg_stat_activity");
     expect([v.summary, v.explanation, v.server, v.statement]).toEqual(["The report ran into its time limit", "Try again later.", "canceling statement due to statement timeout", "select * from pg_stat_activity"]);

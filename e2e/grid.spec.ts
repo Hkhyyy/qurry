@@ -90,14 +90,14 @@ test("a WebView that refuses WebAssembly: multi-cell copy says why nothing was c
 
 test("a load-more that fails keeps its reason in the grid and the result unfinished (#80)", async ({ page }) => {
   const why =
-    "The data source reconnected since this result was read (settings saved, disconnected, idle or connection lost), and loading more would run the statement again, but it isn't a plain read. Run it again yourself to load more rows.";
+    "the data source reconnected and it isn't a plain read. Run it again yourself to load more rows. Loading more would run the statement again. A data source reconnects when its settings are saved, it is disconnected or dropped for being idle, or its connection is lost; the result's session ended with the old connection.";
   await page.evaluate((w) => ((window as any).__mockFetchMoreError = w), why);
   const scroll = work(page).locator(".grid-scroll").first();
   await scroll.evaluate((el) => (el.scrollTop = el.scrollHeight));
   // The TUI's words (qurry_shared::errors::more_rows_failed), below the rows (not over them), not only in the status bar
   // One line, the whole reason in its Details (#240)
-  await expect(work(page).locator(".grid-more-error-row .ui-err-text")).toHaveText("Couldn't load more rows");
-  await expect(await errorDetails(page, work(page).locator(".grid-more-error-row"))).toContainText(why);
+  await expect(work(page).locator(".grid-more-error-row .ui-err-text")).toHaveText("Couldn't load more rows: the data source reconnected and it isn't a plain read. Run it again yourself to load more rows.");
+  await expect(await errorDetails(page, work(page).locator(".grid-more-error-row"))).toContainText("Loading more would run the statement again.");
   await page.keyboard.press("Escape");
   await expect(work(page).locator(".tb-info").first()).toHaveText("500+ rows");
   // Scrolling on doesn't ask again
