@@ -83,7 +83,7 @@ const customers = {
 };
 /** Each format's defaults as the core has them (export::ExportOptions::for_format) */
 const EXPORT_FORMATS = ["csv", "tsv", "xlsx", "json", "sql", "markdown"];
-const exportDefaults = (f: string) => ({ header: true, nullText: "", separator: ",", quote: "needed", eol: "lf", bom: f === "csv", leadingZeros: false, sheet: "", pretty: true, table: "", multiRow: false });
+const exportDefaults = (f: string) => ({ header: true, nullText: "", separator: ",", quote: "needed", eol: "lf", bom: f === "csv", leadingZeros: false, sheet: "", pretty: false, table: "", multiRow: false });
 const exportPrefs = () => {
   const saved = JSON.parse(localStorage.getItem("mock-exportPrefs") ?? "null") ?? {};
   const formats = Object.fromEntries(EXPORT_FORMATS.map((f) => [f, { ...exportDefaults(f), ...saved.formats?.[f] }]));

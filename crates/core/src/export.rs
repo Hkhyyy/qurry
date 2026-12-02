@@ -68,7 +68,7 @@ impl Default for ExportOptions {
             bom: false,
             leading_zeros: false,
             sheet: String::new(),
-            pretty: true,
+            pretty: false,
             table: String::new(),
             multi_row: false,
         }

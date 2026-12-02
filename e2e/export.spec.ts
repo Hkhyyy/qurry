@@ -24,8 +24,9 @@ test("switching the format keeps each format's settings and the file's extension
   await dialog(page).getByRole("combobox").nth(2).selectOption("crlf");
   await format(page, /^JSON/).check();
   await expect(file(page)).toHaveValue("~/Downloads/users.json");
-  await expect(dialog(page).getByRole("checkbox", { name: "Pretty print" })).toBeChecked();
-  await expect(dialog(page).locator(".export-preview")).toContainText('"user_name": "user_1"');
+  // One object per line by default (as JSON was written before the options), pretty on request
+  await expect(dialog(page).getByRole("checkbox", { name: "Pretty print" })).not.toBeChecked();
+  await expect(dialog(page).locator(".export-preview")).toContainText('"user_name":"user_1"');
   await format(page, /^CSV/).check();
   await expect(zeros(page)).toBeChecked();
   await expect(dialog(page).getByRole("combobox").nth(2)).toHaveValue("crlf");

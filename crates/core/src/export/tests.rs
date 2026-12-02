@@ -62,7 +62,9 @@ fn tsv_uses_tabs_and_its_own_options() {
 
 #[test]
 fn json_pretty_and_one_line_keep_column_order() {
-    let t = text(Format::Json, opts(Format::Json));
+    // One object per line by default, as JSON was written before the options; pretty on request
+    assert!(!opts(Format::Json).pretty);
+    let t = text(Format::Json, ExportOptions { pretty: true, ..opts(Format::Json) });
     assert!(t.starts_with("[\n  {\n    \"id\": 1,\n    \"name\": \"김민준\",\n    \"phone\": \"01012341234\",\n    \"zip\": \"01234\","), "{t}");
     assert!(t.contains("\"memo\": null\n  },\n  {"), "{t}");
     let t = text(Format::Json, ExportOptions { pretty: false, ..opts(Format::Json) });
