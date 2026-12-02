@@ -111,7 +111,7 @@ impl AppState {
         };
         match r {
             Err(e) => match ended {
-                Some(n) => Err(AppError::Msg(format!("{e} — {n}."))),
+                Some(n) => Err(e.wrapped(format!("{e} — {n}."))),
                 None => {
                     let lost = if tx.open { crate::audit::ended_by(&sql, &e, true) } else { None };
                     Err(recover(self, &id, tab, lost, e).await)
@@ -522,7 +522,7 @@ impl AppState {
                     crate::log!("[qurry] {le}");
                 }
                 if ended.is_some() && !is_conn_lost(&e) {
-                    return Err(AppError::Msg(format!("{e} — {} (the changes made in it before are gone too)", qurry_shared::errors::TX_ROLLED_BACK)));
+                    return Err(e.wrapped(format!("{e} — {} (the changes made in it before are gone too)", qurry_shared::errors::TX_ROLLED_BACK)));
                 }
                 Err(recover(self, &id, Some(&tab), ended, e).await)
             }
@@ -894,27 +894,28 @@ mod tests {
         assert!(tx.contains("transaction (Manual mode or BEGIN)") && tx.contains("Run the query again"), "{tx}");
         assert_eq!(refused("select * from t", Postgres, false, true), Some(tx), "the tab is in Manual mode now");
         // Another server or database since: its rows would be appended to the old result
-        let changed = "The data source reconnected since this result was read (settings saved, disconnected, idle or connection lost), and the data source's server or database changed since. Run the query again to load more rows.";
+        let why = session::RECONNECTED_WHY;
+        let changed = format!("the data source reconnected and the server or database changed. Run the query again to load more rows. The data source's settings now point to another server or database than the one it ran on. {why}");
         for now in [ConnectionConfig { database: "template1".into(), ..src(Postgres) }, ConnectionConfig { host: "10.0.0.2".into(), ..src(Postgres) }, ConnectionConfig { port: 5433, ..src(Postgres) }, ConnectionConfig { user: "other".into(), ..src(Postgres) }] {
-            assert_eq!(reopen_refused(&k("select * from t", Postgres, false), &now, false).as_deref(), Some(changed));
+            assert_eq!(reopen_refused(&k("select * from t", Postgres, false), &now, false), Some(changed.clone()));
         }
         assert_eq!(reopen_refused(&k("select * from t", Postgres, false), &ConnectionConfig { name: "renamed".into(), read_only: true, ..src(Postgres) }, false), None, "only the target counts");
         // The schema couldn't be read: not run in the default one
         let mut nos = k("select * from t", Postgres, false);
         nos.more.schema = None;
-        assert!(reopen_refused(&nos, &src(Postgres), false).unwrap().contains("couldn't read which schema it ran in"));
+        assert!(reopen_refused(&nos, &src(Postgres), false).unwrap().contains("Qurry couldn't tell which schema it ran in"));
         // What a new connection runs first changed: the rows could say something else (a tenant variable, another time zone)
         let mut set = src(Postgres);
         set.options.startup_script = "set qurry.tenant = 'a'".into();
         let ka = Kept { cfg: set.clone(), ..k("select * from t", Postgres, false) };
         assert_eq!(reopen_refused(&ka, &ConnectionConfig { options: store::ConnOptions { startup_script: " set qurry.tenant = 'a'\n".into(), ..set.options.clone() }, ..set.clone() }, false), None, "only spaces around it");
-        let setup = "The data source reconnected since this result was read (settings saved, disconnected, idle or connection lost), and the data source's startup script, time zone or isolation level changed since. Run the query again to load more rows.";
+        let setup = format!("the data source reconnected and its setup changed. Run the query again to load more rows. The data source's startup script, time zone or isolation level changed since it ran. {why}");
         for opts in [
             store::ConnOptions { startup_script: "set qurry.tenant = 'b'".into(), ..set.options.clone() },
             store::ConnOptions { time_zone: Some("Asia/Seoul".into()), ..set.options.clone() },
             store::ConnOptions { isolation: Some("serializable".into()), ..set.options.clone() },
         ] {
-            assert_eq!(reopen_refused(&ka, &ConnectionConfig { options: opts, ..set.clone() }, false).as_deref(), Some(setup));
+            assert_eq!(reopen_refused(&ka, &ConnectionConfig { options: opts, ..set.clone() }, false), Some(setup.clone()));
         }
         for (sql, kind) in [
             ("select nextval('s'), g from generate_series(1, 1000) g", Postgres),
@@ -936,7 +937,7 @@ mod tests {
         let set = Kept { changed: Some("SET".into()), ..k("select * from t", Postgres, false) };
         assert_eq!(
             reopen_refused(&set, &src(Postgres), false).as_deref(),
-            Some("The data source reconnected since this result was read (settings saved, disconnected, idle or connection lost), and the console's old session had a setting a new connection doesn't (it ran SET). Run the query again to load more rows.")
+            Some(format!("the data source reconnected and the old session had a setting (it ran SET). Run the query again to load more rows. A new connection doesn't have it. {why}").as_str())
         );
         // A statement of its own that isn't a plain read says so first
         let e = reopen_refused(&Kept { changed: Some("SET".into()), ..k("select pg_sleep(1), * from t", Postgres, false) }, &src(Postgres), false).unwrap();
@@ -1039,12 +1040,12 @@ mod tests {
         assert!(q(full, "e").await.unwrap().truncated);
         st.save_connection(ConnectionConfig { database: "qurry_fetch_more_other".into(), ..cfg.clone() }, None, None).await.unwrap();
         let e = st.fetch_more("e".into(), None, Some(500)).await.unwrap_err().to_string();
-        assert!(e.contains("server or database changed since") && e.contains("Run the query again"), "{e}");
+        assert!(e.contains("the server or database changed. Run the query again"), "{e}");
         assert!(st.sessions.read().await.get("e").is_none() && st.pools.read().await.is_empty(), "nothing connected");
         let script = ConnectionConfig { options: store::ConnOptions { startup_script: "select 1".into(), ..cfg.options.clone() }, ..cfg.clone() };
         st.save_connection(script, None, None).await.unwrap();
         let e = st.fetch_more("e".into(), None, Some(500)).await.unwrap_err().to_string();
-        assert!(e.contains("startup script, time zone or isolation level changed since"), "{e}");
+        assert!(e.contains("its setup changed") && e.contains("startup script, time zone or isolation level changed since it ran"), "{e}");
         st.save_connection(cfg.clone(), None, None).await.unwrap();
 
         // A reopen that fails: trying again says why again (not "No more rows")

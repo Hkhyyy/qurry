@@ -11,7 +11,7 @@ const NOT_ONE_READ: &str = "only one statement that returns rows (SELECT, WITH, 
 /// Why it can't be counted: running it again could change something or lock rows (the rules reopening a result has: session::plain_read)
 /// How often a stopped count's cancel is sent again while its statement still runs
 const CANCEL_AGAIN: std::time::Duration = std::time::Duration::from_millis(250);
-const NOT_PLAIN: &str = "counting runs it again, and it isn't a plain read (it calls a function with side effects such as nextval, or locks rows with FOR UPDATE, LOCK IN SHARE MODE …)";
+const NOT_PLAIN: &str = "it isn't a plain read. Counting runs it again, and it calls a function with side effects such as nextval, or locks rows with FOR UPDATE, LOCK IN SHARE MODE …";
 
 /// A table tab's count: its table and the filter it shows (WHERE), without its ORDER BY and the page limit
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -88,7 +88,7 @@ impl AppState {
             None
         // Read in a transaction in which only reads ran before it: another connection reads the same data (pools::refusal)
         } else if k.more.tx && k.wrote {
-            Some("it was read in a transaction in which something had changed, which another connection doesn't see".into())
+            Some("it was read in a transaction that changed data. Run it on its own to count its rows. Another connection doesn't see that transaction's changes.".into())
         } else if let Some(kind) = &k.changed {
             Some(format!("{}. Run it in a new console to count its rows", session_has_state(kind)))
         } else if k.more.schema.is_none() {
@@ -296,7 +296,7 @@ mod tests {
         // Refused: not a plain read, a session changed since, a result read in a transaction; nothing open
         assert!(q(if my { "select n, sleep(0) from qurry_count.t" } else { "select n, pg_sleep(0) from qurry_count.t" }, "c").await.unwrap().truncated);
         let e = st.count_rows("c".into(), None, None).await.unwrap_err().to_string();
-        assert!(e.starts_with("Couldn't count the rows: counting runs it again, and it isn't a plain read"), "{e}");
+        assert!(e.starts_with("Couldn't count the rows: it isn't a plain read. Counting runs it again"), "{e}");
         q(if my { "set @qurry_count = 1" } else { "set statement_timeout = 0" }, "s").await.unwrap();
         assert!(q("select * from qurry_count.t", "s").await.unwrap().truncated);
         let e = st.count_rows("s".into(), None, None).await.unwrap_err().to_string();
@@ -308,7 +308,7 @@ mod tests {
         q("update qurry_count.t set note = 'changed' where n = 1", "m").await.unwrap();
         assert!(q("select * from qurry_count.t", "m").await.unwrap().truncated);
         let e = st.count_rows("m".into(), None, None).await.unwrap_err().to_string();
-        assert!(e.contains("read in a transaction in which something had changed"), "{e}");
+        assert!(e.contains("read in a transaction that changed data. Run it on its own"), "{e}");
         st.rollback_tx("m".into()).await.unwrap();
         let e = st.count_rows("none".into(), None, None).await.unwrap_err().to_string();
         assert!(e.contains("isn't open any more"), "{e}");

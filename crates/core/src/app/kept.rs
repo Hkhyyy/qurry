@@ -8,19 +8,19 @@ pub(super) const KEPT_RESULTS: usize = 64;
 /// Why a console result cut at `limit` rows can't load more (Paging::no_more): it was read whole, not through a cursor or pages
 fn not_paged(kind: store::DbKind, limit: usize) -> String {
     match kind {
-        store::DbKind::Postgres | store::DbKind::Mysql => "Only a query's rows (SELECT, WITH, VALUES, TABLE) load in pages; this statement would have to run again. Select the rest with a query.".into(),
-        store::DbKind::Redis => format!("A Redis reply is read once, up to {limit} entries. Ask for fewer (a range, or SCAN with a pattern) to see the rest."),
-        _ => format!("A driver's result is read once, up to {limit} rows. Narrow the query (WHERE, LIMIT … OFFSET) to see the rest."),
+        store::DbKind::Postgres | store::DbKind::Mysql => "only a query's rows (SELECT, WITH, VALUES, TABLE) load in pages. Select the rest with a query. This statement would have to run again.".into(),
+        store::DbKind::Redis => format!("a Redis reply is read once, up to {limit} entries. Ask for fewer (a range, or SCAN with a pattern) to see the rest."),
+        _ => format!("a driver's result is read once, up to {limit} rows. Narrow the query (WHERE, LIMIT … OFFSET) to see the rest."),
     }
 }
 
-/// Why a kept result can't be read again on a new connection
+/// Why a kept result can't be read again on a new connection: a short reason for the error's one line, and the rest for its Details
 pub(super) enum Refusal {
     /// It was read in a transaction in which something had changed (SessionEntry::changed), or the tab is in Manual mode now
     Tx,
     /// The statement itself: reading it again would run something again or lock rows
-    Statement(&'static str),
-    Other(&'static str),
+    Statement(&'static str, &'static str),
+    Other(&'static str, &'static str),
     /// Its console's session has state a new connection lacks: the kind of statement that left it (session::session_state)
     Session(String),
 }
@@ -41,19 +41,19 @@ pub(super) fn refusal(k: &Kept, now: &ConnectionConfig, manual: bool) -> Option<
     Some(if (m.tx && k.wrote) || manual {
         Refusal::Tx
     } else if k.later {
-        Refusal::Other("a later statement changed data, so its next rows wouldn't line up")
+        Refusal::Other("a later statement changed data", "Its next rows read again wouldn't line up with the ones shown.")
     } else if !k.cfg.same_server(now) || k.cfg.database != now.database {
-        Refusal::Other("the data source's server or database changed since")
+        Refusal::Other("the server or database changed", "The data source's settings now point to another server or database than the one it ran on.")
     } else if setup(&k.cfg) != setup(now) {
-        Refusal::Other("the data source's startup script, time zone or isolation level changed since")
+        Refusal::Other("its setup changed", "The data source's startup script, time zone or isolation level changed since it ran.")
     } else if m.schema.is_none() {
-        Refusal::Other("Qurry couldn't read which schema it ran in")
+        Refusal::Other("Qurry couldn't tell which schema it ran in", "Its next rows would be read in the default schema.")
     // Loading more runs the statement again: only a plain read, which nobody is asked about (Production confirmation, dangerous
     // statements), that takes no row locks
     } else if !crate::guard::is_read(&m.sql, kind) || crate::guard::unsafe_statement(&m.sql, kind).is_some() {
-        Refusal::Statement("loading more would run the statement again, but it isn't a plain read")
+        Refusal::Statement("it isn't a plain read", "Loading more would run the statement again.")
     } else if crate::guard::locks_rows(&m.sql, kind) {
-        Refusal::Statement("loading more would run the statement again, but it locks rows (FOR UPDATE, FOR SHARE, LOCK IN SHARE MODE …)")
+        Refusal::Statement("it locks rows", "Loading more would run the statement again, and it locks rows (FOR UPDATE, FOR SHARE, LOCK IN SHARE MODE …).")
     } else if let Some(kind) = &k.changed {
         Refusal::Session(kind.clone())
     } else {
@@ -65,12 +65,13 @@ pub(super) fn refusal(k: &Kept, now: &ConnectionConfig, manual: bool) -> Option<
 /// (refusal). Running it again on its own keeps its cursor open until it is read
 pub(super) fn ended_refused(k: &Kept, now: &ConnectionConfig) -> Option<String> {
     let lead = k.ended.as_deref().unwrap_or(CURSOR_CLOSED);
-    let why = match refusal(k, now, false)? {
-        Refusal::Tx => "it was read in a transaction in which something had changed, which another connection doesn't see",
-        Refusal::Statement(why) | Refusal::Other(why) => why,
-        Refusal::Session(kind) => return Some(format!("{lead}, and {}. Run it again on its own to load more rows.", session_has_state(&kind))),
+    // The reason it can't be read again and what to do first (the error's one line), then how its cursor ended
+    let (reason, why) = match refusal(k, now, false)? {
+        Refusal::Tx => ("it was read in a transaction that changed data".to_string(), "Another connection doesn't see that transaction's changes.".to_string()),
+        Refusal::Statement(reason, why) | Refusal::Other(reason, why) => (reason.to_string(), why.to_string()),
+        Refusal::Session(kind) => (format!("the console's session has a setting (it ran {kind})"), "A new connection doesn't have it.".into()),
     };
-    Some(format!("{lead}, and {why}. Run it again on its own to load more rows."))
+    Some(format!("{reason}. Run it again on its own to load more rows. {lead}. {why}"))
 }
 
 /// How a result's cursor ended when no statement of the console's says it: Commit, Roll back, grid edits or the transaction mode
@@ -213,7 +214,7 @@ impl AppState {
                 Ok(q)
             }
             Err(e) => Err(AppError::Quoted {
-                text: format!("{}, and reading it again on a connection of its own failed ({e}). Run it again on its own to load more rows.", k.ended.as_deref().unwrap_or(CURSOR_CLOSED)),
+                text: format!("reading it again on a connection of its own failed. Run it again on its own to load more rows. {}. The error: {e}", k.ended.as_deref().unwrap_or(CURSOR_CLOSED)),
                 log: format!("reading an earlier result again failed: {}", crate::logfile::error_kind(&e)),
             }),
         }
@@ -347,13 +348,13 @@ mod tests {
         assert_eq!(ended_refused(&k("select * from t", true, false), &src), None);
         assert_eq!(
             ended_refused(&k("select * from t", true, true), &src).as_deref(),
-            Some("Its cursor ended when the next statement ran (COMMIT), and it was read in a transaction in which something had changed, which another connection doesn't see. Run it again on its own to load more rows.")
+            Some("it was read in a transaction that changed data. Run it again on its own to load more rows. Its cursor ended when the next statement ran (COMMIT). Another connection doesn't see that transaction's changes.")
         );
         let e = ended_refused(&k("select nextval('s'), * from t", false, false), &src).unwrap();
-        assert!(e.contains("isn't a plain read") && e.ends_with("Run it again on its own to load more rows."), "{e}");
+        assert!(e.starts_with("it isn't a plain read. Run it again on its own to load more rows."), "{e}");
         let e = ended_refused(&Kept { ended: None, ..k("select * from t", false, true) }, &src).unwrap();
-        assert!(e.starts_with(CURSOR_CLOSED) && e.contains("this console's session has a setting a new connection doesn't (it ran SET)"), "{e}");
-        assert!(not_paged(Postgres, 500).starts_with("Only a query's rows"));
+        assert!(e.starts_with("the console's session has a setting (it ran SET). Run it again on its own") && e.contains(CURSOR_CLOSED), "{e}");
+        assert!(not_paged(Postgres, 500).starts_with("only a query's rows"));
     }
 
     /// A result that isn't the last of a run (#239): a later statement ended its cursor (COMMIT, ROLLBACK, SET, a change, DDL and
@@ -449,7 +450,7 @@ mod tests {
         // ended it says why at once, and so does each load-more and the count
         let sleep = if my { "select n, sleep(0) from t order by n" } else { "select n, pg_sleep(0) from t order by n" };
         for (tab, stmts, why) in [
-            ("txw", s(&["begin", "insert into fetch_more_earlier.u values (1)", big, "commit"]), "it was read in a transaction in which something had changed"),
+            ("txw", s(&["begin", "insert into fetch_more_earlier.u values (1)", big, "commit"]), "it was read in a transaction that changed data"),
             ("sleep", s(&[sleep, "select 1"]), "isn't a plain read"),
             // A later statement changed data or the session (not COMMIT, ROLLBACK or a schema pick): its next rows wouldn't line up
             ("set", s(&[big, set]), "a later statement changed data"),
@@ -486,7 +487,7 @@ mod tests {
         };
         let r = q(cut, "cut").await.unwrap();
         assert!(r.truncated && r.paging.result_id.is_none(), "{cut}");
-        assert!(r.paging.no_more.as_deref().unwrap().starts_with("Only a query's rows"), "{cut}");
+        assert!(r.paging.no_more.as_deref().unwrap().starts_with("only a query's rows"), "{cut}");
 
         // An unknown result
         let e = st.fetch_more("commit".into(), Some(u64::MAX), Some(500)).await.unwrap_err().to_string();
@@ -599,10 +600,10 @@ mod tests {
         let Some((st, _dir, _)) = fixture(kind, "kr_tx", &[func]).await else { return };
         let (id, said) = run_in(&st, kind, "kr_tx", "p", &["begin", "select drop_evens()", "select n from t order by n", "rollback"]).await;
         let said = said.expect("ROLLBACK says why at once");
-        assert!(said.contains("it was read in a transaction in which something had changed"), "{said}");
+        assert!(said.contains("it was read in a transaction that changed data"), "{said}");
         assert_eq!(st.fetch_more("p".into(), Some(id), Some(500)).await.unwrap_err().to_string(), said);
         let e = st.count_rows("p".into(), None, Some(id)).await.unwrap_err().to_string();
-        assert!(e.contains("in which something had changed"), "{e}");
+        assert!(e.contains("it was read in a transaction that changed data"), "{e}");
         drop_db(&st, kind, "kr_tx").await;
     }
 

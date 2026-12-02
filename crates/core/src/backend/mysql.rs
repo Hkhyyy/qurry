@@ -380,7 +380,7 @@ impl Backend for MySqlPool {
                 return Err(crate::audit::stopped(e, false));
             }
             let r = if prepared { sqlx::query(st).execute(&mut *tx).await } else { tx.execute(sqlx::raw_sql(st)).await };
-            let n = r.map_err(|e| AppError::Msg(format!("{e}\n→ {st}")))?.rows_affected();
+            let n = r.map_err(|e| crate::error::in_statement(e.into(), st))?.rows_affected();
             crate::session::check_exact_one(st, n, exact_one)?;
             shots.push(shot.map(|s| (s, n)));
             affected += n;

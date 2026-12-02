@@ -14,6 +14,10 @@ pub enum AppError {
     /// of it instead (logfile::error_kind of the server error)
     #[error("{text}")]
     Quoted { text: String, log: String },
+    /// Text for people around a database error, with that error's fields kept for the apps (`app_text`): a failed batch statement,
+    /// a write refused in a read-only transaction. The log says it by its SQLSTATE (logfile::error_kind)
+    #[error("{text}")]
+    Wrapped { text: String, fields: qurry_shared::error_text::ServerFields },
 }
 
 /// The GUI gets [`AppError::app_text`]
@@ -30,8 +34,17 @@ impl AppError {
         qurry_shared::error_text::with_fields(&self.to_string(), &self.server_fields())
     }
 
+    /// `text` for people, keeping this error's database fields for the apps: Wrapped when it has any, else Msg
+    pub fn wrapped(&self, text: String) -> AppError {
+        let fields = self.server_fields();
+        if fields == Default::default() { AppError::Msg(text) } else { AppError::Wrapped { text, fields } }
+    }
+
     fn server_fields(&self) -> qurry_shared::error_text::ServerFields {
         use qurry_shared::error_text::ServerFields;
+        if let AppError::Wrapped { fields, .. } = self {
+            return fields.clone();
+        }
         let AppError::Db(sqlx::Error::Database(d)) = self else { return ServerFields::default() };
         let own = |s: Option<&str>| s.map(str::to_string);
         if let Some(p) = d.try_downcast_ref::<sqlx::postgres::PgDatabaseError>() {
@@ -70,7 +83,8 @@ pub fn in_statement(e: AppError, st: &str) -> AppError {
         AppError::Db(sqlx::Error::Database(d)) => d.try_downcast_ref::<sqlx::postgres::PgDatabaseError>().and_then(|p| p.detail()),
         _ => None,
     };
-    AppError::Msg(match detail {
+    // Its SQLSTATE and the rest stay for the apps (#240): `[23505] ERROR: duplicate key …`
+    e.wrapped(match detail {
         Some(d) => format!("{e}\n{d}\n→ {st}"),
         None => format!("{e}\n→ {st}"),
     })
