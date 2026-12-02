@@ -1,4 +1,5 @@
 import { ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { GridRows } from "../lib/exportRows";
 import { Group, Panel, Separator, useDefaultLayout } from "react-resizable-panels";
 import { QueryResult, Dialect, DbKind, currentFirst } from "../lib/api";
 import { splitScript } from "../lib/sqlSplit";
@@ -133,7 +134,7 @@ interface Props {
   onFetchFull?: (entryId: string, cells: [number, number][]) => Promise<QueryResult | undefined>;
   /** Save a result's grid edits (the table tab's path), then run its statement again */
   onSubmit: (entryId: string, statements: string[]) => Promise<void>;
-  onExport: (sql: string) => void;
+  onExport: (sql: string, grid: GridRows) => void;
   onHistory: () => void;
   onTxMode: (manual: boolean) => void;
   onCommit: () => void;
@@ -558,7 +559,7 @@ export function ConsolePane(p: Props) {
                     onSubmit={(st) => p.onSubmit(active.id, st)}
                     onReload={() => execute([{ sql: active.sql, stmt: active.stmt, into: active.id }])}
                     onCancel={p.onCancel}
-                    onExport={() => p.onExport(active.sql)}
+                    onExport={(g) => p.onExport(active.sql, g)}
                     dialect={p.dialect}
                     widthsOf={active.id}
                     target={p.target}

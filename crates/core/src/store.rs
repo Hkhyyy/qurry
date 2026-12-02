@@ -830,7 +830,7 @@ impl Store {
     }
 
     /// settings.json: app settings the GUI and the TUI share. Keys this version doesn't know are kept
-    fn settings(&self) -> serde_json::Map<String, serde_json::Value> {
+    pub(crate) fn settings(&self) -> serde_json::Map<String, serde_json::Value> {
         fs::read_to_string(self.file("settings.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
     }
 
@@ -1211,7 +1211,7 @@ impl Store {
     }
 
     /// Change one key of settings.json, keeping the others
-    fn set_setting(&self, key: &str, value: serde_json::Value) -> AppResult<()> {
+    pub(crate) fn set_setting(&self, key: &str, value: serde_json::Value) -> AppResult<()> {
         let mut all = self.settings();
         all.insert(key.into(), value);
         self.write_settings(&all)

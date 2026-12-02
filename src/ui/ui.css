@@ -148,6 +148,14 @@
 .ui-check-note { margin-top: var(--ui-sp-1); padding-left: calc(13px + var(--ui-sp-2)); }
 .ui-radio-group { display: flex; flex-direction: column; gap: var(--ui-sp-2); }
 .ui-radio-group.row { flex-direction: row; gap: var(--ui-sp-5); }
+/* list: rows of a list (Export Data's formats); the radio itself hidden, the row selected, its hint at the right, the ring on the row */
+.ui-radio-group.list { gap: 0; padding: var(--ui-sp-2); background: var(--ui-bg); border: 1px solid var(--ui-border); border-radius: var(--ui-radius-md); }
+.ui-radio-group.list .ui-check { position: relative; min-height: var(--ui-h-md); padding: 0 var(--ui-sp-3); border-radius: var(--ui-radius-sm); white-space: nowrap; }
+.ui-radio-group.list .ui-check:hover { background: var(--ui-hover); }
+.ui-radio-group.list .ui-check:has(input:checked) { background: var(--ui-selected); }
+.ui-radio-group.list .ui-check:has(input:focus-visible) { outline: 2px solid var(--ui-focus); outline-offset: -2px; }
+.ui-radio-group.list input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: default; }
+.ui-radio-group.list .ui-check > .ui-text { margin-left: auto; padding-left: var(--ui-sp-4); }
 
 .ui-form-grid { display: grid; grid-template-columns: var(--ui-form-label, 120px) 1fr; gap: var(--ui-sp-3) var(--ui-sp-4); align-items: center; }
 .ui-form-grid > label:not(.ui-check) { color: var(--ui-text-muted); text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

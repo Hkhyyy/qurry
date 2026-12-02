@@ -2,7 +2,8 @@ import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "../../lib/api";
 import type { TransferJob } from "../../components/Transfer";
-import type { DataFormat } from "../../lib/transfer";
+import type { ExportChoice } from "../../components/ExportDialog";
+import type { GridRows } from "../../lib/exportRows";
 import { setExportReq, setImportReq, useDialogsStore } from "../dialogs/store";
 import type { Tab } from "../tabs/types";
 
@@ -33,17 +34,18 @@ export function useJobs({ setStatus }: { setStatus: (s: string) => void }) {
       setJobs((js) => js.filter((j) => j.id !== id));
     }
   };
-  const startExport = async (format: DataFormat, clipboard: boolean) => {
+  const startExport = async (c: ExportChoice) => {
     const r0 = exportReq;
     setExportReq(null);
     if (!r0) return;
     const label = `Export ${r0.name}`;
-    const r = await runJob(label, (job) => api.exportData(r0.target, r0.sql, format, clipboard, r0.name, r0.table, job));
+    const args = { id: r0.target, sql: r0.sql, format: c.format, options: c.options, path: c.path, defaultName: r0.name, table: r0.table, rows: c.rows, open: c.open };
+    const r = await runJob(label, (job) => api.exportData(args, job));
     if (!r) return;
     if (r.text !== null) {
       await navigator.clipboard.writeText(r.text);
       setStatus(`Copied ${r.rows} rows to the clipboard`);
-    } else setStatus(`Exported ${r.rows} rows to ${r.path}`);
+    } else setStatus(`Exported ${r.rows} rows to ${r.path}${r.openError ? ` (couldn't open it: ${r.openError})` : ""}`);
   };
   const startImport = async (table: string, create: boolean, columns: [number, string][], label: string) => {
     const r0 = importReq;
@@ -55,9 +57,10 @@ export function useJobs({ setStatus }: { setStatus: (s: string) => void }) {
     if (create) r0.refresh?.();
   };
 
-  const exportCsv = (tab: Tab | null) => {
+  /** Export Data… of a tab's result: its query, and from the grid its loaded rows and selection */
+  const exportCsv = (tab: Tab | null, grid?: GridRows) => {
     if (!tab?.lastSql) return;
-    setExportReq({ target: tab.target, sql: tab.lastSql, name: tab.kind === "table" ? tab.title : "result", table: tab.edit ? [tab.edit.schema, tab.edit.table] : null });
+    setExportReq({ target: tab.target, sql: tab.lastSql, name: tab.kind === "table" ? tab.title : "result", table: tab.edit ? [tab.edit.schema, tab.edit.table] : null, grid });
   };
   return { jobs, runJob, startExport, startImport, exportCsv };
 }

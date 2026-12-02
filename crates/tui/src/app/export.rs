@@ -1,0 +1,387 @@
+//! Export Data (x, #241): one form for the GUI's dialog — Format first, that format's settings, which rows, a file or the clipboard,
+//! Open after export, the preview of the first rows (the core's writer) and the focused field's ⓘ text. The options, the folder
+//! and the choices are the GUI's (settings.json "export"), saved when it exports
+use super::{App, Popup};
+use qurry_core::db::ColumnInfo;
+use qurry_core::export::{self, ExportOptions, ExportPrefs, ExportPreview, ExportSpec, Eol, Quote, PREVIEW_ROWS};
+use qurry_core::store::DbKind;
+use qurry_core::transfer::{Dest, Format};
+use serde_json::Value;
+
+/// What to export: (connection target, SQL, name, table for SQL INSERT)
+pub type Source = (String, String, String, Option<(String, String)>);
+/// Columns and rows as read
+pub type Rows = (Vec<ColumnInfo>, Vec<Vec<Value>>);
+/// A grid's loaded rows and its selection (rows, columns as data indexes)
+pub type GridPick = (Rows, Option<(Vec<usize>, Vec<usize>)>);
+
+/// A field of the form
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Field {
+    Format,
+    Separator,
+    Quote,
+    Eol,
+    NullText,
+    Header,
+    Bom,
+    Zeros,
+    Sheet,
+    Table,
+    Pretty,
+    MultiRow,
+    Rows,
+    To,
+    File,
+    Open,
+}
+
+/// Which rows: all (the query runs again), the grid's loaded ones, its selection
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    All,
+    Loaded,
+    Selection,
+}
+
+/// The settings rows the tallest format (CSV) has: every format's form is that tall, so switching doesn't move it
+pub const SETTINGS_ROWS: usize = 7;
+
+const SEPARATORS: [(&str, &str); 4] = [(",", ", comma"), (";", "; semicolon"), ("\t", "tab"), ("|", "| pipe")];
+
+pub struct ExportForm {
+    pub src: Source,
+    pub kind: DbKind,
+    /// The grid's loaded rows and its selection (rows, columns as data indexes), when exported from a grid
+    pub grid: Option<GridPick>,
+    /// The first rows of a source no grid holds (the explorer's table), read for the preview
+    pub sample: Option<Rows>,
+    pub prefs: ExportPrefs,
+    pub path: String,
+    pub scope: Scope,
+    pub sel: usize,
+    /// Why the preview couldn't be read
+    pub message: Option<String>,
+}
+
+impl ExportForm {
+    pub fn format(&self) -> Format {
+        self.prefs.format
+    }
+
+    pub fn options(&self) -> ExportOptions {
+        self.prefs.options(self.format())
+    }
+
+    fn set(&mut self, f: impl FnOnce(&mut ExportOptions)) {
+        let mut o = self.options();
+        f(&mut o);
+        self.prefs.formats.insert(self.format(), o);
+    }
+
+    /// Excel goes to a file only
+    pub fn clipboard(&self) -> bool {
+        self.prefs.clipboard && self.format() != Format::Xlsx
+    }
+
+    /// The fields in order: Format, the format's settings, then Rows, To, File, Open after export
+    pub fn fields(&self) -> Vec<Field> {
+        use Field as F;
+        let settings: &[Field] = match self.format() {
+            Format::Csv => &[F::Separator, F::Quote, F::Eol, F::NullText, F::Header, F::Bom, F::Zeros],
+            Format::Tsv => &[F::Quote, F::Eol, F::NullText, F::Header, F::Bom, F::Zeros],
+            Format::Xlsx => &[F::Sheet, F::Header],
+            Format::Json => &[F::Pretty],
+            Format::Sql => &[F::Table, F::MultiRow],
+            Format::Markdown => &[F::NullText],
+        };
+        [&[F::Format][..], settings, &[F::Rows, F::To, F::File, F::Open]].concat()
+    }
+
+    pub fn focused(&self) -> Field {
+        let f = self.fields();
+        f[self.sel.min(f.len() - 1)]
+    }
+
+    pub fn label(f: Field) -> &'static str {
+        match f {
+            Field::Format => "Format",
+            Field::Separator => "Separator",
+            Field::Quote => "Quote values",
+            Field::Eol => "Line separator",
+            Field::NullText => "NULL text",
+            Field::Header => "Column header",
+            Field::Bom => "UTF-8 BOM",
+            Field::Zeros => "Keep leading zeros for Excel",
+            Field::Sheet => "Sheet name",
+            Field::Table => "Table",
+            Field::Pretty => "Pretty print",
+            Field::MultiRow => "Multi-row INSERT",
+            Field::Rows => "Rows",
+            Field::To => "To",
+            Field::File => "File",
+            Field::Open => "Open after export",
+        }
+    }
+
+    /// Typed into (the rest are picked with ←→ / Space)
+    pub fn is_text(f: Field) -> bool {
+        matches!(f, Field::NullText | Field::Sheet | Field::Table | Field::File)
+    }
+
+    /// Doesn't apply now (drawn dim, doesn't change): the file's fields while to the clipboard, Clipboard for Excel stays off
+    pub fn disabled(&self, f: Field) -> bool {
+        matches!(f, Field::File | Field::Open) && self.clipboard()
+    }
+
+    fn scope_label(&self, s: Scope) -> String {
+        match (s, &self.grid) {
+            (Scope::All, _) => "all rows".into(),
+            (Scope::Loaded, Some(((_, rows), _))) => format!("loaded · {}", qurry_core::format::thousands(rows.len() as u64)),
+            (Scope::Selection, Some((_, Some((r, c))))) => format!("selection · {} × {}", r.len(), c.len()),
+            (Scope::Loaded, None) => "loaded".into(),
+            (Scope::Selection, _) => "selection".into(),
+        }
+    }
+
+    /// The scopes this export has: all; loaded from a grid; selection when the grid has one
+    fn scopes(&self) -> Vec<Scope> {
+        let mut s = vec![Scope::All];
+        if let Some((_, pick)) = &self.grid {
+            s.push(Scope::Loaded);
+            if pick.is_some() {
+                s.push(Scope::Selection);
+            }
+        }
+        s
+    }
+
+    /// The value as drawn: ◂ a choice ▸, [x] / [ ], text (an empty one says what it means)
+    pub fn value(&self, f: Field) -> String {
+        let o = self.options();
+        let choice = |v: &str| format!("◂ {v} ▸");
+        let check = |on: bool| format!("[{}]", if on { "x" } else { " " });
+        let text = |v: &str, empty: &str| if v.is_empty() { format!("({empty})") } else { v.to_string() };
+        match f {
+            Field::Format => choice(self.format().label()),
+            Field::Separator => choice(SEPARATORS.iter().find(|s| s.0 == o.separator).map_or(o.separator.as_str(), |s| s.1)),
+            Field::Quote => choice(if o.quote == Quote::Always { "always" } else { "when needed" }),
+            Field::Eol => choice(if o.eol == Eol::Crlf { "CRLF (Windows)" } else { "LF (macOS, Linux)" }),
+            Field::NullText => text(&o.null_text, "empty"),
+            Field::Header => check(o.header),
+            Field::Bom => check(o.bom),
+            Field::Zeros => check(o.leading_zeros),
+            Field::Sheet => text(&o.sheet, &self.src.2),
+            Field::Table => text(&o.table, &self.source_table()),
+            Field::Pretty => check(o.pretty),
+            Field::MultiRow => check(o.multi_row),
+            Field::Rows => choice(&self.scope_label(self.scope)),
+            Field::To => choice(if self.clipboard() { "clipboard" } else { "file" }),
+            Field::File => self.path.clone(),
+            Field::Open => check(self.prefs.open_after && !self.clipboard()),
+        }
+    }
+
+    fn source_table(&self) -> String {
+        match &self.src.3 {
+            Some((s, t)) if !s.is_empty() => format!("{s}.{t}"),
+            Some((_, t)) => t.clone(),
+            None => "result".into(),
+        }
+    }
+
+    /// What the focused field means (the GUI's ⓘ, said once)
+    pub fn info(&self) -> &'static str {
+        match self.focused() {
+            Field::Format => match self.format() {
+                Format::Xlsx => "Text columns stay text, so 01012341234 and 01234 keep their zeros; numbers and dates stay numbers and dates; NULL is an empty cell. Each format keeps its own settings.",
+                Format::Json => "An array of objects, one per row; numbers stay numbers, NULL is null. Each format keeps its own settings.",
+                Format::Sql => "One INSERT per row; text and dates are quoted, so leading zeros stay. Each format keeps its own settings.",
+                Format::Markdown => "A table for docs, issues and pull requests. Each format keeps its own settings.",
+                Format::Tsv => "Tab-separated text: pastes into a spreadsheet as cells. Each format keeps its own settings.",
+                Format::Csv => "Comma-separated text, for spreadsheets and other tools. Each format keeps its own settings.",
+            },
+            Field::Zeros => "Digits that start with 0 (01012341234, 01234) are written as =\"01012341234\", so Excel keeps them as text; other apps read it as it is. For a file only Excel opens, export Excel (.xlsx).",
+            Field::Bom => "Lets Excel on Windows read 한글 and other non-ASCII text. Some tools show it as a stray character at the start.",
+            Field::Header if self.format() == Format::Xlsx => "Bold, and stays in view while scrolling.",
+            Field::Pretty => "Indented, one key per line. Off: one row per line, smaller.",
+            Field::MultiRow => "One INSERT for up to 1,000 rows: faster to run, harder to edit by hand.",
+            Field::Rows => "All rows runs the query again; loaded: the rows the grid holds; selection: the selected cells' rows and columns.",
+            Field::To => "Clipboard: up to 64 MB (over SSH through the terminal). Excel is always a file; to paste into a sheet, copy TSV.",
+            _ => "",
+        }
+    }
+
+    /// ←→ / Space on a picked field: the next (or previous) value
+    pub fn change(&mut self, f: Field, back: bool) {
+        let step = |n: usize, i: usize| if back { (i + n - 1) % n } else { (i + 1) % n };
+        match f {
+            Field::Format => {
+                let i = Format::ALL.iter().position(|x| *x == self.format()).unwrap_or(0);
+                self.set_format(Format::ALL[step(Format::ALL.len(), i)]);
+            }
+            Field::Separator => self.set(|o| {
+                let i = SEPARATORS.iter().position(|s| s.0 == o.separator).unwrap_or(0);
+                o.separator = SEPARATORS[step(SEPARATORS.len(), i)].0.into();
+            }),
+            Field::Quote => self.set(|o| o.quote = if o.quote == Quote::Always { Quote::Needed } else { Quote::Always }),
+            Field::Eol => self.set(|o| o.eol = if o.eol == Eol::Crlf { Eol::Lf } else { Eol::Crlf }),
+            Field::Header => self.set(|o| o.header = !o.header),
+            Field::Bom => self.set(|o| o.bom = !o.bom),
+            Field::Zeros => self.set(|o| o.leading_zeros = !o.leading_zeros),
+            Field::Pretty => self.set(|o| o.pretty = !o.pretty),
+            Field::MultiRow => self.set(|o| o.multi_row = !o.multi_row),
+            Field::Rows => {
+                let s = self.scopes();
+                let i = s.iter().position(|x| *x == self.scope).unwrap_or(0);
+                self.scope = s[step(s.len(), i)];
+            }
+            Field::To if self.format() != Format::Xlsx => self.prefs.clipboard = !self.prefs.clipboard,
+            Field::Open if !self.clipboard() => self.prefs.open_after = !self.prefs.open_after,
+            _ => {}
+        }
+    }
+
+    /// The format, the file's extension with it; the focus stays on Format
+    pub fn set_format(&mut self, f: Format) {
+        self.prefs.format = f;
+        let p = std::path::Path::new(&self.path);
+        self.path = p.with_extension(f.ext()).to_string_lossy().into_owned();
+    }
+
+    /// The text field's value to type into
+    pub fn text_mut(&mut self, f: Field, edit: impl FnOnce(&mut String)) {
+        match f {
+            Field::File => edit(&mut self.path),
+            Field::NullText => self.set(|o| edit(&mut o.null_text)),
+            Field::Sheet => self.set(|o| edit(&mut o.sheet)),
+            Field::Table => self.set(|o| edit(&mut o.table)),
+            _ => {}
+        }
+    }
+
+    /// The rows a scope writes: None for all rows (the query runs again)
+    pub fn rows(&self) -> Option<Rows> {
+        let ((cols, rows), pick) = self.grid.as_ref()?;
+        match (self.scope, pick) {
+            (Scope::All, _) => None,
+            (Scope::Selection, Some((r, c))) => {
+                let c: Vec<usize> = c.iter().copied().filter(|&c| c < cols.len()).collect();
+                let rows = r.iter().filter_map(|&r| rows.get(r)).map(|row| c.iter().map(|&c| row.get(c).cloned().unwrap_or(Value::Null)).collect()).collect();
+                Some((c.iter().map(|&c| cols[c].clone()).collect(), rows))
+            }
+            _ => Some((cols.clone(), rows.clone())),
+        }
+    }
+
+    /// The preview: the scope's rows (all rows: the loaded ones, or the source's first rows), the first few, through the core's writer
+    pub fn preview(&self) -> Option<ExportPreview> {
+        let rows = match (self.scope, &self.grid) {
+            (Scope::All, Some(((c, r), _))) => Some((c.clone(), r.iter().take(PREVIEW_ROWS).cloned().collect())),
+            (_, Some(_)) => self.rows(),
+            (_, None) => self.sample.clone(),
+        }?;
+        let n = rows.1.len().min(PREVIEW_ROWS);
+        Some(export::preview(self.format(), &self.options(), self.kind, &rows.0, &rows.1[..n]))
+    }
+}
+
+impl App {
+    /// x: the Export form for the selected table or the current tab, from the remembered choices
+    pub fn export_start(&mut self) {
+        let Some((src, grid, kind)) = self.export_source() else {
+            self.status = "Select a table, or open a table or console tab to export".into();
+            return;
+        };
+        let prefs = self.state.store.export_prefs();
+        let name = src.2.split_whitespace().next().unwrap_or("result").to_string();
+        let path = prefs.file(&name, prefs.format);
+        let explorer = grid.is_none();
+        let (target, sql) = (src.0.clone(), src.1.clone());
+        self.popup = Some(Popup::Export(Box::new(ExportForm { src, kind, grid, sample: None, prefs, path, scope: Scope::All, sel: 0, message: None })));
+        if explorer {
+            let st = self.state.clone();
+            self.spawn(async move { st.export_sample(target, sql).await.map_err(|e| e.to_string()) }, |a, r| {
+                if let Some(Popup::Export(f)) = a.popup_under() {
+                    match r {
+                        Ok(q) => f.sample = Some((q.columns, q.rows)),
+                        Err(e) => f.message = Some(e),
+                    }
+                }
+            });
+        }
+    }
+
+    /// Enter: export, asking first when the file is there already
+    pub fn export_submit(&mut self, form: Box<ExportForm>) {
+        let file = (!form.clipboard()).then(|| form.path.trim().to_string());
+        match file {
+            Some(p) if p.is_empty() => {
+                self.status = "Type the file to export to".into();
+                self.popup = Some(Popup::Export(form));
+            }
+            Some(p) if export::expand_path(&p).exists() => {
+                let name = std::path::Path::new(&p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(p);
+                self.popup = Some(Popup::Confirm { text: format!("{name} already exists. Replace it?"), sql: None, on_yes: Box::new(move |a: &mut App| a.export_run(form)), opened: None });
+            }
+            _ => self.export_run(form),
+        }
+    }
+
+    fn export_run(&mut self, form: Box<ExportForm>) {
+        let ExportForm { src: (target, sql, name, table), prefs, path, .. } = &*form;
+        let clipboard = form.clipboard();
+        let dest = if clipboard { Dest::Clipboard } else { Dest::File(export::expand_path(path)) };
+        let saved = ExportPrefs { dir: if clipboard { prefs.dir.clone() } else { export::dir_of(path) }, ..prefs.clone() };
+        let unsaved = self.state.store.set_export_prefs(&saved).err().map(|e| format!(" (settings not saved: {e})")).unwrap_or_default();
+        let spec = ExportSpec { format: form.format(), options: form.options(), dest: dest.clone(), table: table.clone(), name: name.clone() };
+        let (label, open) = (format!("Export {name}"), prefs.open_after && !clipboard);
+        let to = match &dest {
+            Dest::File(p) => format!(" to {}", p.display()),
+            Dest::Clipboard => String::new(),
+        };
+        let job = self.start_job(&label);
+        let (st, j2, target, sql, rows) = (self.state.clone(), job.clone(), target.clone(), sql.clone(), form.rows());
+        self.spawn(
+            async move {
+                match rows {
+                    Some((c, r)) => st.export_rows(&target, &c, &r, spec, j2).await,
+                    None => st.export(target, sql, spec, j2).await,
+                }
+            },
+            move |a, r| {
+                a.end_job(&job);
+                match r {
+                    Ok(e) => match e.text {
+                        Some(text) => {
+                            crate::input::copy(a, &text);
+                            a.status = format!("Copied {} rows ({} KB) to the clipboard", qurry_core::format::thousands(e.rows), qurry_core::format::thousands(text.len() as u64 / 1024));
+                        }
+                        None => {
+                            a.status = format!("Exported {} rows{to}", qurry_core::format::thousands(e.rows));
+                            if let (true, Dest::File(p)) = (open, &dest)
+                                && let Err(e) = open_file(p)
+                            {
+                                a.status += &format!(" (couldn't open it: {e})");
+                            }
+                        }
+                    },
+                    Err(e) => a.status = format!("{label}: {e}"),
+                }
+                a.status += &unsaved;
+            },
+        );
+    }
+}
+
+/// Open after export: the file in its app (`open` / `xdg-open`, fixed argv, no shell). Over SSH (and in tests) nothing opens
+fn open_file(p: &std::path::Path) -> std::io::Result<()> {
+    if cfg!(test) || std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some() {
+        return Ok(());
+    }
+    let null = std::process::Stdio::null;
+    let mut child = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" }).arg(p).stdin(null()).stdout(null()).stderr(null()).spawn()?;
+    // Reaped off the UI thread so it doesn't linger as a zombie
+    drop(std::thread::spawn(move || child.wait()));
+    Ok(())
+}

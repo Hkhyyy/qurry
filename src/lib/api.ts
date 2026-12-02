@@ -380,8 +380,18 @@ export const api = {
   importPicked: (picked: boolean[]) => invoke<{ added: number; updated: number; message: string }>("import_picked", { picked }),
   saveTextFile: (defaultName: string, text: string) => invoke<string | null>("save_text_file", { defaultName, text }),
   /** Data export: file (save dialog) or clipboard text. null if the save dialog is closed. Progress via the "transfer-progress" event */
-  exportData: (id: string, sql: string, format: DataFormat, clipboard: boolean, defaultName: string, table: [string, string] | null, job: string) =>
-    invoke<{ rows: number; path: string | null; text: string | null } | null>("export_data", { id, sql, format, clipboard, defaultName, table, job }),
+  exportData: (a: { id: string; sql: string; format: DataFormat; options: ExportOptions; path: string | null; defaultName: string; table: [string, string] | null; rows: ExportRows | null; open: boolean }, job: string) =>
+    invoke<{ rows: number; path: string | null; text: string | null; openError: string | null }>("export_data", { ...a, job }),
+  /** The Export dialog's remembered choices and each format's options (settings.json "export", shared with the TUI) */
+  exportPrefs: () => invoke<ExportPrefs>("export_prefs"),
+  saveExportPrefs: (prefs: ExportPrefs) => invoke<void>("save_export_prefs", { prefs }),
+  /** The first rows as the format writes them (the export's own writer) */
+  exportPreview: (id: string, format: DataFormat, options: ExportOptions, rows: ExportRows) => invoke<ExportPreview>("export_preview", { id, format, options, columns: rows.columns, rows: rows.rows }),
+  /** The first rows of a source no grid holds (an export from the Database Explorer), read only */
+  exportSample: (id: string, sql: string) => invoke<QueryResult>("export_sample", { id, sql }),
+  /** Choose…: the save dialog → the path, null if closed */
+  pickExportPath: (path: string, format: DataFormat) => invoke<string | null>("pick_export_path", { path, format }),
+  exportPathExists: (path: string) => invoke<boolean>("export_path_exists", { path }),
   cancelJob: (job: string) => invoke<void>("cancel_job", { job }),
   /** Pick a file to import → (path, preview). The backend remembers the picked file */
   pickDataFile: () => invoke<[string, DataPreview] | null>("pick_data_file"),
@@ -558,6 +568,26 @@ export const dba = {
   actionSql: (id: string, template: string, row: Record<string, string>) => invoke<string>("dba_action_sql", { id, template, row }),
   explain: (id: string, query: string) => invoke<string>("dba_explain", { id, query }),
 };
+
+/** One format's options (core export::ExportOptions); each format reads its own. Empty table / sheet: the source's */
+export interface ExportOptions {
+  header: boolean;
+  nullText: string;
+  separator: string;
+  quote: "needed" | "always";
+  eol: "lf" | "crlf";
+  bom: boolean;
+  leadingZeros: boolean;
+  sheet: string;
+  pretty: boolean;
+  table: string;
+  multiRow: boolean;
+}
+export interface ExportPrefs { format: DataFormat; clipboard: boolean; openAfter: boolean; dir: string; formats: Partial<Record<DataFormat, ExportOptions>> }
+/** Rows to write as they are (the grid's loaded rows or its selection), or to preview */
+export interface ExportRows { columns: ColumnInfo[]; rows: Cell[][] }
+export interface SheetCell { text: string; kind: "text" | "number" | "date" | "bool" | "empty" | "header" }
+export interface ExportPreview { text: string | null; sheet: SheetCell[][] | null }
 
 export interface DataPreview { format: DataFormat; columns: string[]; rows: (string | null)[][]; bytes: number }
 /** columns: [file column index, table column]. create = new table (all columns text) */

@@ -24,6 +24,7 @@ pub mod dsn;
 pub mod ddl;
 pub mod editable;
 pub mod erd;
+pub mod export;
 pub mod error;
 /// What the console runs (Query Execution settings), shared with the GUI through WASM
 pub use qurry_shared::exec;

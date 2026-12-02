@@ -199,7 +199,7 @@ Windows/Linux 에서는 `⌘` 를 `Ctrl`, `⌥` 를 `Alt` 로 읽으세요.
 | `—` | Generate UPDATE Statement |
 | `—` | Generate DELETE Statement |
 | `—` | Truncate… |
-| `—` | Export Table Data… |
+| `—` | Export Table Data… (CSV, TSV, Excel, JSON, SQL INSERT, Markdown) |
 | `—` | Import Data into New Table… |
 | `—` | Sessions & Locks |
 | `—` | Slow Queries |
@@ -256,7 +256,7 @@ Windows/Linux 에서는 `⌘` 를 `Ctrl`, `⌥` 를 `Alt` 로 읽으세요.
 | `—` | Commit |
 | `—` | Roll Back |
 | `—` | Explain Analyse |
-| `—` | Export Data… |
+| `—` | Export Data… (CSV, TSV, Excel, JSON, SQL INSERT, Markdown; all, loaded or selected rows) |
 | `—` | Copy as IN List |
 | `—` | Count Rows |
 | `—` | AI Search (RAG)… |

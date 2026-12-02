@@ -330,14 +330,12 @@ impl App {
                 }
             }
             PAction::Run { stmts, spans, explain } => self.run_marked(stmts, spans, explain, false),
-            PAction::ExportFormat(f) => self.export_dest(f),
             PAction::Dba(r) => self.dba_open(r),
             PAction::InsertSql(q) => self.insert_sql(q),
             PAction::OpenUndo { conn, db, undo, note } => self.open_undo(conn, db, undo, note, shown),
             PAction::Pick(v) => self.flow_pick(v),
             PAction::DbaSql(t) => self.dba_sql(t),
             PAction::DbaExplain => self.dba_explain(),
-            PAction::ExportTo(f, clipboard) => self.export_to(f, clipboard),
             PAction::Exec(e) => {
                 self.exec = e;
                 self.palette_exec();

@@ -177,6 +177,7 @@ pub(super) fn draw_popup(f: &mut Frame, app: &mut App) {
             f.render_widget(List::new(items).block(panel(fit_hints(&hint, list.width.saturating_sub(2)), true)), list);
         }
         Popup::ConnForm(form) => draw_conn_form(f, area, form),
+        Popup::Export(form) => super::export::draw(f, area, form),
         Popup::Params { fields, sel, preview, kind, .. } => draw_params(f, area, fields, *sel, preview, *kind),
     }
 }

@@ -75,7 +75,7 @@ async fn q_tab(st: &AppState, tab_id: &str, sql: &str) -> db::QueryResult {
 
 async fn export(st: &AppState, sql: &str, format: Format, table: Option<(&str, &str)>) -> String {
     let table = table.map(|(s, t)| (s.to_string(), t.to_string()));
-    let r = st.export(ID.into(), sql.into(), format, Dest::Clipboard, table, format!("{format:?}")).await.unwrap();
+    let r = st.export(ID.into(), sql.into(), qurry_core::transfer::ExportSpec::new(format, Dest::Clipboard, table), format!("{format:?}")).await.unwrap();
     r.text.unwrap()
 }
 
@@ -129,8 +129,8 @@ async fn compare_refuses_mixed_kinds_and_redis_offline() {
 #[tokio::test]
 async fn export_and_fake_fill_check_arguments_offline() {
     let st = offline("mysql").await;
-    let e = err(st.export("mysql".into(), "select 1".into(), Format::Xlsx, Dest::Clipboard, None, "j".into()).await);
-    assert!(e.contains("import only"), "{e}");
+    let e = err(st.export("mysql".into(), "select 1".into(), qurry_core::transfer::ExportSpec::new(Format::Xlsx, Dest::Clipboard, None), "j".into()).await);
+    assert!(e.contains("Excel goes to a file"), "{e}");
     let e = err(st.fake_fill("mysql".into(), "d".into(), "t".into(), 0).await);
     assert!(e.contains("Choose 1 to"), "{e}");
 }
@@ -398,7 +398,7 @@ async fn jobs(st: &Matrix, schema: &str) -> u64 {
 
     // Export: a job registered beforehand keeps the progress total
     let job = st.start_job("je");
-    let csv = st.export(ID.into(), "select id, name, total, doubled from items order by id".into(), Format::Csv, Dest::Clipboard, None, "je".into()).await.unwrap();
+    let csv = st.export(ID.into(), "select id, name, total, doubled from items order by id".into(), qurry_core::transfer::ExportSpec::new(Format::Csv, Dest::Clipboard, None), "je".into()).await.unwrap();
     assert_eq!(csv.text.unwrap(), "id,name,total,doubled\n1,a,1.50,2\n2,b,2.25,4\n3,c,3.00,6\n");
 
     // Audit: the undo of a delete inserts the rows back without the generated column
