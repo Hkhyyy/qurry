@@ -24,7 +24,7 @@ fn untab(s: &str) -> String {
 
 /// The preview's lines: the text, or Excel's sheet as columns (text left, numbers and dates right)
 fn preview_lines(form: &ExportForm) -> Vec<String> {
-    let Some(p) = form.preview() else { return vec![form.message.clone().unwrap_or_else(|| "Reading the first rows…".into())] };
+    let Some(p) = form.preview() else { return vec![if form.message.is_some() { String::new() } else { "Reading the first rows…".into() }] };
     if let Some(text) = p.text {
         return text.lines().map(untab).collect();
     }
@@ -90,6 +90,11 @@ pub(super) fn draw(f: &mut Frame, area: Rect, form: &ExportForm) {
     f.render_widget(block.style(Style::default().bg(POPUP_BG)), r);
     // Each line one row, cut at the right edge as the grid's are
     f.render_widget(Paragraph::new(body).scroll((top, 0)), body_r);
-    f.render_widget(Paragraph::new(Line::styled(form.info(), Style::default().fg(DIM))).wrap(Wrap { trim: false }), info_r);
+    // An error's one line (#240), ⌃d its Details (typing goes to the fields, as in the data source form); else the focused field's ⓘ
+    let info = match &form.message {
+        Some(m) => Paragraph::new(error_line(m, Some(&disp("⌃d")), &[], info_r.width)),
+        None => Paragraph::new(Line::styled(form.info(), Style::default().fg(DIM))).wrap(Wrap { trim: false }),
+    };
+    f.render_widget(info, info_r);
     f.render_widget(Paragraph::new(keys), keys_r);
 }

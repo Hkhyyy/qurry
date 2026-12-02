@@ -6,8 +6,17 @@ use crate::app::export::ExportForm;
 pub(super) fn key(app: &mut App, mut form: Box<ExportForm>, k: KeyEvent) {
     let n = form.fields().len();
     let f = form.focused();
+    // A key that changes the form answers the error it shows; one that read no preview stays (nothing would show it again)
+    if (form.grid.is_some() || form.sample.is_some()) && !matches!(k.code, KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::BackTab) && !k.modifiers.contains(KeyModifiers::CONTROL) {
+        form.message = None;
+    }
     match k.code {
         KeyCode::Esc => return,
+        KeyCode::Char('d') if k.modifiers.contains(KeyModifiers::CONTROL) && form.message.is_some() => {
+            let text = form.message.clone().unwrap_or_default();
+            app.popup = Some(Popup::Export(form));
+            return app.error_details(&text, None);
+        }
         KeyCode::Enter => return app.export_submit(form),
         KeyCode::Down | KeyCode::Tab => form.sel = (form.sel + 1) % n,
         KeyCode::Up | KeyCode::BackTab => form.sel = (form.sel + n - 1) % n,
@@ -155,5 +164,59 @@ mod tests {
         focus(&mut h, Field::Open);
         let small = h.screen(80, 24);
         assert!(small.contains("Open after export") && small.contains(" 6/6 "), "{small}");
+    }
+
+    /// A DELETE … RETURNING's result exports only the rows the grid holds: All rows would run the DELETE again (#241 review)
+    #[tokio::test]
+    async fn a_change_exports_its_rows_never_all() {
+        let mut h = customers().await;
+        let id = h.console_with("delete from customer where id < 3 returning *", 0, 5);
+        let res = qurry_core::db::QueryResult {
+            columns: vec!["id".into(), "phone".into()],
+            rows: vec![vec![serde_json::json!(1), serde_json::json!("01012341234")], vec![serde_json::json!(2), serde_json::json!("01098765432")]],
+            rows_affected: 2, truncated: false, elapsed_ms: 1, has_result_set: true, in_transaction: false, warning: None, editable: None,
+            notices: vec![], cut: vec![], paging: Default::default(),
+        };
+        if let Some(crate::app::TabKind::Console(c)) = h.app.tabs.iter_mut().find(|t| t.id == id).map(|t| &mut t.kind) {
+            c.results.ran(1, Some(0), None, String::new(), String::new(), "customer".into(), crate::grid::Grid::new(res));
+        }
+        h.app.focus = crate::app::Focus::Grid;
+        h.key("x");
+        assert_eq!(form(&mut h).scope, Scope::Loaded);
+        focus(&mut h, Field::Rows);
+        for _ in 0..3 {
+            h.key("Right");
+            assert_ne!(form(&mut h).scope, Scope::All);
+        }
+        assert_eq!(form(&mut h).info(), qurry_shared::guard::RERUN_NOT_READ);
+    }
+
+    /// A relative path stays in the form with why (its one line, ⌃d its Details); a full one gets the format's extension
+    #[tokio::test]
+    async fn only_a_full_path_and_the_extension_follows_the_format() {
+        let mut h = customers().await;
+        h.key("x");
+        form(&mut h).prefs.open_after = false;
+        form(&mut h).path = "report.csv".into();
+        h.key("Enter");
+        assert_eq!(form(&mut h).message.as_deref(), Some("Type a full path or ~/…"));
+        assert!(h.screen(120, 40).contains("✗ Type a full path or ~/…"));
+        h.key("Ctrl+D");
+        assert!(matches!(h.app.popup, Some(Popup::Note { .. })), "Error Details over the form");
+        h.key("Esc");
+        let dir = std::env::temp_dir().join(format!("qurry-export-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        focus(&mut h, Field::File);
+        form(&mut h).path = dir.join("customer").to_string_lossy().into_owned();
+        h.key("Backspace");
+        h.key("r");
+        assert!(form(&mut h).message.is_none(), "editing answers it");
+        focus(&mut h, Field::Rows);
+        h.key("Right");
+        h.key("Enter");
+        h.settle().await;
+        assert!(std::fs::read_to_string(dir.join("customer.csv")).unwrap().contains("01012341234"), "{}", h.app.status);
+        assert_eq!(h.app.state.store.export_prefs().dir, dir.to_string_lossy(), "the folder is kept");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
