@@ -1321,7 +1321,7 @@ mod tests {
         run(format!("update {s}.t set v = 13 where id = 1")).await.unwrap();
         kill().await;
         let e = st.commit_tx("m".into()).await.unwrap_err().to_string();
-        assert!(e.contains("unknown whether") && e.contains("Check"), "{e}");
+        assert!(e.contains("outcome is unknown") && e.contains("Check"), "{e}");
         assert_eq!(log(2), [COMMIT_UNKNOWN.to_string(), format!("update {s}.t set v = 13 where id = 1")]);
         let cut = st.audit_log(None, String::new(), 1).remove(0);
         assert!(cut.error.is_some() && !cut.started, "{cut:?}");

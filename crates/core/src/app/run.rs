@@ -1021,7 +1021,7 @@ mod tests {
             assert!(q(full, &tab).await.unwrap().truncated);
             st.disconnect("d".into()).await.unwrap();
             let e = st.fetch_more(tab.clone(), None, Some(500)).await.unwrap_err().to_string();
-            assert!(e.contains("the console's old session had a setting a new connection doesn't (it ran ") && e.ends_with("Run the query again to load more rows."), "{c}: {e}");
+            assert!(e.contains("the old session had a setting (it ran ") && e.contains("Run the query again to load more rows."), "{c}: {e}");
             assert!(st.sessions.read().await.get(&tab).is_none(), "{c}: refused before opening a session");
             // Run again: a new session without the change, and its result goes on after a reconnect
             assert!(q(full, &tab).await.unwrap().truncated);

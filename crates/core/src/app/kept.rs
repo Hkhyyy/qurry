@@ -468,7 +468,8 @@ mod tests {
                 said = r.paging.ended.map(|e| e.why).or(said);
             }
             let said = said.unwrap_or_else(|| panic!("{tab}: said at once"));
-            assert!(said.starts_with("Its cursor ended when the next statement ran (") && said.contains(why) && said.ends_with("Run it again on its own to load more rows."), "{tab}: {said}");
+            // #240: the short reason and the action lead, the rest follows
+            assert!(said.split(". ").next().is_some_and(|lead| lead.contains(why)) && said.contains("Run it again on its own to load more rows.") && said.contains("Its cursor ended when the next statement ran ("), "{tab}: {said}");
             for _ in 0..2 {
                 assert_eq!(st.fetch_more(tab.into(), id, Some(500)).await.unwrap_err().to_string(), said, "{tab}");
             }
