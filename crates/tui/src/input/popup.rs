@@ -303,6 +303,12 @@ pub(super) fn popup_key(app: &mut App, k: KeyEvent) {
                     });
                 }
                 KeyCode::Char('t') if k.modifiers.contains(KeyModifiers::CONTROL) => test_form(app, &mut form),
+                // A failed test's Details (#240; i would type into the field)
+                KeyCode::Char('d') if k.modifiers.contains(KeyModifiers::CONTROL) && form.message.as_ref().is_some_and(|m| !m.0) => {
+                    let text = form.message.as_ref().map(|m| m.1.trim_start_matches("✕ ").to_string()).unwrap_or_default();
+                    app.popup = Some(Popup::ConnForm(form));
+                    return app.error_details(&text, None);
+                }
                 KeyCode::Char('s') if k.modifiers.contains(KeyModifiers::CONTROL) => return save_form(app, form),
                 KeyCode::Enter => return save_form(app, form),
                 // A disabled field (ConnForm::disabled) doesn't change
@@ -366,6 +372,14 @@ pub(super) fn popup_key(app: &mut App, k: KeyEvent) {
 /// the scroll in range). A Note closing goes back to what it was opened from; a question under it comes up quiet, so a second
 /// press meant for the notice (or typing that goes on) doesn't answer it
 fn message_key(app: &mut App, p: Popup, k: KeyEvent) {
+    // Error Details (#240): y copies the whole text and the popup stays
+    if let (KeyCode::Char('y'), Popup::Message { title, text } | Popup::Note { title, text, .. }) = (k.code, &p)
+        && title == crate::app::ERROR_DETAILS
+    {
+        let text = text.clone();
+        app.popup = Some(p);
+        return super::clipboard::copy(app, &text);
+    }
     let page = app.hits.popup_page.max(1);
     let s = app.popup_scroll;
     app.popup_scroll = match k.code {

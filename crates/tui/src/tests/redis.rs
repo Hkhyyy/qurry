@@ -94,7 +94,7 @@ async fn a_reconnect_says_so_on_the_status_line_and_its_cancel_says_how_to_retry
     assert!(h.app.waits.is_empty());
     assert_eq!(h.app.status, "Cancelled while reconnecting [DEV] cache · r retry");
     let s = h.screen(160, 20);
-    assert!(s.contains("✗ Cancelled while reconnecting [DEV] cache through SSH."), "{s}");
+    assert!(s.contains("✗ Cancelled while reconnecting [DEV] cache through SSH"), "{s}");
     // A failed reconnect: the Message popup names the Redis tab
     let r = h.app.state.reconnecting().pop().unwrap();
     h.app.reconnect_failed(&r, &format!("{}: refused", r.failed), Some("Redis"));

@@ -158,3 +158,9 @@ export const ThemeDracula = { ...by("Theme: Dracula"), name: "Theme · Dracula" 
 export const ThemeOneDark = { ...by("Theme: One Dark"), name: "Theme · One Dark" };
 export const ThemeSolarizedDark = { ...by("Theme: Solarized Dark"), name: "Theme · Solarized Dark" };
 export const ThemeSolarizedLight = { ...by("Theme: Solarized Light"), name: "Theme · Solarized Light" };
+// #240: an error is one line where it happens; i opens Error Details (the GUI's Details… popover)
+export const ErrorsOutput = { ...by("Errors: Output"), name: "Screen · Errors: Output (one line, i details)" };
+export const ErrorsDetails = { ...by("Errors: Error Details"), name: "Screen · Errors: Error Details (i)" };
+export const ErrorsDetailsLight = { ...by("Errors: Error Details (light)"), name: "Light · Errors: Error Details (i)" };
+export const ErrorsExplorer = { ...by("Errors: explorer"), name: "Screen · Errors: explorer" };
+export const ErrorsForm = { ...by("Errors: data source form"), name: "Screen · Errors: data source form (⌃d)" };

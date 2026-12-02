@@ -53,7 +53,12 @@ pub(super) fn draw_tree(f: &mut Frame, app: &mut App, area: Rect) {
             NodeKind::Column { pk, .. } => (if *pk { "⚿" } else { "·" }, if *pk { Color::Yellow } else { DIM }),
             NodeKind::Info => ("", DANGER),
         };
-        let mut row = Row::new(n.label.clone())
+        // A load's error: its one line (#240), i opens the rest
+        let label = match (&n.kind, n.label.strip_prefix("⚠ ")) {
+            (NodeKind::Info, Some(e)) => format!("⚠ {}", qurry_shared::error_text::error_view(e, None).summary),
+            _ => n.label.clone(),
+        };
+        let mut row = Row::new(label)
             .indent(*depth)
             .chevron(n.expandable.then_some(open))
             .hint(if loading { "loading…".to_string() } else { n.hint.clone() })

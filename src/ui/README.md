@@ -92,7 +92,7 @@ The same names and colors as the GUI. Screen code doesn't use `Color::Rgb(…)` 
 | Level | Pieces |
 |---|---|
 | Atoms (`atoms.rs`) | Color tokens `ACCENT` `DIM` `SEL` `SEL_BLUR` `SURFACE` `POPUP_BG` `OK` `WARN` `DANGER` `NUMBER` `C_DB` … · `selected(focused)` · `key` · `muted` · `icon` · `swatch` · `badge` · `fit_spans` (exactly the width, handles a double-width character at the edge) · `clear` |
-| Molecules (`molecules.rs`) | `Row` (indent · ▸ · lead pieces · name · description · right · color · selection → `line()` / `fit(skip, width)`) · `key_row` · `field_row` · `key_hint` · `key_hints` · `section` |
+| Molecules (`molecules.rs`) | `Row` (indent · ▸ · lead pieces · name · description · right · color · selection → `line()` / `fit(skip, width)`) · `key_row` · `field_row` · `key_hint` · `key_hints` · `section` · `error_line` (an error's one line cut with … so its keys fit, `i details` first when Details say more; the GUI's ErrorLine) |
 | Organisms (`organisms.rs`) | `panel(title, focused)` · `centered` · `popup` · `popup_danger` · `confirm_lines` (row count colors: 0 dim · 1–99 WARN · 100+ DANGER) · `wrapped_height` (height including wrapped lines) |
 
 After changing a TUI screen, redraw the Storybook scenes with `pnpm tui-snapshots` and commit them with it (`crates/tui/src/kit_snapshots.rs`).

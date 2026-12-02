@@ -15,10 +15,13 @@ pub fn type_color(t: &str) -> Color {
 
 /// A load of the Redis tab that failed (#220), as the table tab's: its first line (the status line has it all), then that r retries
 pub fn failed_lines(e: &str, color: Color) -> Vec<Line<'static>> {
-    vec![
-        Line::styled(format!(" ✗ {}", e.lines().next().unwrap_or_default()), Style::default().fg(color)),
-        Line::from(vec![Span::styled(" r ", Style::default().fg(ACCENT)), Span::raw("retry")]),
-    ]
+    let v = qurry_shared::error_text::error_view(e, None);
+    let mut keys = vec![Span::styled(" r ", Style::default().fg(ACCENT)), Span::raw("retry")];
+    // Details say more than the line: i opens them (#240)
+    if v.details.trim() != v.summary.trim() {
+        keys.extend([Span::styled(" · ", Style::default().fg(DIM)), Span::styled("i ", Style::default().fg(ACCENT)), Span::raw("details")]);
+    }
+    vec![Line::styled(format!(" ✗ {}", v.summary), Style::default().fg(color)), Line::from(keys)]
 }
 
 /// What the key list says above its keys: why the scan failed, else why the key counts didn't come (the keys did)

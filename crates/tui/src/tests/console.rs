@@ -575,7 +575,8 @@ async fn output_shows_the_last_wrapped_line() {
         for i in 0..20 {
             c.log(false, format!("[DEV] shop> update orders set note = '{}' where id = {i}", "x".repeat(150)));
         }
-        c.log(true, format!("ERROR: {} newest-line-end", "y".repeat(150)));
+        // Not an error: an error is one line (#240)
+        c.log(false, format!("ERROR: {} newest-line-end", "y".repeat(150)));
     }
     let s = h.screen(80, 20);
     let rows: Vec<&str> = s.lines().collect();
@@ -1198,9 +1199,9 @@ async fn run_key_in_the_grid_after_a_failed_load_runs_the_results_statement() {
     h.settle().await;
     let why = console(&h).results.grid().and_then(|g| g.more_error.clone()).expect("the load failed");
     assert_eq!(why, "Couldn't load more rows (F5 in the grid runs it again): Session closed");
-    // In a narrow grid the reason wraps on the grid's last lines, and its end still shows
+    // In a narrow grid the reason is one line on the grid's last row, cut with … (#240)
     let s = h.screen(60, 30);
-    assert!(s.contains("│✗ Couldn't load more rows (F5 in│") && s.contains("│the grid runs it again): Session│") && s.contains("│closed "), "{s}");
+    assert!(s.lines().any(|l| l.contains("✗ Couldn't load more rows") && l.contains("…")), "{s}");
     h.app.focus = crate::app::Focus::Grid;
     SEEN.lock().unwrap().clear();
     h.key("F5");

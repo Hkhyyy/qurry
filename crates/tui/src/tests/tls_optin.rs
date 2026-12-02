@@ -194,12 +194,13 @@ async fn form_test_selects_allow_unencrypted() {
         Some(Popup::ConnForm(f)) => (f.fields[f.sel].label, f.fields[f.sel].value.clone(), f.message.clone().unwrap_or_default().1),
         _ => panic!("no form"),
     };
-    let (label, value, msg) = field(&h);
+    let (label, value, _) = field(&h);
     assert_eq!((label, value.as_str()), ("Allow unencrypted", "off"));
-    assert!(msg.ends_with("\nOn a trusted network, Space turns on \"Allow unencrypted\" (selected), then ⌃t tests again."), "{msg}");
-    // The form grows to show the whole result and keeps its key hints
+    let Some(Popup::ConnForm(f)) = &h.app.popup else { panic!("no form") };
+    assert_eq!(f.hint.as_deref(), Some("On a trusted network, Space turns on \"Allow unencrypted\" (selected), then ⌃t tests again."));
+    // The error's line with ⌃d for its Details (the driver's words), the way on under it, the key hints (#240)
     let s = h.screen(120, 50);
-    assert!(s.contains("then ⌃t tests again.") && s.contains("Esc cancel") && s.contains("(error occurred while"), "{s}");
+    assert!(s.contains("then ⌃t tests again.") && s.contains("Esc cancel") && s.contains("⌃d details") && !s.contains("(error occurred while"), "{s}");
     h.key("Space");
     h.key("Ctrl+t");
     h.settle().await;
@@ -223,7 +224,7 @@ async fn form_test_on_production_selects_nothing() {
     let Some(Popup::ConnForm(f)) = &h.app.popup else { panic!("no form") };
     let msg = f.message.clone().unwrap_or_default().1;
     assert_eq!(f.sel, sel, "{msg}");
-    assert!(msg.ends_with("\nProduction data source: Qurry won't turn off encryption from here. If the server has no TLS and the network is trusted, turn on \"Allow unencrypted\" in this form."), "{msg}");
+    assert_eq!(f.hint.as_deref(), Some("Production data source: Qurry won't turn off encryption from here. If the server has no TLS and the network is trusted, turn on \"Allow unencrypted\" in this form."));
 }
 
 #[tokio::test]

@@ -272,6 +272,27 @@ impl App {
         cache.as_ref().map(|c| c.2.iter().map(|&i| &p.items[i]).collect()).unwrap_or_default()
     }
 
+    /// Error Details (#240, the GUI's Details… popover): the whole text of an error that shows as one line (qurry_shared::error_text),
+    /// with the statement when the place knows it; y copies it
+    pub fn error_details(&mut self, error: &str, statement: Option<&str>) {
+        self.notice(ERROR_DETAILS.into(), qurry_shared::error_text::error_view(error, statement).details);
+    }
+
+    /// The error the focused pane shows, with the statement when it knows it (i opens its Details): a grid's failed load-more, a
+    /// table tab's or a report's failed query, the last error in a console's Output, a Redis tab's failed load
+    pub(crate) fn shown_error(&self) -> Option<(String, Option<String>)> {
+        match &self.tabs.get(self.active)?.kind {
+            TabKind::Console(c) => match c.results.shown_tab() {
+                Some(t) => t.grid.more_error.clone().map(|e| (e, Some(t.ran.clone()))),
+                None => c.output.iter().rev().find(|(e, _)| *e).map(|(_, s)| (s.clone(), None)),
+            },
+            TabKind::Table(t) => t.error.clone().or_else(|| t.grid.as_ref()?.more_error.clone()).map(|e| (e, None)),
+            TabKind::Dba(d) => d.error.clone().map(|e| (e, None)),
+            TabKind::Redis(r) => r.scan_error.clone().or_else(|| r.counts_error.clone()).or_else(|| r.key_error.as_ref().map(|k| k.1.clone())).map(|e| (e, None)),
+            _ => None,
+        }
+    }
+
     /// A notice to acknowledge. Over a popup that is open (the palette, a confirmation, the Production Log, another notice) it
     /// doesn't replace it: closing the notice goes back there, as it was. A new notice is read from its first line
     pub fn notice(&mut self, title: String, text: String) {

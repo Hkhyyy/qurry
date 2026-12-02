@@ -191,7 +191,7 @@ impl App {
                             let o = st.redis_overview(conn).await.map_err(err)?;
                             return Ok::<_, String>((o.databases.iter().map(|d| d.name.clone()).collect(), def, o.databases.into_iter().map(|d| (d.name, d.keys)).collect()));
                         }
-                        let dbs = st.list_databases(conn.clone()).await.map_err(err)?;
+                        let dbs = st.list_databases(conn.clone()).await.map_err(app_err)?;
                         // Connected: fill the search cache in the background so lookups work next time without connecting
                         let st2 = st.clone();
                         tokio::spawn(async move { st2.warm_search_cache(conn).await });
@@ -238,10 +238,10 @@ impl App {
                     &t2,
                     WaitFor::Tree(key.clone()),
                     async move {
-                        let schemas = st.list_schemas(target.clone()).await.map_err(err)?;
+                        let schemas = st.list_schemas(target.clone()).await.map_err(app_err)?;
                         if flat {
                             let s = schemas.first().map(|s| s.name.clone()).unwrap_or_else(|| db.clone());
-                            let objs = st.list_objects(target, s.clone()).await.map_err(err)?;
+                            let objs = st.list_objects(target, s.clone()).await.map_err(app_err)?;
                             Ok::<_, String>((schemas, Some((s, objs))))
                         } else {
                             Ok((schemas, None))
@@ -291,7 +291,7 @@ impl App {
                 let target = sql::target_id(&conn, Some(&db));
                 let s2 = schema.clone();
                 let t2 = target.clone();
-                self.spawn_wait(&t2, WaitFor::Tree(key.clone()), async move { st.list_objects(target, s2).await.map_err(err) }, move |a, r, seen| {
+                self.spawn_wait(&t2, WaitFor::Tree(key.clone()), async move { st.list_objects(target, s2).await.map_err(app_err) }, move |a, r, seen| {
                     let failed = r.as_ref().err().cloned().zip(seen);
                     let r = r.map(|objs| a.groups(&key, &n.conn, &db, &schema, objs));
                     done(a, key, r);
@@ -304,7 +304,7 @@ impl App {
             NodeKind::Object(_) if n.is_relation() => {
                 let target = sql::target_id(&conn, n.db.as_deref());
                 let (schema, name) = (n.schema.clone().unwrap(), n.name.clone().unwrap());
-                self.spawn(async move { st.table_detail(target, schema, name).await.map_err(err) }, move |a, r| {
+                self.spawn(async move { st.table_detail(target, schema, name).await.map_err(app_err) }, move |a, r| {
                     let r = r.map(|d| {
                         d.columns
                             .into_iter()

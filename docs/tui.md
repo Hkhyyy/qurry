@@ -102,6 +102,7 @@ Some things never depend on color:
 - **The active tab**: bold. With 16 colors or `NO_COLOR` the focused pane's tab is in reverse video (its Data Source color inverted, so a production tab stays red) and, in split panes, the other panes' visible tab is underlined.
 - **Statements that ran in a console**: `✓` done, `✗` failed, `…` running, in the line-number column on the statement's first line.
 - **A failed statement's error**: underlined where the server points (the whole statement when it doesn't say); the status line says where. An edit or the next run clears it.
+- **Errors** are one line where they happen (Output, the grid's last row after a failed load-more, a table tab, the explorer, the data source form, a Redis tab), as the GUI shows them: the server's message with its SQLSTATE in brackets, or Qurry's first sentence. `i` opens **Error Details** with the whole text (the server's DETAIL, HINT and position, the statement); `y` copies it, `Esc` closes. In the data source form it is `⌃d`.
 
 `qurry-tui --help` lists the same rules.
 
