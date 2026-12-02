@@ -32,4 +32,8 @@ describe("paths", () => {
     expect(withExt("~/a.b/customer", "sql")).toBe("~/a.b/customer.sql");
   });
   it("keeps the folder", () => expect(dirOf("~/Documents/x.csv")).toBe("~/Documents"));
+  it("names no folder for a bare file name (the last one stays)", () => {
+    expect(dirOf("report.csv")).toBeNull();
+    expect(dirOf("/x.csv")).toBe("/");
+  });
 });

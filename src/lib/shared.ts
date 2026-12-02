@@ -318,6 +318,8 @@ const api = {
   askedStatements: (stmts: string[], kind: DbKind, explain: boolean): string[] => wasm.askedStatements(stmts, kind, explain),
   impactLine: (sql: string, kind: DbKind, count: { Ok: number | null } | { Err: string }): [string, "none" | "warn" | "danger"] => wasm.impactLine(sql, kind, count),
   explainAnalyzeAsk: (sql: string, kind: DbKind): string | undefined => wasm.explainAnalyzeAsk(sql, kind),
+  rerunsAsRead: (sql: string, kind: DbKind): boolean => wasm.rerunsAsRead(sql, kind),
+  rerunNotRead: (): string => wasm.rerunNotRead(),
   /** [warn, text after "Explain Analyse "] */
   explainAnalyzeNote: (sql: string, kind: DbKind): [boolean, string] | undefined => wasm.explainAnalyzeNote(sql, kind),
   /** The Explain statement for the kind (qurry_shared::explain::explain_sql), or why the kind has none */

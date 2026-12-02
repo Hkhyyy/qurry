@@ -774,8 +774,10 @@ const handlers: Record<string, (a: any) => unknown> = {
   preview_impact: (a: any) => (/^\s*(update|delete)\b/i.test(a.sql) ? (/\bwhere\b/i.test(a.sql) ? 3 : 500) : null),
   trust_ssh_host: () => "Trusted",
   // Export Data (#241): window.__mockExported holds each export's arguments (e2e); the file is "written" after 4 s
+  // A path with "denied" in it fails after the dialog closed, as a folder without write access does
   export_data: (a: any) => (
     ((window as any).__mockExported ??= []).push(a),
+    /denied/.test(a.path ?? "") ? Promise.reject(`Permission denied (os error 13)`) :
     new Promise((ok) => setTimeout(() => ok({ rows: a.rows ? a.rows.rows.length : 500, path: a.path, text: a.path ? null : mockPreview(a.format, a.options, a.rows ?? result).text, openError: null }), 4000))
   ),
   export_prefs: () => exportPrefs(),
@@ -785,7 +787,7 @@ const handlers: Record<string, (a: any) => unknown> = {
   // Choose…: the save dialog picks the same name in ~/Documents
   pick_export_path: (a: any) => `~/Documents/${String(a.path).split("/").pop()}`,
   // A file whose name has "exists" in it is already there
-  export_path_exists: (a: any) => /exists/.test(a.path),
+  export_path_exists: (a: any) => (/^(\/|~\/)/.test(String(a.path).trim()) ? /exists/.test(a.path) : Promise.reject("Type a full path or ~/…")),
   cancel_job: () => null,
   // A report tab asks for the list before its first load: "flaky" starts over with a good load
   dba_reports: (a: any) => (a.id === "flaky" && (flakyLoads = 0), [

@@ -24,5 +24,5 @@ export function scopedRows(g: GridRows | null, scope: RowsScope): ExportRows | n
 /** The path with the format's extension in place of the one it has */
 export const withExt = (path: string, ext: string) => path.replace(/(\.[^./\\]*)?$/, "." + ext);
 
-/** The folder of a path, as the prefs keep it */
-export const dirOf = (path: string) => path.replace(/[/\\][^/\\]*$/, "") || path;
+/** The folder of a path, as the prefs keep it; null when it names none (the last folder stays) */
+export const dirOf = (path: string): string | null => (/[/\\]/.test(path) ? path.replace(/[/\\][^/\\]*$/, "") || "/" : null);

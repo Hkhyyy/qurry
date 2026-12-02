@@ -60,3 +60,5 @@ export const ClipboardLight = story("TSV to the clipboard (light)", "light", CLI
 /** From the Database Explorer: no grid, so All rows only; the preview reads the first rows */
 export const FromExplorer = story("From the Database Explorer", "dark", CSV, { target: "dev", sql: "select * from shop.customer", name: "customer", table: ["shop", "customer"] });
 export const Small: S = { ...story("CSV, smallest window", "dark", CSV), ...inSmallWindow };
+/** A DELETE … RETURNING's result: All rows would run the DELETE again, so it is off (its ⓘ says why) and Loaded is picked */
+export const ChangeResult: S = story("DELETE … RETURNING: loaded rows only", "dark", CSV, { ...req, sql: "delete from shop.customer where id < 5 returning *", kind: "postgres" });
