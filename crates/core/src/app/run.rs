@@ -204,13 +204,8 @@ impl AppState {
                     }
                     e.changed.load(SeqCst)
                 });
-                {
-                    let mut all = self.more.lock().unwrap();
-                    match more {
-                        Some(more) => all.insert(t.to_string(), Kept { conn_id: id.to_string(), cfg: cfg.clone(), run, more, changed, failed: None }),
-                        None => all.remove(t),
-                    };
-                }
+                let new = more.map(|more| Kept { conn_id: id.to_string(), cfg: cfg.clone(), run, more, changed, failed: None, ended: None });
+                self.keep(t, sql, cfg, limit, new, &mut r);
                 used_now(self, t).await;
                 // Last, right before the session is let go: a disconnect meanwhile marks it busy (close_all)
                 settle_lost(self, t, s.in_tx());
@@ -220,25 +215,30 @@ impl AppState {
         (r, undo, TxSeen { open, changed, ended })
     }
 
-    /// Load the next rows of the tab's result. When its session was closed (drop_pool: settings saved, Disconnect, the idle drop,
-    /// a tunnel that stopped or stopped answering), or its connection is found lost by this load (a tunnel that died, a broken
-    /// pipe after a wake) with no transaction open in it, reopen the statement on a new session after the rows already read,
-    /// unless that could give rows that don't line up or run something again (reopen_refused)
-    pub async fn fetch_more(&self, tab_id: String, limit: Option<usize>) -> AppResult<QueryResult> {
-        let r = self.load_more(tab_id.clone(), limit, true).await;
+    /// Load the next rows of the tab's result `result` (Paging::result_id; None: its latest). When its session was closed (drop_pool:
+    /// settings saved, Disconnect, the idle drop, a tunnel that stopped or stopped answering), or its connection is found lost by
+    /// this load (a tunnel that died, a broken pipe after a wake) with no transaction open in it, reopen the statement on a new
+    /// session after the rows already read, unless that could give rows that don't line up or run something again
+    /// (reopen_refused). A result whose cursor a later statement ended is read on a connection of its own (load_ended)
+    pub async fn fetch_more(&self, tab_id: String, result: Option<u64>, limit: Option<usize>) -> AppResult<QueryResult> {
+        let r = self.load_more(tab_id.clone(), result, limit.unwrap_or(500), true).await;
         if let Err(e) = &r {
-            let conn = self.more.lock().unwrap().get(&tab_id).map(|k| k.conn_id.clone()).unwrap_or_default();
+            let conn = self.kept(&tab_id, result).map(|k| k.conn_id).unwrap_or_default();
             crate::log!("[qurry] load more {conn} in {tab_id} failed: {}", crate::logfile::error_kind(e));
         }
         r
     }
 
     /// fetch_more. reopen_lost = a connection this load finds lost is dropped and the result reopened, once
-    async fn load_more(&self, tab_id: String, limit: Option<usize>, reopen_lost: bool) -> AppResult<QueryResult> {
-        let limit = limit.unwrap_or(500);
+    async fn load_more(&self, tab_id: String, result: Option<u64>, limit: usize, reopen_lost: bool) -> AppResult<QueryResult> {
         let closed = || AppError::Msg("Session closed".into());
         // The result this load-more is for, read before it waits for anything: a run queued ahead of it has a result of its own
-        let issued = self.more.lock().unwrap().get(&tab_id).cloned();
+        let issued = self.kept(&tab_id, result);
+        match &issued {
+            Some(k) if k.ended.is_some() => return self.load_ended(&tab_id, k.clone(), limit).await,
+            None if result.is_some() => return Err(AppError::Msg(format!("This result isn't kept any more (a console keeps its last {KEPT_RESULTS} results with more rows until it closes). Run it again to load more rows."))),
+            _ => {}
+        }
         let (entry, stale) = match tab_session(self, &tab_id).await? {
             TabSession::Open(s, c) => (Some((s, c)), None),
             TabSession::Lost(stale) => (None, stale),
@@ -264,10 +264,17 @@ impl AppState {
             if s.abandoned() {
                 return Err(AppError::Msg(SESSION_ABANDONED.into()));
             }
-            // A run that took the session first replaced the result: never move the new result's cursor for the old one
-            let now = self.more.lock().unwrap().get(&tab_id).map(|k| k.run);
-            if now != issued.as_ref().map(|k| k.run) {
-                return Err(closed());
+            // A run that took the session first made a result of its own (never move its cursor for this one), or ended this
+            // one's cursor: then it is read on a connection of its own
+            let now = self.kept(&tab_id, issued.as_ref().map(|k| k.run));
+            match (&issued, now) {
+                (None, None) => {}
+                (Some(_), Some(k)) if k.ended.is_none() => {}
+                (Some(_), Some(k)) => {
+                    drop(s);
+                    return self.load_ended(&tab_id, k, limit).await;
+                }
+                _ => return Err(closed()),
             }
             // A load-more that failed left nothing to read here (the cursor rolled back): its reason again, not "No more rows"
             let failed = issued.as_ref().and_then(|k| k.failed.clone());
@@ -275,6 +282,15 @@ impl AppState {
                 && s.more(false).await.is_none()
             {
                 return Err(AppError::Quoted { text, log });
+            }
+            // Its cursor was closed without a statement of the console (Commit, Roll back, a Submit, the transaction mode): read on
+            // a connection of its own, never "No more rows" while rows remain
+            if let Some(k) = issued.as_ref().filter(|_| old.is_none())
+                && s.more(false).await.is_none()
+            {
+                drop(s);
+                let k = self.end_kept(&tab_id, k.run).unwrap_or_else(|| k.clone());
+                return self.load_ended(&tab_id, k, limit).await;
             }
             let reopen = match &old {
                 // A disconnect may have closed the session meanwhile; another load-more may have reopened the result already (go on from its cursor)
@@ -299,10 +315,8 @@ impl AppState {
                 // Same statement, schema and run: only the rows read move on (under the session's lock, like run_with_undo's)
                 Ok(_) => {
                     let more = s.more(false).await;
-                    let mut all = self.more.lock().unwrap();
-                    match (more, all.get_mut(&tab_id)) {
-                        (Some(m), Some(k)) => k.more.fetched = m.fetched,
-                        _ => drop(all.remove(&tab_id)),
+                    if let Some(i) = &issued {
+                        self.read_on(&tab_id, i.run, more);
                     }
                 }
                 // The new session has nothing to load from: drop it, so trying again reopens it again (and says why if it fails)
@@ -322,13 +336,15 @@ impl AppState {
             Err(e) if reopen_lost && old.is_none() && !in_tx && is_conn_lost(&e) => {
                 session_failed(self, &conn_id, &tab_id, false, e).await;
                 crate::log!("[qurry] loading more in {tab_id} found its connection lost; reopening the result");
-                Box::pin(self.load_more(tab_id, Some(limit), false)).await
+                Box::pin(self.load_more(tab_id, result, limit, false)).await
             }
             Err(e) => {
                 // Of the server's own error: what session_failed makes of it may quote it whole
                 let log = crate::logfile::error_kind(&e);
                 let text = session_failed(self, &conn_id, &tab_id, in_tx, e).await.to_string();
-                if let Some(k) = self.more.lock().unwrap().get_mut(&tab_id).filter(|k| Some(k.run) == issued.as_ref().map(|i| i.run)) {
+                if let Some(i) = &issued
+                    && let Some(k) = self.more.lock().unwrap().get_mut(&tab_id).and_then(|v| v.iter_mut().find(|k| k.run == i.run && k.ended.is_none()))
+                {
                     k.failed = Some((text.clone(), log.clone()));
                 }
                 Err(AppError::Quoted { text, log })
@@ -524,8 +540,11 @@ impl AppState {
             (Some(sess), Some(t)) => {
                 let mut s = sess.lock().await;
                 let (r, shots) = s.submit(statements, &snaps).await;
-                // Its statements closed the result's cursor: there are no more rows to load
-                self.more.lock().unwrap().remove(t);
+                // Its statements closed the result's cursor (its next load-more reads it on a connection of its own, load_more), and
+                // they change data in the session: a result read after them in its transaction isn't read again elsewhere (Kept::changed)
+                if let Some(e) = self.sessions.read().await.get(t).filter(|e| std::sync::Arc::ptr_eq(&e.session, sess)) {
+                    e.changed.store(true, SeqCst);
+                }
                 used_now(self, t).await;
                 settle_lost(self, t, s.in_tx());
                 (r?, shots)
@@ -831,8 +850,8 @@ mod tests {
             } else {
                 // Loading more of a result whose session was closed runs its statement again on a new one
                 let more = session::More { sql: write.into(), fetched: 500, tx: false, schema: Some(String::new()) };
-                st.more.lock().unwrap().insert("more".into(), Kept { conn_id: id.clone(), cfg: st.source(&id).unwrap(), run: 0, more, changed: false, failed: None });
-                source(st.fetch_more("more".into(), None).await.unwrap_err().to_string());
+                st.more.lock().unwrap().insert("more".into(), vec![Kept { conn_id: id.clone(), cfg: st.source(&id).unwrap(), run: 0, more, changed: false, failed: None, ended: None }]);
+                source(st.fetch_more("more".into(), None, None).await.unwrap_err().to_string());
             }
             let e = st.run_read_only(id.clone(), write.into(), 10).await.unwrap_err().to_string();
             match crate::guard::read_only_violation(write, kind, true) {
@@ -854,12 +873,14 @@ mod tests {
     fn reopen_only_plain_reads_outside_a_transaction() {
         use crate::store::DbKind::{Mysql, Postgres};
         let src = |kind| ConnectionConfig { kind, ..silent_source("s", 5432, None) };
-        let k = |sql: &str, kind, tx: bool| Kept { conn_id: "s".into(), cfg: src(kind), run: 0, more: session::More { sql: sql.into(), fetched: 500, tx, schema: Some("public".into()) }, changed: false, failed: None };
+        let k = |sql: &str, kind, tx: bool| Kept { conn_id: "s".into(), cfg: src(kind), run: 0, more: session::More { sql: sql.into(), fetched: 500, tx, schema: Some("public".into()) }, changed: false, failed: None, ended: None };
         let refused = |sql: &str, kind, tx, manual| reopen_refused(&k(sql, kind, tx), &src(kind), manual);
         for (sql, kind) in [("select * from t order by id", Postgres), ("with a as (select 1) select * from a", Postgres), ("table t", Postgres), ("select * from t", Mysql)] {
             assert_eq!(refused(sql, kind, false, false), None, "{sql}");
         }
-        let tx = refused("select * from t", Postgres, true, false).unwrap();
+        // Read in a transaction in which only reads ran (#239): another connection reads the same data
+        assert_eq!(refused("select * from t", Postgres, true, false), None);
+        let tx = reopen_refused(&Kept { changed: true, ..k("select * from t", Postgres, true) }, &src(Postgres), false).unwrap();
         assert!(tx.contains("transaction (Manual mode or BEGIN)") && tx.contains("Run the query again"), "{tx}");
         assert_eq!(refused("select * from t", Postgres, false, true), Some(tx), "the tab is in Manual mode now");
         // Another server or database since: its rows would be appended to the old result
@@ -946,24 +967,24 @@ mod tests {
         q(schema, "a").await.unwrap();
         let r = q(select, "a").await.unwrap();
         assert_eq!((r.rows.len(), r.truncated), (500, true));
-        let r = st.fetch_more("a".into(), Some(500)).await.unwrap();
+        let r = st.fetch_more("a".into(), None, Some(500)).await.unwrap();
         assert_eq!((first(&r), r.truncated), (Some(501), true));
         st.save_connection(cfg.clone(), None, None).await.unwrap();
         assert!(st.sessions.read().await.get("a").is_none(), "saving closed the tab session");
-        let r = st.fetch_more("a".into(), Some(500)).await.unwrap();
+        let r = st.fetch_more("a".into(), None, Some(500)).await.unwrap();
         assert_eq!((r.rows.len(), first(&r), r.truncated), (200, Some(1001), false));
         st.disconnect("d".into()).await.unwrap();
-        let e = st.fetch_more("a".into(), Some(500)).await.unwrap_err().to_string();
+        let e = st.fetch_more("a".into(), None, Some(500)).await.unwrap_err().to_string();
         assert_eq!(e, "Session closed", "a finished result isn't reopened");
 
         // Disconnect: rows 501 …, and the reopened result goes on after a second disconnect
         q(schema, "b").await.unwrap();
         q(select, "b").await.unwrap();
         st.disconnect("d".into()).await.unwrap();
-        let r = st.fetch_more("b".into(), Some(500)).await.unwrap();
+        let r = st.fetch_more("b".into(), None, Some(500)).await.unwrap();
         assert_eq!((r.rows.len(), first(&r), r.truncated), (500, Some(501), true));
         st.disconnect("d".into()).await.unwrap();
-        let r = st.fetch_more("b".into(), Some(500)).await.unwrap();
+        let r = st.fetch_more("b".into(), None, Some(500)).await.unwrap();
         assert_eq!((r.rows.len(), first(&r), r.truncated), (200, Some(1001), false));
 
         // A result read in a Manual-mode transaction: not reopened (its transaction ended with the old connection)
@@ -971,7 +992,7 @@ mod tests {
         assert!(q(full, "m").await.unwrap().truncated);
         st.disconnect("d".into()).await.unwrap();
         // the console's own lost-transaction notice (#110) comes first, once
-        let e = st.fetch_more("m".into(), Some(500)).await.unwrap_err().to_string();
+        let e = st.fetch_more("m".into(), None, Some(500)).await.unwrap_err().to_string();
         assert!(e.contains("The transaction is lost") && e.contains("nothing was sent"), "{e}");
         assert!(st.sessions.read().await.get("m").is_none(), "refused before opening a session");
 
@@ -986,13 +1007,13 @@ mod tests {
             q(c, &tab).await.unwrap();
             assert!(q(full, &tab).await.unwrap().truncated);
             st.disconnect("d".into()).await.unwrap();
-            let e = st.fetch_more(tab.clone(), Some(500)).await.unwrap_err().to_string();
+            let e = st.fetch_more(tab.clone(), None, Some(500)).await.unwrap_err().to_string();
             assert!(e.contains("the session was changed since (SET, RESET, USE or a statement that isn't a read)") && e.ends_with("Run the query again to load more rows."), "{c}: {e}");
             assert!(st.sessions.read().await.get(&tab).is_none(), "{c}: refused before opening a session");
             // Run again: a new session without the change, and its result goes on after a reconnect
             assert!(q(full, &tab).await.unwrap().truncated);
             st.disconnect("d".into()).await.unwrap();
-            let r = st.fetch_more(tab.clone(), Some(500)).await.unwrap();
+            let r = st.fetch_more(tab.clone(), None, Some(500)).await.unwrap();
             assert_eq!(first(&r), Some(501), "{c}");
         }
 
@@ -1000,19 +1021,19 @@ mod tests {
         let sleep = if my { "select n, sleep(0) from fetch_more_reconnect.t order by n" } else { "select n, pg_sleep(0) from fetch_more_reconnect.t order by n" };
         assert!(q(sleep, "w").await.unwrap().truncated);
         st.disconnect("d".into()).await.unwrap();
-        let e = st.fetch_more("w".into(), Some(500)).await.unwrap_err().to_string();
+        let e = st.fetch_more("w".into(), None, Some(500)).await.unwrap_err().to_string();
         assert!(e.contains("isn't a plain read") && e.contains("Run it again"), "{e}");
         assert!(st.sessions.read().await.get("w").is_none(), "refused before opening a session");
 
         // The source now points at another database: its rows aren't appended to this result (refused before connecting)
         assert!(q(full, "e").await.unwrap().truncated);
         st.save_connection(ConnectionConfig { database: "qurry_fetch_more_other".into(), ..cfg.clone() }, None, None).await.unwrap();
-        let e = st.fetch_more("e".into(), Some(500)).await.unwrap_err().to_string();
+        let e = st.fetch_more("e".into(), None, Some(500)).await.unwrap_err().to_string();
         assert!(e.contains("server or database changed since") && e.contains("Run the query again"), "{e}");
         assert!(st.sessions.read().await.get("e").is_none() && st.pools.read().await.is_empty(), "nothing connected");
         let script = ConnectionConfig { options: store::ConnOptions { startup_script: "select 1".into(), ..cfg.options.clone() }, ..cfg.clone() };
         st.save_connection(script, None, None).await.unwrap();
-        let e = st.fetch_more("e".into(), Some(500)).await.unwrap_err().to_string();
+        let e = st.fetch_more("e".into(), None, Some(500)).await.unwrap_err().to_string();
         assert!(e.contains("startup script, time zone or isolation level changed since"), "{e}");
         st.save_connection(cfg.clone(), None, None).await.unwrap();
 
@@ -1022,7 +1043,7 @@ mod tests {
         st.disconnect("d".into()).await.unwrap();
         q("drop table fetch_more_reconnect.gone", "setup").await.unwrap();
         for _ in 0..2 {
-            let e = st.fetch_more("g".into(), Some(500)).await.unwrap_err().to_string();
+            let e = st.fetch_more("g".into(), None, Some(500)).await.unwrap_err().to_string();
             assert!(e.contains("reopening the result on the new connection failed"), "{e}");
         }
 
@@ -1030,7 +1051,7 @@ mod tests {
         q(full, "c").await.unwrap();
         st.close_session("c".into()).await.unwrap();
         st.disconnect("d".into()).await.unwrap();
-        assert_eq!(st.fetch_more("c".into(), Some(500)).await.unwrap_err().to_string(), "Session closed");
+        assert_eq!(st.fetch_more("c".into(), None, Some(500)).await.unwrap_err().to_string(), "Session closed");
 
         q(if my { "drop database fetch_more_reconnect" } else { "drop schema fetch_more_reconnect cascade" }, "setup").await.unwrap();
     }
@@ -1090,7 +1111,7 @@ mod tests {
         let st = crate::open_state(Some(dir.path().to_path_buf())).unwrap();
         st.save_connection(cfg, password, None).await.unwrap();
         let q = |s: &str, tab: &str| st.run_query("f".into(), s.into(), Some(500), Some(tab.into()));
-        let more = |tab: &str| st.fetch_more(tab.into(), Some(500));
+        let more = |tab: &str| st.fetch_more(tab.into(), None, Some(500));
         let my = kind == crate::store::DbKind::Mysql;
         q(if my { "create database if not exists fetch_more_failure" } else { "create schema if not exists fetch_more_failure" }, "setup").await.unwrap();
         q("drop table if exists fetch_more_failure.t", "setup").await.unwrap();
@@ -1163,7 +1184,7 @@ mod tests {
         // A row the statement fails on: the person sees the value, the log only 22P02
         assert!(q("select v::int from qurry_t236_log.t order by n", "a").await.unwrap().truncated);
         for _ in 0..2 {
-            let e = st.fetch_more("a".into(), Some(500)).await.unwrap_err().to_string();
+            let e = st.fetch_more("a".into(), None, Some(500)).await.unwrap_err().to_string();
             assert!(e.contains("alice@example.com"), "{e}");
         }
         // A result closed for sitting unused whose table is gone: 42P01, not the table's name
@@ -1172,7 +1193,7 @@ mod tests {
         assert_eq!(s.lock().await.close_idle_cursor(std::time::Duration::ZERO).await, Some(true));
         st.close_session("a".into()).await.unwrap();
         q("drop table qurry_t236_log.t", "setup").await.unwrap();
-        let e = st.fetch_more("b".into(), Some(500)).await.unwrap_err().to_string();
+        let e = st.fetch_more("b".into(), None, Some(500)).await.unwrap_err().to_string();
         assert!(e.contains("qurry_t236_log.t") && e.contains("does not exist"), "{e}");
 
         let log = std::fs::read_to_string(dir.path().join("logs/qurry.log")).unwrap();
@@ -1198,7 +1219,7 @@ mod tests {
     }
 
     /// A load-more queued behind a run in the same tab was asked for the old result: it must not move the new result's cursor
-    /// (the GUI drops its answer, so the new result would skip 500 rows). And two load-mores reopening one result at once go on
+    /// (the new result would skip 500 rows); it reads the old one's. And two load-mores reopening one result at once go on
     /// one after the other. QURRY_TEST_PG=127.0.0.1:55433:postgres:postgres cargo test -p qurry-core fetch_more_queued -- --ignored
     #[tokio::test]
     #[ignore]
@@ -1213,21 +1234,22 @@ mod tests {
         assert_eq!(first(&run("select g from generate_series(1, 2000) g order by g").await.unwrap()), Some(1));
         // The run holds the session for 0.5 s; the load-more asked meanwhile waits for it
         let slow = "select g + 10000 from generate_series(1, 2000) g, (select pg_sleep(0.5)) s order by 1";
-        let (ran, queued) = tokio::join!(run(slow), async { later(100).await; st.fetch_more("t".into(), Some(500)).await });
+        let (ran, queued) = tokio::join!(run(slow), async { later(100).await; st.fetch_more("t".into(), None, Some(500)).await });
         assert_eq!(first(&ran.unwrap()), Some(10001));
-        assert_eq!(queued.unwrap_err().to_string(), "Session closed");
-        assert_eq!(first(&st.fetch_more("t".into(), Some(500)).await.unwrap()), Some(10501), "the new result's rows are contiguous");
+        // The run ended the old result's cursor: its own next rows, read on a connection of their own (#239)
+        assert_eq!(first(&queued.unwrap()), Some(501));
+        assert_eq!(first(&st.fetch_more("t".into(), None, Some(500)).await.unwrap()), Some(10501), "the new result's rows are contiguous");
 
         // Two load-mores after a reconnect: one reopens, the other goes on from its cursor. On a new session: pg_sleep() above isn't
         // a plain read, so a result of the old one isn't reopened (session::changes_session)
         st.close_session("t".into()).await.unwrap();
         run("select g from generate_series(1, 2000) g order by g").await.unwrap();
         st.disconnect("q".into()).await.unwrap();
-        let (a, b) = tokio::join!(st.fetch_more("t".into(), Some(500)), st.fetch_more("t".into(), Some(500)));
+        let (a, b) = tokio::join!(st.fetch_more("t".into(), None, Some(500)), st.fetch_more("t".into(), None, Some(500)));
         let mut got = vec![first(&a.unwrap()), first(&b.unwrap())];
         got.sort();
         assert_eq!(got, vec![Some(501), Some(1001)]);
-        assert_eq!(first(&st.fetch_more("t".into(), Some(500)).await.unwrap()), Some(1501));
+        assert_eq!(first(&st.fetch_more("t".into(), None, Some(500)).await.unwrap()), Some(1501));
     }
 
     /// A load-more reopening its result and a new run in the same tab, both opening the tab's session at once (slow connects
@@ -1263,9 +1285,9 @@ mod tests {
             assert_eq!(first(&run(old).await.unwrap()), Some(1));
             st.disconnect("slow".into()).await.unwrap();
             let (more, ran) = match run_first {
-                false => tokio::join!(st.fetch_more("t".into(), Some(500)), async { later(100).await; run(new).await }),
+                false => tokio::join!(st.fetch_more("t".into(), None, Some(500)), async { later(100).await; run(new).await }),
                 true => {
-                    let (r, f) = tokio::join!(run(new), async { later(100).await; st.fetch_more("t".into(), Some(500)).await });
+                    let (r, f) = tokio::join!(run(new), async { later(100).await; st.fetch_more("t".into(), None, Some(500)).await });
                     (f, r)
                 }
             };
@@ -1274,7 +1296,7 @@ mod tests {
             if let Ok(m) = more {
                 assert_eq!(first(&m), Some(501), "run first: {run_first}");
             }
-            let next = st.fetch_more("t".into(), Some(500)).await.unwrap();
+            let next = st.fetch_more("t".into(), None, Some(500)).await.unwrap();
             assert_eq!(first(&next), Some(10501), "run first: {run_first}: the new result goes on with its own rows");
             assert_eq!(st.sessions.read().await.len(), 1);
         }

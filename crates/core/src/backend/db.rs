@@ -55,10 +55,36 @@ pub struct QueryResult {
     /// mysql::cut_projection); AppState::fetch_values reads the whole value
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cut: Vec<[usize; 2]>,
+    /// A console result's rows after the first page (#239): how to load them, or why they can't be. Boxed: the apps keep many
+    /// results (a TUI tab's grid holds one inline)
+    #[serde(flatten)]
+    pub paging: Box<Paging>,
+}
+
+/// A console result's rows after the first page (AppState::run_query; the apps' grids follow it)
+#[derive(Debug, Default, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Paging {
+    /// It has more rows to load: AppState::fetch_more and count_rows find it by this id, also after later statements ran
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_id: Option<u64>,
+    /// It has more rows (truncated), but they can't be loaded: why, and what to do
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_more: Option<String>,
+    /// This statement ended the cursor of an earlier result of the tab, and that one can't load more any more
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended: Option<Ended>,
+}
+
+/// An earlier result that can't load more (Paging::ended): its Paging::result_id, and why
+#[derive(Debug, Clone, Serialize)]
+pub struct Ended {
+    pub id: u64,
+    pub why: String,
 }
 
 pub(crate) fn query_result(columns: Vec<ColumnInfo>, rows: Vec<Vec<Value>>, rows_affected: u64, truncated: bool, start: Instant, has_result_set: bool) -> QueryResult {
-    QueryResult { columns, rows, rows_affected, truncated, elapsed_ms: start.elapsed().as_millis() as u64, has_result_set, in_transaction: false, warning: None, editable: None, notices: vec![], cut: vec![] }
+    QueryResult { columns, rows, rows_affected, truncated, elapsed_ms: start.elapsed().as_millis() as u64, has_result_set, in_transaction: false, warning: None, editable: None, notices: vec![], cut: vec![], paging: Default::default() }
 }
 
 /// Max connections per DB (number of tabs + metadata queries such as the tree and autocomplete)
@@ -388,7 +414,7 @@ pub(crate) async fn run_pg_on(conn: &mut sqlx::PgConnection, sql: &str, limit: u
         in_transaction: false,
         warning: None,
         editable: None,
-        notices: vec![], cut: vec![],
+        notices: vec![], cut: vec![], paging: Default::default(),
     })
 }
 
@@ -412,7 +438,7 @@ pub async fn run_on(conn: &mut sqlx::PgConnection, sql: &str, limit: usize) -> A
         }
     }
     let rows = pg_values(conn, &columns, &rows, &mut None).await;
-    Ok(QueryResult { columns, rows, rows_affected: 0, truncated, elapsed_ms: start.elapsed().as_millis() as u64, has_result_set: true, in_transaction: false, warning: None, editable: None, notices: vec![], cut: vec![] })
+    Ok(QueryResult { columns, rows, rows_affected: 0, truncated, elapsed_ms: start.elapsed().as_millis() as u64, has_result_set: true, in_transaction: false, warning: None, editable: None, notices: vec![], cut: vec![], paging: Default::default() })
 }
 
 /// Export on an already acquired connection of `pool` (possibly a read-only transaction). The time zone for timestamptz is read

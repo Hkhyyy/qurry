@@ -714,6 +714,27 @@ export const GridLoadMoreFailed: S = {
   ),
 };
 
+/** A result that can't load more any more (#239): a later statement of its run ended its cursor and the core can't read it again
+ * (here: read in a transaction that had changed something), or it was read whole (RETURNING, SHOW, a Redis reply). It says why at
+ * once, as a failed load-more does; its + stays but isn't the Count Rows button (the same reason holds for counting) */
+const cantLoadMore = (moreError: string) => (
+  <div style={{ position: "relative", height: 260, width: 640, border: "1px solid var(--ui-border)" }}>
+    <ResultGrid result={{ ...mixed, truncated: true, moreError }} running={false} loadingMore={false} query="select * from payment_check" onFetchMore={noop} onSubmit={async () => {}} onReload={noop} onCancel={noop} onExport={noop} />
+  </div>
+);
+export const GridCantLoadMore: S = {
+  name: "Result Grid — can't load more (earlier result · read whole)",
+  render: () => (
+    <div style={{ display: "flex", flexDirection: "column", gap: 6, padding: 12 }}>
+      <Text size="sm" tone="muted">An earlier result of `BEGIN; UPDATE …; SELECT …; COMMIT`: the COMMIT ended its cursor</Text>
+      {cantLoadMore("Couldn't load more rows: Its cursor ended when the next statement ran (COMMIT), and it was read in a transaction in which something had changed, which another connection doesn't see. Run it again on its own to load more rows.")}
+      <Text size="sm" tone="muted">An `INSERT … RETURNING` cut at the page size</Text>
+      {cantLoadMore("Couldn't load more rows: Only a query's rows (SELECT, WITH, VALUES, TABLE) load in pages; this statement would have to run again. Select the rest with a query.")}
+    </div>
+  ),
+};
+export const GridCantLoadMoreLight: S = { ...GridCantLoadMore, name: "Result Grid — can't load more (light)", globals: { theme: "light" } };
+
 /** Value Editor panel (⇧↩): beside the grid, not over it; follows the current cell (↑↓ keep moving the grid), jsonb pretty-printed and highlighted */
 export const GridValuePanel: S = {
   name: "Result Grid — Value Editor panel (⇧↩)",

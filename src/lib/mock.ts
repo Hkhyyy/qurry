@@ -214,6 +214,20 @@ let updateChecked = false;
 let cancelMore: (() => void) | null = null;
 /** Counts under way (count_rows), by tab: cancel_count stops one */
 const counting = new Map<string, () => void>();
+/** As the core keeps a console's results with more rows to load (#239): each gets an id, and the tab's newest one, whose cursor the
+ *  next statement ends. window.__mockEndedWhy (e2e, stories): that next statement says the earlier result can't load more, and why */
+let results = 0;
+const newest = new Map<string, number>();
+const kept = (tabId: string | undefined, r: any) => {
+  if (!tabId) return r;
+  const before = newest.get(tabId);
+  newest.delete(tabId);
+  const why = (globalThis as any).__mockEndedWhy;
+  const ended = before !== undefined && why ? { ended: { id: before, why } } : {};
+  if (!r.truncated || !r.hasResultSet) return { ...r, ...ended };
+  newest.set(tabId, ++results);
+  return { ...r, ...ended, resultId: results };
+};
 // A table of wide rows (#194): the core stops a page at its byte budget, so a page of logs_demo has 150 rows, fewer than Page
 // size, and still more to load (truncated) until the third. Tab id → the id its next page starts at
 const logsNext = new Map<string, number>();
@@ -518,7 +532,7 @@ const handlers: Record<string, (a: any) => unknown> = {
     // Each statement as it was sent (e2e reads it); one in Manual mode leaves its console's transaction open
     (((window as any).__mockRan ??= []).push(a.sql),
     (globalThis as any).__mockManual === true && a.tabId && openTx(a.tabId, a.id),
-    /\bno_such_table\b/i.test(a.sql) ? Promise.reject(`ERROR: relation "no_such_table" does not exist (position ${[...a.sql.slice(0, a.sql.search(/\bno_such_table\b/i))].length + 1})`) : (String(a.id).startsWith("lan") && (tls.runs++, lanCheck(a.id)), /^EXPLAIN \(FORMAT JSON/i.test(a.sql)
+    /\bno_such_table\b/i.test(a.sql) ? Promise.reject(`ERROR: relation "no_such_table" does not exist (position ${[...a.sql.slice(0, a.sql.search(/\bno_such_table\b/i))].length + 1})`) : (String(a.id).startsWith("lan") && (tls.runs++, lanCheck(a.id)), kept(a.tabId, /^EXPLAIN \(FORMAT JSON/i.test(a.sql)
       ? { ...result, columns: [{ name: "QUERY PLAN", typeName: "JSON" }], rows: [[JSON.stringify([{ Plan: { "Node Type": "Hash Join", "Join Type": "Inner", "Startup Cost": 1.5, "Total Cost": 45.2, "Plan Rows": 120, "Plan Width": 64, "Hash Cond": "(u.contract_id = c.id)", Plans: [{ "Node Type": "Seq Scan", "Relation Name": "users", Schema: "public", Alias: "u", "Startup Cost": 0, "Total Cost": 22.1, "Plan Rows": 1200, "Plan Width": 40 }, { "Node Type": "Hash", "Startup Cost": 1.2, "Total Cost": 1.2, "Plan Rows": 12, "Plan Width": 24, Plans: [{ "Node Type": "Index Scan", "Relation Name": "contracts", "Index Name": "contracts_pkey", "Startup Cost": 0.1, "Total Cost": 1.2, "Plan Rows": 12, "Plan Width": 24 }] }] } }])]], truncated: false }
       : /^\s*do\b/i.test(a.sql)
         // A DO block that reports what it did (RAISE NOTICE / WARNING): the server's notices with the result
@@ -539,7 +553,7 @@ const handlers: Record<string, (a: any) => unknown> = {
           ? { ...payments, inTransaction: (globalThis as any).__mockManual === true }
           : /\bvoc\b[\s\S]*\bjoin\b/i.test(a.sql)
           ? { ...vocJoin, inTransaction: (globalThis as any).__mockManual === true }
-          : { ...(usersLimit(a.sql) ?? { ...result, ...consoleEdit(a.sql) }), inTransaction: (globalThis as any).__mockManual === true })),
+          : { ...(usersLimit(a.sql) ?? { ...result, ...consoleEdit(a.sql) }), inTransaction: (globalThis as any).__mockManual === true }))),
   set_tx_mode: (a: any) => { (globalThis as any).__mockManual = a.manual; if (!a.manual) endTx(a.tabId); return null; },
   // e2e sets __mockCommitError for a COMMIT that fails (e.g. the connection lost while committing)
   commit_tx: (a: any) => {
@@ -635,6 +649,8 @@ const handlers: Record<string, (a: any) => unknown> = {
   fetch_more: (a: any) => {
     const g = globalThis as any;
     g.__mockFetchMoreCalls = (g.__mockFetchMoreCalls ?? 0) + 1;
+    // The result each load-more asked for (its resultId): e2e
+    (g.__mockFetchMoreFor ??= []).push(a.result);
     if (g.__mockFetchMoreError) throw g.__mockFetchMoreError;
     const next = logsNext.get(a.tabId);
     if (next) return logsPage(a.tabId, next);

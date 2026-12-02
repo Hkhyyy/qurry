@@ -1068,7 +1068,7 @@ pub struct App {
     /// Tests only (testkit): answers console statements and the Production row counts instead of the database
     #[cfg(test)]
     pub fake_db: Option<FakeDb>,
-    /// Tests only: answers a load-more (App::fetch_more) instead of the core, given the tab's session id
+    /// Tests only: answers a load-more (App::fetch_more) instead of the core, given the result's id (Paging::result_id; "" when none)
     #[cfg(test)]
     pub fake_more: Option<FakeDb>,
     /// Tests only: answers a count of all rows (App::count_rows) instead of the core, given the tab's session id

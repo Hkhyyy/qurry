@@ -906,14 +906,15 @@ impl Session {
         }
     }
     /// The current result if it has more rows to load. schema: also read the console's schema (search_path · database()), which
-    /// costs a round trip, so only once per result
+    /// costs a round trip, so only once per result. Read in a transaction too: one in which only reads ran can be read again
+    /// elsewhere (app::pools::refusal)
     pub async fn more(&mut self, schema: bool) -> Option<More> {
         let mut m = match self {
             Session::Pg(s) => s.more(),
             Session::My(s) => s.more(),
             Session::Redis(_) | Session::Plugin(_) => None,
         }?;
-        if schema && !m.tx {
+        if schema {
             m.schema = match self {
                 Session::Pg(s) => sqlx::query_scalar("select current_setting('search_path')").persistent(false).fetch_one(&mut *s.conn).await.ok(),
                 Session::My(s) => s.database().await,
@@ -924,15 +925,19 @@ impl Session {
     }
     /// Open a result whose session was closed (Session::more of it) on this new session, after the rows already read
     pub async fn reopen(&mut self, m: &More, limit: usize) -> AppResult<QueryResult> {
-        let r = match self {
-            Session::Pg(s) => s.reopen(m, limit).await,
-            Session::My(s) => s.reopen(m, limit).await,
-            Session::Redis(_) | Session::Plugin(_) => Err(AppError::Msg("No more rows".into())),
-        };
-        r.map_err(|e| AppError::Quoted {
+        self.reread(m, limit).await.map_err(|e| AppError::Quoted {
             text: format!("{RECONNECTED}, and reopening the result on the new connection failed ({e}). Run the query again to load more rows."),
             log: format!("reopening the result on a new connection failed: {}", crate::logfile::error_kind(&e)),
         })
+    }
+    /// Read `m` on this session after the rows already read (reopen, and an earlier result's load-more on a connection of its
+    /// own: AppState::load_ended), with the server's error as it is
+    pub async fn reread(&mut self, m: &More, limit: usize) -> AppResult<QueryResult> {
+        match self {
+            Session::Pg(s) => s.reopen(m, limit).await,
+            Session::My(s) => s.reopen(m, limit).await,
+            Session::Redis(_) | Session::Plugin(_) => Err(AppError::Msg("No more rows".into())),
+        }
     }
     pub async fn set_manual(&mut self, manual: bool) -> AppResult<()> {
         match self {
