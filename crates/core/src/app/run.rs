@@ -1013,7 +1013,7 @@ mod tests {
         // have it, so it asks to run the query again (picking the schema above isn't such a change: reopen sets it again)
         let changes: &[&str] = match my {
             true => &["set @qurry_reconnect = 1", "select @qurry_reconnect := 5", "create temporary table qurry_reconnect_t (a int)"],
-            false => &["set statement_timeout = 0", "reset all", "select set_config('qurry.reconnect', 'x', false)", "create temp table qurry_reconnect_t (a int)"],
+            false => &["set timezone = 'UTC'", "reset all", "select set_config('qurry.reconnect', 'x', false)", "create temp table qurry_reconnect_t (a int)"],
         };
         for (i, c) in changes.iter().enumerate() {
             let tab = format!("s{i}");

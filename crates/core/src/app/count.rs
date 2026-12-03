@@ -297,7 +297,7 @@ mod tests {
         assert!(q(if my { "select n, sleep(0) from qurry_count.t" } else { "select n, pg_sleep(0) from qurry_count.t" }, "c").await.unwrap().truncated);
         let e = st.count_rows("c".into(), None, None).await.unwrap_err().to_string();
         assert!(e.starts_with("Couldn't count the rows: it isn't a plain read. Counting runs it again"), "{e}");
-        q(if my { "set @qurry_count = 1" } else { "set statement_timeout = 0" }, "s").await.unwrap();
+        q(if my { "set @qurry_count = 1" } else { "set timezone = 'UTC'" }, "s").await.unwrap();
         assert!(q("select * from qurry_count.t", "s").await.unwrap().truncated);
         let e = st.count_rows("s".into(), None, None).await.unwrap_err().to_string();
         assert!(e.ends_with("this console's session has a setting a new connection doesn't (it ran SET). Run it in a new console to count its rows"), "{e}");

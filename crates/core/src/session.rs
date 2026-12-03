@@ -228,6 +228,34 @@ pub fn sets_session(sql: &str, kind: crate::store::DbKind) -> bool {
     })
 }
 
+/// A SET (or SET LOCAL / SESSION, PostgreSQL's RESET) of a setting that only limits or tunes how a statement runs, never what it
+/// returns: timeouts, memory, the planner, the application name. Running the statement again on a new connection without it gives the
+/// same rows, so it doesn't count as a setting a new connection lacks (session_state) nor as a later change (changes_session)
+fn tunes_only(sql: &str) -> bool {
+    const TUNING: &[&str] = &[
+        // PostgreSQL
+        "statement_timeout", "lock_timeout", "idle_in_transaction_session_timeout", "idle_session_timeout", "transaction_timeout",
+        "work_mem", "maintenance_work_mem", "hash_mem_multiplier", "temp_buffers", "application_name", "jit", "random_page_cost",
+        "seq_page_cost", "cpu_tuple_cost", "effective_cache_size", "effective_io_concurrency", "max_parallel_workers_per_gather",
+        "parallel_setup_cost", "parallel_tuple_cost", "client_min_messages", "plan_cache_mode", "geqo",
+        // MySQL
+        "max_execution_time", "lock_wait_timeout", "innodb_lock_wait_timeout", "net_read_timeout", "net_write_timeout",
+        "sort_buffer_size", "join_buffer_size", "tmp_table_size", "max_heap_table_size", "optimizer_switch",
+    ];
+    let s = strip_comments_lead(sql);
+    let mut words = s.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '@' && c != '.').filter(|w| !w.is_empty());
+    if !matches!(words.next(), Some("set" | "reset")) {
+        return false;
+    }
+    let mut name = words.next().unwrap_or("");
+    if ["local", "session"].contains(&name) {
+        name = words.next().unwrap_or("");
+    }
+    let name = name.trim_start_matches("@@").trim_start_matches("session.").trim_start_matches("local.");
+    // One setting per statement only (MySQL's SET a = 1, b = 2 may set others)
+    !s.contains(',') && (TUNING.contains(&name) || name.starts_with("enable_"))
+}
+
 /// The kind of the first statement in the text that leaves the session with state a new connection lacks (its first word: SET,
 /// CREATE for a temporary table, SELECT for set_config(), CALL …), which then holds for as long as the session (SessionEntry::changed):
 /// sets_session, and anything that is neither a read nor a plain change of data or schema. Not transaction control (SET
@@ -243,7 +271,7 @@ pub(crate) fn session_state(sql: &str, kind: crate::store::DbKind) -> Option<Str
         let tx = ["begin", "start", "commit", "rollback", "end", "abort", "savepoint", "release"].contains(&first) || (first == "set" && second == "transaction");
         let temporary = s.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w == "temp" || w == "temporary");
         let data = ["insert", "update", "delete", "merge", "replace", "truncate", "copy", "comment", "grant", "revoke", "analyze", "vacuum", "refresh", "cluster", "reindex", "alter", "drop", "create", "explain"].contains(&first) && !temporary;
-        let state = !first.is_empty() && !tx && !picks_schema(one) && (sets_session(one, kind) || (!data && !crate::guard::is_read(one, kind)));
+        let state = !first.is_empty() && !tx && !picks_schema(one) && !tunes_only(one) && (sets_session(one, kind) || (!data && !crate::guard::is_read(one, kind)));
         state.then(|| first.to_uppercase())
     })
 }
@@ -256,7 +284,7 @@ pub(crate) fn changes_session(sql: &str, kind: crate::store::DbKind) -> bool {
         let s = strip_comments_lead(one);
         let first = s.split(|c: char| !c.is_alphanumeric() && c != '_').find(|w| !w.is_empty()).unwrap_or("");
         let tx = ["begin", "start", "commit", "rollback", "end", "abort", "savepoint", "release"].contains(&first);
-        !first.is_empty() && !tx && !picks_schema(one) && (sets_session(one, kind) || !crate::guard::is_read(one, kind))
+        !first.is_empty() && !tx && !picks_schema(one) && !tunes_only(one) && (sets_session(one, kind) || !crate::guard::is_read(one, kind))
     })
 }
 
@@ -1254,11 +1282,24 @@ mod tests {
             assert!(!sets_session(q, k), "{q}");
         }
         // What a result can't go on after: also anything that isn't a read, but not transaction control or picking the schema
-        for (q, k) in [("set statement_timeout = 0", Postgres), ("select set_config('search_path', 'pg_catalog', false)", Postgres), ("create temp table t (a int)", Postgres), ("set search_path = app; set timezone = 'UTC'", Postgres), ("select @v := 5", Mysql), ("set names utf8mb4", Mysql), ("update t set a = 1", Mysql)] {
+        for (q, k) in [("set timezone = 'UTC'", Postgres), ("select set_config('search_path', 'pg_catalog', false)", Postgres), ("create temp table t (a int)", Postgres), ("set search_path = app; set timezone = 'UTC'", Postgres), ("select @v := 5", Mysql), ("set names utf8mb4", Mysql), ("update t set a = 1", Mysql)] {
             assert!(changes_session(q, k), "{q}");
         }
-        for (q, k) in [("select 1", Postgres), ("SET search_path TO app, public", Postgres), ("reset search_path", Postgres), ("use shop", Mysql), ("begin", Postgres), ("commit", Mysql), ("start transaction", Mysql), ("-- only a comment", Postgres)] {
+        for (q, k) in [("select 1", Postgres), ("SET search_path TO app, public", Postgres), ("reset search_path", Postgres), ("use shop", Mysql), ("begin", Postgres), ("commit", Mysql), ("start transaction", Mysql), ("-- only a comment", Postgres), ("set statement_timeout = 0", Postgres), ("SET LOCAL statement_timeout = '120s'", Postgres), ("set lock_timeout = '5s'", Postgres), ("set enable_seqscan = off", Postgres), ("SET SESSION max_execution_time = 1000", Mysql)] {
             assert!(!changes_session(q, k), "{q}");
+        }
+    }
+
+    /// A timeout or a planner setting tunes how a statement runs, not what it returns: it leaves no setting a new connection lacks
+    /// (the maintainer's `BEGIN READ ONLY; SET LOCAL statement_timeout = '120s'; SELECT …; COMMIT`), but a setting that changes rows does
+    #[test]
+    fn tuning_settings_leave_nothing_behind() {
+        use crate::store::DbKind::{Mysql, Postgres};
+        for (q, k) in [("SET LOCAL statement_timeout = '120s'", Postgres), ("set statement_timeout to 0", Postgres), ("set work_mem = '64MB'", Postgres), ("set enable_nestloop = off", Postgres), ("set session max_execution_time = 1000", Mysql), ("SET @@session.max_execution_time = 1000", Mysql)] {
+            assert_eq!(session_state(q, k), None, "{q}");
+        }
+        for (q, k) in [("set timezone = 'UTC'", Postgres), ("set role app", Postgres), ("SET LOCAL role app", Postgres), ("set datestyle = 'ISO, DMY'", Postgres), ("set @v = 1", Mysql), ("set session sql_mode = ''", Mysql), ("set max_execution_time = 1, sql_mode = ''", Mysql)] {
+            assert_eq!(session_state(q, k).as_deref(), Some("SET"), "{q}");
         }
     }
 
