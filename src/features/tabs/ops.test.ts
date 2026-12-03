@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ConnectionView } from "../../lib/api";
 import { leaf, type Pane } from "../../lib/panes";
 import { stash } from "../workspaces/store";
-import { buildTab, closeTabs, ddlObject, moveTo, patch, settle, shownStale, togglePin, updTab } from "./ops";
+import { buildTab, closeTabs, ddlObject, moveTo, overLimit, patch, settle, shownStale, togglePin, updTab } from "./ops";
 import { liveSql, setTabs, useTabsStore } from "./store";
 import { emptyLayout, type Group } from "./types";
 
@@ -154,5 +154,48 @@ describe("ddlObject", () => {
     expect(ddlObject(buildTab(conn, "ddl", { ddlOf: { schema: "public", name: "v" }, objKind: "view" }, 0, "v [DDL]"))).toEqual({ schema: "public", name: "v" });
     expect(ddlObject(buildTab(conn, "ddl", { edit: { schema: "public", table: "users", pk: [] } }, 0, "users [DDL]"))).toEqual({ schema: "public", name: "users" });
     expect(ddlObject(buildTab(conn, "ddl", { objKind: "view" }, 0, "v [DDL]"))).toBeUndefined();
+  });
+});
+
+describe("overLimit (Settings › Appearance › Editor tabs › Tab limit)", () => {
+  // Opened in this order; mru is newest first, as activate keeps it
+  const opened = (n: number) => Array.from({ length: n }, (_, i) => tab(`t${i + 1}`));
+  const mruOf = (ts: { id: string }[]) => ts.map((t) => t.id).reverse();
+  const names = (ts: { id: string; title: string }[], ids: string[]) => ids.map((id) => ts.find((t) => t.id === id)!.title);
+
+  it("is off by default: no tab is ever closed", () => {
+    const ts = opened(30);
+    expect(overLimit(ts, ts[29], mruOf(ts), null)).toEqual([]);
+  });
+
+  it("past a set number, the least recently used tabs close; the one just opened stays", () => {
+    const ts = opened(5);
+    expect(overLimit(ts, ts[4], mruOf(ts), 5)).toEqual([]);
+    expect(names(ts, overLimit(ts, ts[4], mruOf(ts), 3))).toEqual(["t1", "t2"]);
+    // t1 shown again after t2: t2 is now the oldest
+    const mru = [ts[4].id, ts[0].id, ts[3].id, ts[2].id, ts[1].id];
+    expect(names(ts, overLimit(ts, ts[4], mru, 4))).toEqual(["t2"]);
+    expect(names(ts, overLimit(ts, ts[4], mruOf(ts), 1))).toEqual(["t1", "t2", "t3", "t4"]);
+  });
+
+  it("keeps pinned tabs, which don't count", () => {
+    const ts = opened(4).map((t, i) => (i === 0 ? { ...t, pinned: true } : t));
+    expect(overLimit(ts, ts[3], mruOf(ts), 3)).toEqual([]);
+    expect(names(ts, overLimit(ts, ts[3], mruOf(ts), 2))).toEqual(["t2"]);
+  });
+
+  it("counts only the pane the tab opened in", () => {
+    const ts = [tab("a", 1), tab("b", 1), tab("c", 0), tab("d", 0)];
+    expect(names(ts, overLimit(ts, ts[3], mruOf(ts), 2))).toEqual([]);
+    expect(names(ts, overLimit(ts, ts[3], mruOf(ts), 1))).toEqual(["c"]);
+  });
+
+  it("closes tabs restored from a workspace and never shown first", () => {
+    // r1, r2 restored but never shown (not in mru); s shown; n just opened
+    const [r1, s, r2, n] = [tab("r1"), tab("s"), tab("r2"), tab("n")];
+    const ts = [r1, s, r2, n];
+    expect(names(ts, overLimit(ts, n, [n.id, s.id], 3))).toEqual(["r1"]);
+    expect(names(ts, overLimit(ts, n, [n.id, s.id], 2))).toEqual(["r1", "r2"]);
+    expect(names(ts, overLimit(ts, n, [n.id, s.id], 1))).toEqual(["r1", "r2", "s"]);
   });
 });

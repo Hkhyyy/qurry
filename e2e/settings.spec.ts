@@ -205,6 +205,7 @@ const PAGES: [string, string[]][] = [
   ["Appearance", ["Theme", "Editor font", "Grid font"]],
   ["Console", ["Keyword case", "Result tabs"]],
   ["Data grid", ["Alignment", "Long values", "Status bar"]],
+  ["Editor tabs", ["Tab limit"]],
   ["Updates", ["Updates", "Channel"]],
   ["Keymap", []],
   ["Passwords", ["Key"]],
@@ -214,7 +215,7 @@ const rows = (page: Page) => settingsTree(page).getByRole("treeitem");
 
 test("Settings › pages tree: each page shows exactly its fields, the label column is 108 px and the dialog keeps one size", async ({ page }) => {
   await page.keyboard.press("Meta+Comma");
-  await expect(rows(page)).toHaveText(["Appearance", "Console", "Data grid", "Updates", "Keymap", "Passwords"]);
+  await expect(rows(page)).toHaveText(["Appearance", "Console", "Data grid", "Editor tabs", "Updates", "Keymap", "Passwords"]);
   let box: { width: number; height: number; x: number; y: number } | null = null;
   for (const [name, fields] of PAGES) {
     await settingsRow(page, name).click();
@@ -267,7 +268,7 @@ test("Settings › pages tree keys: ↑↓ move, → opens then goes to the firs
   await expect(settingsRow(page, "Appearance")).toHaveAttribute("aria-expanded", "false");
   await expect(rows(page)).toHaveText(["Appearance", "Updates", "Keymap", "Passwords"]);
   await page.keyboard.press("ArrowRight");
-  await expect(rows(page)).toHaveText(["Appearance", "Console", "Data grid", "Updates", "Keymap", "Passwords"]);
+  await expect(rows(page)).toHaveText(["Appearance", "Console", "Data grid", "Editor tabs", "Updates", "Keymap", "Passwords"]);
   await expect(settingsRow(page, "Appearance")).toHaveAttribute("aria-selected", "true");
   await page.keyboard.press("ArrowRight");
   await expect(settingsRow(page, "Console")).toHaveAttribute("aria-selected", "true");

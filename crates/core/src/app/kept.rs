@@ -401,7 +401,7 @@ mod tests {
             (id.expect("kept"), said)
         };
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        let set = if my { "set @fetch_more_earlier = 1" } else { "set statement_timeout = 0" };
+        let set = if my { "set @fetch_more_earlier = 1" } else { "set timezone = 'UTC'" };
         let ddl = "create table if not exists fetch_more_earlier.v (n int)";
 
         // Read again after the rows shown, counted, and on: the tab's next run doesn't touch it
@@ -410,6 +410,8 @@ mod tests {
             ("rollback", s(&["begin", big, "rollback"])),
             ("select1", s(&[big, "select 1"])),
             ("open", s(&["begin", big, "select 1"])),
+            // A timeout set for the transaction tunes how it runs, not what it reads (the maintainer's script)
+            ("tuned", s(&["begin", if my { "set session max_execution_time = 120000" } else { "set local statement_timeout = '120s'" }, big, "commit"])),
         ] {
             let (id, said) = run(tab, stmts).await;
             assert_eq!(said, None, "{tab}: nothing to say");
@@ -783,7 +785,7 @@ mod tests {
             true => vec![&[], &["begin", "commit"], &["start transaction read only", "rollback"], &["begin", "savepoint a", "release savepoint a", "commit"], &["set transaction isolation level read committed"], &["show tables"], &["explain select * from t"], &["update t set flag = 0"], &["selec 1"]],
         };
         let set: Vec<(&[&str], &str)> = match my {
-            false => vec![(&["set statement_timeout = 0"], "SET"), (&["create temp table kr_tmp (a int)"], "CREATE"), (&["select set_config('qurry.kr', 'x', false)"], "SELECT"), (&["reset all"], "RESET")],
+            false => vec![(&["set timezone = 'UTC'"], "SET"), (&["create temp table kr_tmp (a int)"], "CREATE"), (&["select set_config('qurry.kr', 'x', false)"], "SELECT"), (&["reset all"], "RESET")],
             true => vec![(&["set @kr = 1"], "SET"), (&["select @kr := 1"], "SELECT"), (&["create temporary table kr_tmp (a int)"], "CREATE")],
         };
         let before = |tab: &str, stmts: &[&str]| {

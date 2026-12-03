@@ -90,9 +90,8 @@ interface TabSnapshot {
   objKind?: string;
   ddlOf?: DdlOf;
 }
-const TAB_LIMIT = 10; // DataGrip default Tab limit
 const snapKey = (t: { kind: string; connId: string; database?: string; title: string; edit?: EditTarget }) =>
   `${t.kind}|${t.connId}|${t.database ?? ""}|${t.edit ? t.edit.schema + "." + t.edit.table : t.title}`;
 
 export type { Group, WsLayout, Tab, TabSnapshot, DdlOf };
-export { emptyLayout, TAB_LIMIT, snapKey };
+export { emptyLayout, snapKey };

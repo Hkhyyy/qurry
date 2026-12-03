@@ -1,9 +1,10 @@
 import { api, ConnectionView, defaultDbOf, searchPathSql } from "../../lib/api";
 import { leaves } from "../../lib/panes";
 import type { EditTarget } from "../../components/ResultGrid";
-import { buildTab, closeTabs, patch, remember } from "./ops";
+import { tabLimit } from "../../lib/tabLimit";
+import { buildTab, closeTabs, overLimit, patch, remember } from "./ops";
 import { setActiveIds, setFocused, setTabs, useTabsStore } from "./store";
-import { DdlOf, Group, Tab, TAB_LIMIT } from "./types";
+import { DdlOf, Group, Tab } from "./types";
 
 /** Showing a tab, and opening new ones (in the focused pane unless told otherwise) */
 export function useTabs({ setStatus }: { setStatus: (s: string) => void }) {
@@ -23,7 +24,9 @@ export function useTabs({ setStatus }: { setStatus: (s: string) => void }) {
   ) => {
     const database = opts.database && opts.database !== defaultDbOf(c) ? opts.database : undefined;
     const base = database ? `${c.name}/${database}` : c.name;
-    const n = useTabsStore.getState().tabs.filter((t) => t.kind === "console" && t.connId === c.id && t.database === database).length;
+    // The next number after the highest one taken (by count, a closed console_2 would give a second console_3)
+    const taken = useTabsStore.getState().tabs.filter((t) => t.kind === "console" && t.connId === c.id && t.database === database);
+    const n = taken.reduce((hi, t) => Math.max(hi, /^console_(\d+) /.exec(t.title)?.[1] ? Number(/^console_(\d+) /.exec(t.title)![1]) : /^console /.test(t.title) ? 1 : 0), 0);
     const ls = leaves(useTabsStore.getState().panes);
     const group: Group = opts.group ?? (ls.includes(focused) ? focused : ls[0]);
     // If the name already starts with brackets like [DEV], don't wrap it again ("console [[DEV] shop]" → "console [DEV] shop")
@@ -33,18 +36,8 @@ export function useTabs({ setStatus }: { setStatus: (s: string) => void }) {
     if (tab.txManual) api.setTxMode(tab.target, tab.id, true).catch((e) => setStatus(String(e)));
     setTabs((ts) => [...ts, tab]);
     activate(tab);
-    // Tab limit: when unpinned tabs exceed 10, close the least recently used first (DataGrip)
-    setTimeout(() => {
-      const inGroup = useTabsStore.getState().tabs.filter((t) => t.group === group && !t.pinned && t.id !== tab.id);
-      const over = inGroup.length + 1 - TAB_LIMIT;
-      if (over > 0) {
-        const byAge = [...inGroup].sort((a, b) => {
-          const ia = useTabsStore.getState().mru.indexOf(a.id), ib = useTabsStore.getState().mru.indexOf(b.id);
-          return (ib < 0 ? -1 : ib) - (ia < 0 ? -1 : ia);
-        });
-        closeTabs(byAge.slice(0, over).map((t) => t.id));
-      }
-    });
+    // Tab limit (Settings › Appearance › Editor tabs; off by default): past it, the least recently used unpinned tab of the pane closes (DataGrip)
+    setTimeout(() => closeTabs(overLimit(useTabsStore.getState().tabs, tab, useTabsStore.getState().mru, tabLimit())));
     return tab;
   };
 

@@ -7,7 +7,7 @@ test.beforeEach(async ({ page }) => openApp(page));
 test("Settings (⌘,): pages, theme, Escape closes", async ({ page }) => {
   await page.keyboard.press("Meta+Comma");
   await expect(dialog(page).locator(".ui-modal-title")).toHaveText("Settings");
-  await expect(settingsTree(page).getByRole("treeitem")).toHaveText(["Appearance", "Console", "Data grid", "Updates", "Keymap", "Passwords"]);
+  await expect(settingsTree(page).getByRole("treeitem")).toHaveText(["Appearance", "Console", "Data grid", "Editor tabs", "Updates", "Keymap", "Passwords"]);
   await expect(settingsRow(page, "Appearance")).toHaveAttribute("aria-selected", "true");
   await expect(dialog(page).getByRole("combobox", { name: "Theme", exact: true }).locator("option")).toHaveText(["Dark", "Light", "High contrast", "Dracula", "One Dark", "Solarized Dark", "Solarized Light"]);
   await expect(dialog(page).getByRole("combobox", { name: "Theme", exact: true })).toHaveValue("dark");

@@ -4,6 +4,7 @@ import { shared, useSharedReady, type Align, type KeywordCase } from "../../lib/
 import { loadStatusItems, resetStatusItems, setStatusItem, useStatusItems } from "../../lib/statusbar";
 import { setKeywordCase, useKeywordCase } from "../../lib/keywordCase";
 import { setResultTabs, useResultTabs } from "../../lib/resultTabsSetting";
+import { DEFAULT_TAB_LIMIT, setTabLimit, useTabLimit } from "../../lib/tabLimit";
 import { api, openExternal, secretKey, setUpdateCheckEnabled, UpdateInfo, updateCheckEnabled } from "../../lib/api";
 import type { FontFamily, UpdateChannel } from "../../lib/api";
 import { KeymapEditor } from "../../components/KeymapEditor";
@@ -250,6 +251,53 @@ export function ResultTabsField() {
   );
 }
 
+/** Settings › Appearance › Editor tabs › Tab limit: off by default (no tab is closed for you), or how many tabs a pane keeps (lib/tabLimit;
+ *  GUI only). The number stays shown while off; a value that isn't a whole number of 1 or more says so and isn't saved */
+export function TabLimitField() {
+  const limit = useTabLimit();
+  const [text, setText] = useState(String(limit ?? DEFAULT_TAB_LIMIT));
+  const [err, setErr] = useState<string | null>(null);
+  const valid = (v: string) => v.trim() !== "" && Number.isInteger(Number(v)) && Number(v) >= 1;
+  /** Turned on with a number that isn't valid: the default instead (the field can't be fixed while off) */
+  const turn = (on: boolean) => {
+    const n = valid(text) ? Number(text) : DEFAULT_TAB_LIMIT;
+    setErr(null);
+    setText(String(n));
+    setTabLimit(on ? n : null);
+  };
+  return (
+    <Field
+      label="Tab limit"
+      group
+      error={err ?? undefined}
+      info={["Past it, the pane's least recently used unpinned tab closes; pinned tabs don't count. Off: no tab is closed for you.", "The TUI has no tab limit."]}
+    >
+      <div className="ui-row">
+        <Checkbox checked={limit !== null} onChange={turn}>
+          Limit each pane to
+        </Checkbox>
+        <TextInput
+          aria-label="Tabs per pane"
+          className="w-port"
+          type="number"
+          min={1}
+          value={text}
+          disabled={limit === null}
+          aria-invalid={!!err}
+          onChange={(e) => {
+            const v = e.target.value;
+            setText(v);
+            if (!valid(v)) return setErr("Enter 1 or more.");
+            setErr(null);
+            setTabLimit(Number(v));
+          }}
+        />
+        <span>tabs</span>
+      </div>
+    </Field>
+  );
+}
+
 /** The theme choices: built-in, then custom */
 function ThemeOptions({ themes }: { themes: ThemeDef[] }) {
   const custom = themes.filter((t) => t.custom);
@@ -366,6 +414,7 @@ const PAGES = [
   { id: "appearance", label: "Appearance", parent: null },
   { id: "console", label: "Console", parent: "appearance" },
   { id: "grid", label: "Data grid", parent: "appearance" },
+  { id: "tabs", label: "Editor tabs", parent: "appearance" },
   { id: "updates", label: "Updates", parent: null },
   { id: "keymap", label: "Keymap", parent: null },
   { id: "passwords", label: "Passwords", parent: null },
@@ -551,6 +600,11 @@ export function SettingsDialog({ onClose, onUpdate, onChannel, initialPage }: { 
               <GridAlignField />
               <LongValuesField />
               <StatusBarField />
+            </div>
+          )}
+          {page === "tabs" && (
+            <div className="settings-form">
+              <TabLimitField />
             </div>
           )}
           {page === "updates" && (

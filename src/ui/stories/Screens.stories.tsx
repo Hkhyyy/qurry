@@ -8,6 +8,7 @@ import App from "../../App";
 import { ResultTabsField, SettingsDialog, type SettingsPage } from "../../features/settings/SettingsDialog";
 import { askTextChoice } from "../../lib/dialogs";
 import { setFont } from "../../lib/prefs";
+import { setTabLimit } from "../../lib/tabLimit";
 import { BUILT_IN, previewTheme, saveCustomTheme, setThemeSync } from "../../lib/theme";
 import { dialectOf, type ConnectionView, type QueryResult, type SearchScope } from "../../lib/api";
 import type { GridStatus, StatusItemId } from "../../lib/shared";
@@ -112,6 +113,12 @@ export const Settings: S = { ...settingsPage("appearance"), name: "Settings — 
 export const SettingsConsole: S = { ...settingsPage("console"), name: "Settings — Console" };
 /** Settings › Appearance › Data grid: alignment per value class and the status bar items (shared with the TUI) */
 export const SettingsDataGrid: S = { ...settingsPage("grid"), name: "Settings — Data grid" };
+/** Settings › Appearance › Editor tabs (#246): Tab limit, off by default (no tab is ever closed for you), or how many tabs a pane keeps;
+ *  past it the pane's least recently used unpinned tab closes (DataGrip's Editor Tabs › Tab limit, which is on at 10 there). GUI only */
+export const SettingsEditorTabs: S = { ...settingsPage("tabs"), name: "Settings — Editor tabs" };
+export const SettingsEditorTabsLight: S = { ...settingsPage("tabs", "light"), name: "Settings — Editor tabs (light)" };
+export const SettingsEditorTabsOn: S = { ...settingsPage("tabs"), name: "Settings — Editor tabs: limit 3", beforeEach: () => void setTabLimit(3) };
+export const SettingsEditorTabsOnLight: S = { ...settingsPage("tabs", "light"), name: "Settings — Editor tabs: limit 3 (light)", beforeEach: () => void setTabLimit(3) };
 /** Settings › Updates: the automatic check, Check Now, the project page on GitHub and the update channel (shared with the TUI) */
 export const SettingsUpdates: S = { ...settingsPage("updates"), name: "Settings — Updates" };
 export const SettingsUpdatesLight: S = { ...settingsPage("updates", "light"), name: "Settings — Updates (light)" };

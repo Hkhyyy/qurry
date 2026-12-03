@@ -125,6 +125,17 @@ const closeTabs = async (ids: string[]) => {
   });
 };
 
+/** Tab limit: the tabs to close now that `added` is in its pane, the least recently used unpinned ones past `limit` (null: off, none).
+ *  A tab never shown (restored from a workspace, not in mru) counts as the least recently used */
+const overLimit = (tabs: Tab[], added: Tab, mru: string[], limit: number | null): string[] => {
+  if (limit === null) return [];
+  const others = tabs.filter((t) => t.group === added.group && !t.pinned && t.id !== added.id);
+  const over = others.length + 1 - limit;
+  if (over <= 0) return [];
+  const age = (t: Tab) => (mru.includes(t.id) ? mru.indexOf(t.id) : mru.length);
+  return [...others].sort((a, b) => age(b) - age(a)).slice(0, over).map((t) => t.id);
+};
+
 /** After tabs change: remove empty panes (a neighbor fills in) and sync each pane's shown tab and focus. show = show that tab in that pane */
 const settle = (next: Tab[], pane: Pane, show?: { g: Group; id: string }) => {
   const p = prunePanes(pane, new Set(next.map((t) => t.group)));
@@ -161,4 +172,4 @@ const togglePin = (t: Tab) => {
   });
 };
 
-export { allTabs, buildTab, closeTabs, ddlObject, moveTo, patch, remember, settle, shownStale, snapshot, sqlOf, togglePin, updStashed, updTab };
+export { allTabs, buildTab, closeTabs, ddlObject, moveTo, overLimit, patch, remember, settle, shownStale, snapshot, sqlOf, togglePin, updStashed, updTab };
