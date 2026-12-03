@@ -57,8 +57,19 @@ export interface EditTarget {
 export const CONSOLE_READ_ONLY = "Console results are read-only. Open the table to edit its rows.";
 
 let lastExtractor: Extractor = "CSV"; // The last chosen extractor is the default for new tabs (DataGrip)
-/** Each result's selection: a grid shown again (workspace switch, pane move, a console's result tab) starts on the cell it was on */
-const keptSel = new WeakMap<QueryResult, Selection>();
+/** What a grid holds for its result until it is run again: a grid shown again (workspace switch, pane move, a console's result tab)
+ *  starts on the cell it was on, with its pending edits and the Value Editor's unapplied text */
+interface Kept {
+  sel: Selection | null;
+  changes: Record<number, Record<number, Cell>>;
+  deleted: Set<number>;
+  added: NewRow[];
+  draft: PanelDraft | null;
+}
+const kept = new WeakMap<QueryResult, Kept>();
+/** Forget what was kept for a result (its pending edits were discarded) */
+export const forgetGrid = (r: QueryResult) => void kept.delete(r);
+const keptOf = (r: QueryResult): Kept => kept.get(r) ?? { sel: null, changes: {}, deleted: new Set(), added: [], draft: null };
 
 interface Props {
   result: QueryResult;
@@ -126,12 +137,12 @@ export function ResultGrid(p: Props) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const [sorts, setSorts] = useState<SortKey[]>([]);
   /** Selected ranges in display coordinates (lib/gridSelection.ts) */
-  const [selState, setSel] = useState<Selection | null>(() => keptSel.get(result) ?? null);
+  const [selState, setSel] = useState<Selection | null>(() => keptOf(result).sel);
   const [editing, setEditing] = useState<{ r: number; c: number; value: string; picker?: boolean } | null>(null);
-  const [changes, setChanges] = useState<Record<number, Record<number, Cell>>>({});
-  const [deleted, setDeleted] = useState<Set<number>>(new Set());
+  const [changes, setChanges] = useState<Record<number, Record<number, Cell>>>(() => keptOf(result).changes);
+  const [deleted, setDeleted] = useState<Set<number>>(() => keptOf(result).deleted);
   /** New rows: a cell never set is undefined (left out of the INSERT, so the column default applies), one set to NULL is null */
-  const [added, setAdded] = useState<NewRow[]>([]);
+  const [added, setAdded] = useState<NewRow[]>(() => keptOf(result).added);
   const [preview, setPreview] = useState<{ sql: string[]; readOnly?: boolean } | null>(null);
   const [submitErr, setSubmitErr] = useState<string | null>(null);
   const [extractor, setExtractorState] = useState<Extractor>(lastExtractor);
@@ -149,7 +160,7 @@ export function ResultGrid(p: Props) {
   const panel = p.onValuePanel ? !!p.valuePanel : ownPanel;
   const setPanel = p.onValuePanel ?? setOwnPanel;
   const [panelFocus, setPanelFocus] = useState(0);
-  const [draft, setDraft] = useState<PanelDraft | null>(null);
+  const [draft, setDraft] = useState<PanelDraft | null>(() => keptOf(result).draft);
   const [panelError, setPanelError] = useState<string | null>(null);
   const valueLayout = useDefaultLayout({ id: "dbtool-value-panel", panelIds: panel && !chart ? ["grid", "value"] : ["grid"] });
   const [showQuery, setShowQuery] = useState(false);
@@ -228,18 +239,25 @@ export function ResultGrid(p: Props) {
     setDraft((d) => d && { ...d, r: mv(d.r) });
   }, [baseCount]);
 
-  // Reset edit state when the result changes (kept when load more only added rows); the selection goes back to that result's, if any
+  // Reset edit state when the result changes (kept when load more only added rows): what was kept for that result, if any (a new
+  // run's result has none)
   const firstRow = result.rows[0];
   useEffect(() => {
-    setSel(keptSel.get(result) ?? null);
+    const k = keptOf(result);
+    setSel(k.sel);
     setEditing(null);
-    setChanges({});
-    setDeleted(new Set());
-    setAdded([]);
-    setDraft(null);
+    setChanges(k.changes);
+    setDeleted(k.deleted);
+    setAdded(k.added);
+    setDraft(k.draft);
     setPanelError(null);
   }, [cols, firstRow]);
-  useEffect(() => void (selState ? keptSel.set(result, selState) : keptSel.delete(result)), [selState, result]);
+  // After the reset above, which reads what was kept before this writes
+  useEffect(() => {
+    const k: Kept = { sel: selState, changes, deleted, added, draft };
+    if (selState || draft || Object.keys(changes).length || deleted.size || added.length) kept.set(result, k);
+    else kept.delete(result);
+  }, [selState, changes, deleted, added, draft, result]);
 
   // Auto refresh (Update Interval)
   const pendingCount = Object.keys(changes).length + deleted.size + added.length;

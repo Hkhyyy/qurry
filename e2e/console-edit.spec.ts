@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import { dialog, editor, expect, openApp, openConsole, runAll, status, test, treeNode, typeSql, work } from "./app";
+import { asIpc, dialog, editor, expect, openApp, openConsole, resultTabs, runAll, status, test, treeNode, typeSql, work } from "./app";
 
 // Console results that come from one table with its key are edited like a table tab (#86), a join per table (#102). The mock's
 // backend gives `select * from users` an edit target, the voc / users join per-table targets and other joins a reason
@@ -123,6 +123,30 @@ test("running again with pending edits asks first; Cancel keeps them, Discard ru
   await dialog(page).getByRole("button", { name: "Discard" }).click();
   await expect(info(page)).not.toContainText("pending");
   await expect(status(page)).not.toHaveText("Executing…");
+});
+
+// A result tab keeps its pending edits while another is shown (#250) only when they weren't discarded on the way
+test("showing another result tab with pending edits asks; Cancel stays, Discard drops them for good", async ({ page }) => {
+  await openApp(page);
+  await asIpc(page);
+  await openConsole(page);
+  await typeSql(page, "select * from users;\nselect * from users where id > 0;");
+  await runAll(page);
+  await expect(resultTabs(page)).toHaveCount(3);
+  await resultTabs(page).nth(1).click();
+  await cell(page, "user_2").click();
+  await page.keyboard.press("Meta+Alt+KeyN");
+  await expect(info(page)).toContainText("1 pending");
+  await resultTabs(page).nth(2).click();
+  await expect(dialog(page).locator(".ui-modal-title")).toHaveText("Pending changes");
+  await dialog(page).getByRole("button", { name: "Cancel" }).click();
+  await expect(info(page)).toContainText("1 pending");
+  await resultTabs(page).nth(2).click();
+  await dialog(page).getByRole("button", { name: "Discard" }).click();
+  await expect(info(page)).not.toContainText("pending");
+  await resultTabs(page).nth(1).click();
+  await expect(info(page)).not.toContainText("pending");
+  await expect(cell(page, "user_2")).toBeVisible();
 });
 
 test("in Manual mode Submit runs in the console's transaction and stays pending until Commit", async ({ page }) => {

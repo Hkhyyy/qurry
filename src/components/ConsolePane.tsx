@@ -10,7 +10,7 @@ import { ConsoleEditor, EditorApi, RunRequest } from "./ConsoleEditor";
 import type { MarkStmt } from "../lib/stmtMark";
 import { bare, type RunStmt } from "../lib/resultTabs";
 import { ContextMenu, MenuItem } from "./Explorer";
-import { CONSOLE_READ_ONLY, ResultGrid } from "./ResultGrid";
+import { CONSOLE_READ_ONLY, forgetGrid, ResultGrid } from "./ResultGrid";
 import { ask } from "../lib/dialogs";
 import { planText } from "../lib/planText";
 import { explainSql } from "../lib/explain";
@@ -192,8 +192,12 @@ export function ConsolePane(p: Props) {
     const n = edits.current;
     if (!n) return true;
     const ok = await ask(`${n} pending change${n === 1 ? " is" : "s are"} not saved to the database. Discard ${n === 1 ? "it" : "them"}?`, { title: "Pending changes", okLabel: "Discard", danger: true });
-    if (ok) edits.current = 0;
-    return ok;
+    if (!ok) return false;
+    edits.current = 0;
+    // Discarded: the result tab doesn't bring them back when shown again
+    const cur = p.results.find((r) => r.id === p.activeResult)?.result;
+    if (cur) forgetGrid(cur);
+    return true;
   };
   const execute = async (stmts: RunStmt[], explain?: "plan" | "analyze", mark?: MarkStmt) => {
     if (await dropEdits()) await p.onExecute(stmts, explain, mark);
