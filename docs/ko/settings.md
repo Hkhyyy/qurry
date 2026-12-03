@@ -2,7 +2,7 @@
 
 [English](../settings.md) | 한국어
 
-GUI **Settings** (`⌘,`, 또는 맨 왼쪽 워크스페이스 막대 아래의 ⚙ 버튼) 는 DataGrip 처럼 왼쪽 트리에 쪽을 보여 줍니다: **Appearance** (그 아래 **Console**, **Data grid**), **Updates**, **Keymap**, **Passwords**. 쪽을 누르거나, 트리에 포커스를 두고 아래 키를 씁니다. Settings 는 마지막에 본 쪽으로 열립니다. GUI 와 TUI 가 함께 쓰는 설정은 설정 폴더의 `settings.json` 에 저장됩니다 ([폴더 위치](getting-started.md#설정이-저장되는-곳)). TUI 에는 설정 창이 없습니다: 옵션은 `⌃k` (Find Action) 에 있고, 글꼴은 터미널의 글꼴을 씁니다 ([터미널에서 쓰는 TUI › 글꼴](tui.md#글꼴) 참고).
+GUI **Settings** (`⌘,`, 또는 맨 왼쪽 워크스페이스 막대 아래의 ⚙ 버튼) 는 DataGrip 처럼 왼쪽 트리에 쪽을 보여 줍니다: **Appearance** (그 아래 **Console**, **Data grid**, **Editor tabs**), **Updates**, **Keymap**, **Passwords**. 쪽을 누르거나, 트리에 포커스를 두고 아래 키를 씁니다. Settings 는 마지막에 본 쪽으로 열립니다. GUI 와 TUI 가 함께 쓰는 설정은 설정 폴더의 `settings.json` 에 저장됩니다 ([폴더 위치](getting-started.md#설정이-저장되는-곳)). TUI 에는 설정 창이 없습니다: 옵션은 `⌃k` (Find Action) 에 있고, 글꼴은 터미널의 글꼴을 씁니다 ([터미널에서 쓰는 TUI › 글꼴](tui.md#글꼴) 참고).
 
 | 키 | 쪽 트리에서 |
 |---|---|
@@ -151,6 +151,14 @@ TUI 에서는 `<` / `>` 가 현재 컬럼을 좁히고 / 넓히고 `=` 가 내�
 Size 는 Qurry 가 보내는 값의 바이트 수를 UTF-8 로 셉니다. 다른 문자 집합의 컬럼 (MySQL `latin1`) 에는 더 적은 바이트로 저장될 수 있고, 한도는 컬럼 자신의 문자 집합으로 말합니다. 테이블 탭은 컬럼의 한도를 알고, 콘솔 결과는 그 컬럼이 테이블의 컬럼일 때만 압니다 (키가 있는 한 테이블의 결과, 또는 조인에서 테이블의 컬럼). 그 밖에는 바이트만 나옵니다. 그리드가 받는 64 바이트보다 긴 바이너리 값은 `over 64 bytes` 로 나옵니다.
 
 창이 좁으면 상태 글이 먼저 (짧은 너비까지) 줄고, 그다음 UTF-8, 컬럼 한도, Max, Min, Avg, Sum, Not null, Size, Shown columns 순서로 빠집니다. Position 과 Read-only 는 항상 남습니다.
+
+## Appearance › Editor tabs
+
+| 설정 | 하는 일 | TUI 와 공유 |
+|---|---|---|
+| Tab limit | 기본은 꺼짐: 어떤 탭도 저절로 닫히지 않습니다. 켜고 수를 정하면 (처음 켤 때 10, 1 이상) 분할 창 (pane) 하나에 그보다 많은 탭이 있을 때 가장 오래 쓰지 않은 고정하지 않은 탭이 닫힙니다. DataGrip 의 **Tab limit** 과 같습니다. 고정한 탭은 세지 않고, 워크스페이스와 함께 복원되어 아직 보지 않은 탭은 가장 오래 쓰지 않은 탭으로 칩니다 | 아니요 (TUI 에는 탭 수 제한이 없습니다) |
+
+0.3.5 까지 GUI 는 분할 창의 탭이 10 개를 넘으면 항상 가장 오래 쓰지 않은 탭을 닫았습니다. 이 설정은 글꼴처럼 이 컴퓨터의 GUI 가 저장합니다.
 
 ## Updates
 

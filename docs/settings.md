@@ -2,7 +2,7 @@
 
 English | [한국어](ko/settings.md)
 
-GUI **Settings** (`⌘,`, or the ⚙ button at the bottom of the workspace rail on the far left) lists its pages in a tree on the left, as DataGrip does: **Appearance** (with **Console** and **Data grid** under it), **Updates**, **Keymap** and **Passwords**. Click a page, or use the keys below with the tree focused. Settings opens on the page you used last. Settings that the GUI and the TUI share are kept in `settings.json` in the config folder ([where that is](getting-started.md#where-qurry-keeps-your-settings)). The TUI has no settings window: its options are in `⌃k` (Find Action), and its font is the terminal's (see [TUI in your terminal › Fonts](tui.md#fonts)).
+GUI **Settings** (`⌘,`, or the ⚙ button at the bottom of the workspace rail on the far left) lists its pages in a tree on the left, as DataGrip does: **Appearance** (with **Console**, **Data grid** and **Editor tabs** under it), **Updates**, **Keymap** and **Passwords**. Click a page, or use the keys below with the tree focused. Settings opens on the page you used last. Settings that the GUI and the TUI share are kept in `settings.json` in the config folder ([where that is](getting-started.md#where-qurry-keeps-your-settings)). The TUI has no settings window: its options are in `⌃k` (Find Action), and its font is the terminal's (see [TUI in your terminal › Fonts](tui.md#fonts)).
 
 | Key | In the pages tree |
 |---|---|
@@ -151,6 +151,14 @@ Choose them in **Settings › Appearance › Data grid › Status bar**, or **ri
 Size counts the bytes of the value as Qurry sends it, in UTF-8. A column in another character set (MySQL `latin1`) can store it in fewer bytes; the limit is worded in the column's own character set. A table tab knows its columns' limits; a console result only where its column is a table's column (a result of one table with its key, or a join's column of a table), otherwise Size shows the bytes only. A binary value longer than the 64 bytes a grid receives shows as `over 64 bytes`.
 
 When the window is narrow, the status text gives way first (down to a short width), then UTF-8, the column limit, Max, Min, Avg, Sum, Not null, Size and Shown columns go, in that order; Position and Read-only always stay.
+
+## Appearance › Editor tabs
+
+| Setting | What it does | Shared with the TUI |
+|---|---|---|
+| Tab limit | Off by default: no tab is ever closed for you. On, with a number (10 when first turned on, 1 or more): when a pane has more tabs, its least recently used unpinned tab closes, as DataGrip's **Tab limit** does. Pinned tabs don't count, and a tab restored with a workspace that you haven't shown yet counts as the least recently used | No (the TUI has no tab limit) |
+
+Up to 0.3.5 the GUI always closed the least recently used tab past 10 in a pane. The setting is kept by the GUI on this computer, as the fonts are.
 
 ## Updates
 

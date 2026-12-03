@@ -1,5 +1,5 @@
-import type { Locator } from "@playwright/test";
-import { dialog, expect, menuItem, openApp, openBothUsers, spyRuns, tabStrips, test, treeItem, work } from "./app";
+import type { Locator, Page } from "@playwright/test";
+import { dialog, expect, menuItem, openApp, openBothUsers, openSettings, spyRuns, tabStrips, test, treeItem, treeNode, work } from "./app";
 
 test.beforeEach(async ({ page }) => openApp(page));
 
@@ -201,4 +201,32 @@ test("Go to DDL from a view's data tab opens the view's DDL, with the view icon 
   await expect(ddl.locator(".ui-ddl-mark")).toHaveCount(1);
   const svg = (l: Locator) => l.locator("svg").first().evaluate((s) => s.outerHTML);
   expect(await svg(ddl.locator(".tab-icon"))).toEqual(await svg(node.locator(".node-icon")));
+});
+
+// #246: Settings › Appearance › Editor tabs › Tab limit is off by default; set, the least recently used unpinned tab of the pane closes
+const newConsole = async (page: Page) => {
+  await treeNode(page, "[DEV] shop_app").click();
+  await page.keyboard.press("Meta+Shift+L");
+};
+const consoleTabs = (page: Page) => page.locator(".editor-group [role=tab].tab .tab-label");
+
+test("Tab limit: off by default, 11 consoles stay open", async ({ page }) => {
+  for (let i = 0; i < 11; i++) await newConsole(page);
+  await expect(consoleTabs(page)).toHaveCount(11);
+  await expect(consoleTabs(page).first()).toHaveText("console [DEV] shop_app");
+});
+
+test("Tab limit: set to 3, the least recently used tab closes", async ({ page }) => {
+  await openSettings(page, "Editor tabs");
+  const limit = dialog(page).getByRole("spinbutton", { name: "Tabs per pane" });
+  await expect(limit).toBeDisabled();
+  await dialog(page).getByRole("checkbox", { name: "Limit each pane to" }).check();
+  await limit.fill("3");
+  await dialog(page).getByRole("button", { name: "OK" }).click();
+  for (let i = 0; i < 3; i++) await newConsole(page);
+  await expect.poll(() => tabStrips(page)).toEqual(["console [DEV] shop_app | console_2 [DEV] shop_app | console_3 [DEV] shop_app"]);
+  // The first one shown again: the second is now the least recently used
+  await page.getByRole("tab", { name: /^console \[DEV\]/ }).click();
+  await treeItem(page, "users").first().dblclick();
+  await expect.poll(() => tabStrips(page)).toEqual(["console [DEV] shop_app | console_3 [DEV] shop_app | users"]);
 });

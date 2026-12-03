@@ -5,6 +5,7 @@ import "../src/ui/tokens.css";
 import "../src/ui/ui.css";
 import { initShared } from "../src/lib/shared";
 import { setFont } from "../src/lib/prefs";
+import { setTabLimit } from "../src/lib/tabLimit";
 import { BUILT_IN, previewTheme } from "../src/lib/theme";
 
 // Switch the theme from the top toolbar: every built-in theme (the app's Settings › Appearance › Theme draws it the same way)
@@ -19,8 +20,11 @@ const preview: Preview = {
   parameters: { layout: "padded", backgrounds: { disable: true } },
   // Shared WASM, awaited so stories can call shared() (main.tsx starts it without waiting; loaded once, later stories reuse it)
   loaders: [async () => (await initShared(), {})],
-  // Fonts are saved like in the app: reset the grid font so the "font not installed" story doesn't leave later stories on the fallback
-  beforeEach: () => void setFont("grid", { family: "" }),
+  // Fonts and the tab limit are saved like in the app: reset them so a story that sets one doesn't leave it for later stories
+  beforeEach: () => {
+    setFont("grid", { family: "" });
+    setTabLimit(null);
+  },
   decorators: [
     (Story, ctx) => {
       const theme = ctx.globals.theme as string;
