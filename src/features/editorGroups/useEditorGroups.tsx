@@ -466,6 +466,8 @@ export function useEditorGroups({
                       errorAction={<TlsFix conn={c} msg={t.output[t.output.length - 1]?.level === "error" ? t.output[t.output.length - 1].text : null} then={() => (editorApis.get(t.id)?.focus(), reconnectAfterTls(t.connId, t.id))} />}
                       onError={(m) => (log(t.id, "error", m), patch(t.id, { activeResult: "output" }), setStatus("Not run: the statement splitter couldn't load (see Output)"))}
                       onLoadingChange={() => setPendingRuns((n) => n + 1)}
+                      valuePanel={t.valuePanel}
+                      onValuePanel={(open) => patch(t.id, { valuePanel: open || undefined })}
                     />
                   </ErrorBoundary>
                 </div>
@@ -593,6 +595,8 @@ export function useEditorGroups({
                     loadingMore={t.loadingMore}
                     table={t.edit && { source: t.connId, database: t.database ?? "", schema: t.edit.schema, table: t.edit.table }}
                     target={t.target}
+                    valuePanel={t.valuePanel}
+                    onValuePanel={(open) => patch(t.id, { valuePanel: open || undefined })}
                     completion={t.edit && { target: t.target, schema: t.edit.schema, table: t.edit.table, db: tabDatabase(t, conns.find((x) => x.id === t.connId)), mysql: conns.find((x) => x.id === t.connId)?.kind === "mysql" }}
                     onApply={(w, o) => applyTableFilter(t, w, o)}
                     onCancel={() => cancel(t)}

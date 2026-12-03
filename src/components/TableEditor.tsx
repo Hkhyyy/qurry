@@ -51,6 +51,9 @@ interface Props {
   table?: TableRef;
   /** The data source (target id): the status bar's Size reads the table's column types from it */
   target?: string;
+  /** The tab's Value Editor panel is open · open or close it */
+  valuePanel?: boolean;
+  onValuePanel?: (open: boolean) => void;
 }
 
 export function TableEditor(p: Props) {
@@ -113,6 +116,8 @@ export function TableEditor(p: Props) {
           filterBar={filterBar}
           widthsOf={p.table}
           target={p.target}
+          valuePanel={p.valuePanel}
+          onValuePanel={p.onValuePanel}
         />
         {/* The first load (a new tab, its metadata and rows): only this, whatever it waits on (a reconnect says itself in the toast) */}
         {p.running && !p.result && !p.error && (

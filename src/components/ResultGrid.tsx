@@ -57,6 +57,8 @@ export interface EditTarget {
 export const CONSOLE_READ_ONLY = "Console results are read-only. Open the table to edit its rows.";
 
 let lastExtractor: Extractor = "CSV"; // The last chosen extractor is the default for new tabs (DataGrip)
+/** Each result's selection: a grid shown again (workspace switch, pane move, a console's result tab) starts on the cell it was on */
+const keptSel = new WeakMap<QueryResult, Selection>();
 
 interface Props {
   result: QueryResult;
@@ -105,6 +107,10 @@ interface Props {
   widthsOf?: WidthsOf;
   /** The data source (target id) the grid's table is in: the status bar's Size reads its columns' declared types from it */
   target?: string;
+  /** The Value Editor panel is open, kept with the editor tab so a grid shown again (workspace switch, pane move, relaunch) has it
+   *  as left · open or close it. Without onValuePanel: this grid's own */
+  valuePanel?: boolean;
+  onValuePanel?: (open: boolean) => void;
 }
 
 /** pgvector columns (vector · halfvec · sparsevec) */
@@ -120,7 +126,7 @@ export function ResultGrid(p: Props) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const [sorts, setSorts] = useState<SortKey[]>([]);
   /** Selected ranges in display coordinates (lib/gridSelection.ts) */
-  const [selState, setSel] = useState<Selection | null>(null);
+  const [selState, setSel] = useState<Selection | null>(() => keptSel.get(result) ?? null);
   const [editing, setEditing] = useState<{ r: number; c: number; value: string; picker?: boolean } | null>(null);
   const [changes, setChanges] = useState<Record<number, Record<number, Cell>>>({});
   const [deleted, setDeleted] = useState<Set<number>>(new Set());
@@ -139,7 +145,9 @@ export function ResultGrid(p: Props) {
   const [chart, setChart] = useState(false);
   const [interval, setIntervalSec] = useState(0);
   /** Value Editor side panel: open, a request to focus it (⇧↩), the edit typed there, why its last apply was refused */
-  const [panel, setPanel] = useState(false);
+  const [ownPanel, setOwnPanel] = useState(false);
+  const panel = p.onValuePanel ? !!p.valuePanel : ownPanel;
+  const setPanel = p.onValuePanel ?? setOwnPanel;
   const [panelFocus, setPanelFocus] = useState(0);
   const [draft, setDraft] = useState<PanelDraft | null>(null);
   const [panelError, setPanelError] = useState<string | null>(null);
@@ -220,10 +228,10 @@ export function ResultGrid(p: Props) {
     setDraft((d) => d && { ...d, r: mv(d.r) });
   }, [baseCount]);
 
-  // Reset edit state when the result changes (kept when load more only added rows)
+  // Reset edit state when the result changes (kept when load more only added rows); the selection goes back to that result's, if any
   const firstRow = result.rows[0];
   useEffect(() => {
-    setSel(null);
+    setSel(keptSel.get(result) ?? null);
     setEditing(null);
     setChanges({});
     setDeleted(new Set());
@@ -231,6 +239,7 @@ export function ResultGrid(p: Props) {
     setDraft(null);
     setPanelError(null);
   }, [cols, firstRow]);
+  useEffect(() => void (selState ? keptSel.set(result, selState) : keptSel.delete(result)), [selState, result]);
 
   // Auto refresh (Update Interval)
   const pendingCount = Object.keys(changes).length + deleted.size + added.length;

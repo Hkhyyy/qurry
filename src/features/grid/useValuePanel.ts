@@ -21,7 +21,7 @@ export function useValuePanel({
   setDraft: Dispatch<SetStateAction<PanelDraft | null>>;
   setPanelError: Dispatch<SetStateAction<string | null>>;
   panel: boolean;
-  setPanel: Dispatch<SetStateAction<boolean>>;
+  setPanel: (open: boolean) => void;
   setPanelFocus: Dispatch<SetStateAction<number>>;
   focusGrid: () => void;
   wrapRef: RefObject<HTMLDivElement | null>;

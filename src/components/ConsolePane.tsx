@@ -156,6 +156,9 @@ interface Props {
   onError: (message: string) => void;
   /** A ⌘↩ started or stopped waiting for the module (the status bar's running indicator follows it) */
   onLoadingChange: () => void;
+  /** The tab's Value Editor panel is open (one for its result tabs) · open or close it */
+  valuePanel?: boolean;
+  onValuePanel?: (open: boolean) => void;
 }
 
 export function ConsolePane(p: Props) {
@@ -566,6 +569,8 @@ export function ConsolePane(p: Props) {
                     dialect={p.dialect}
                     widthsOf={active.id}
                     target={p.target}
+                    valuePanel={p.valuePanel}
+                    onValuePanel={p.onValuePanel}
                   />
                 )}
                 {active?.kind === "plan" && active.plan && <PlanView plan={active.plan} json={active.planJson} />}
