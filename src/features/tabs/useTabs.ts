@@ -24,7 +24,9 @@ export function useTabs({ setStatus }: { setStatus: (s: string) => void }) {
   ) => {
     const database = opts.database && opts.database !== defaultDbOf(c) ? opts.database : undefined;
     const base = database ? `${c.name}/${database}` : c.name;
-    const n = useTabsStore.getState().tabs.filter((t) => t.kind === "console" && t.connId === c.id && t.database === database).length;
+    // The next number after the highest one taken (by count, a closed console_2 would give a second console_3)
+    const taken = useTabsStore.getState().tabs.filter((t) => t.kind === "console" && t.connId === c.id && t.database === database);
+    const n = taken.reduce((hi, t) => Math.max(hi, /^console_(\d+) /.exec(t.title)?.[1] ? Number(/^console_(\d+) /.exec(t.title)![1]) : /^console /.test(t.title) ? 1 : 0), 0);
     const ls = leaves(useTabsStore.getState().panes);
     const group: Group = opts.group ?? (ls.includes(focused) ? focused : ls[0]);
     // If the name already starts with brackets like [DEV], don't wrap it again ("console [[DEV] shop]" → "console [DEV] shop")

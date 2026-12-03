@@ -1,5 +1,5 @@
 import type { Locator, Page } from "@playwright/test";
-import { dialog, expect, menuItem, openApp, openBothUsers, openSettings, spyRuns, tabStrips, test, treeItem, treeNode, work } from "./app";
+import { dialog, expect, menuItem, openApp, openBothUsers, openConsole, openSettings, spyRuns, tabStrips, test, treeItem, treeNode, work } from "./app";
 
 test.beforeEach(async ({ page }) => openApp(page));
 
@@ -229,4 +229,13 @@ test("Tab limit: set to 3, the least recently used tab closes", async ({ page })
   await page.getByRole("tab", { name: /^console \[DEV\]/ }).click();
   await treeItem(page, "users").first().dblclick();
   await expect.poll(() => tabStrips(page)).toEqual(["console [DEV] shop_app | console_3 [DEV] shop_app | users"]);
+});
+
+test("a new console takes the number after the highest one open, not the count (a closed console_2 doesn't give a second console_3)", async ({ page }) => {
+  await openApp(page);
+  for (let i = 0; i < 3; i++) await openConsole(page);
+  await page.getByRole("tab", { name: /console_2/ }).getByText("×").click();
+  await openConsole(page);
+  await expect(page.getByRole("tab", { name: /^console_4 / })).toBeVisible();
+  await expect(page.getByRole("tab", { name: /^console_3 / })).toHaveCount(1);
 });
