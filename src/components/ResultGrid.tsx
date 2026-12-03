@@ -40,6 +40,9 @@ import { ErrorText } from "./ErrorText";
 const ROW_H = 24;
 const HEADER_H = 26;
 const ROWNUM_W = 52;
+/** One digit of the row number at the default grid font (12px), and the cell's padding beside them */
+const DIGIT_W = 7.5;
+const ROWNUM_PAD = 18;
 const isMac = navigator.platform.toLowerCase().includes("mac");
 
 export interface EditTarget {
@@ -245,7 +248,8 @@ export function ResultGrid(p: Props) {
 
   // Character widths below are for the default grid font size (12px)
   const em = useFonts().grid.size / DEFAULTS.grid.size;
-  const rownumW = Math.max(ROWNUM_W, Math.round(ROWNUM_W * em));
+  // Wide enough for the last row's number (as the TUI sizes it by its digits): 4 digits fit ROWNUM_W, each more adds one digit's width
+  const rownumW = Math.round(Math.max(ROWNUM_W, ROWNUM_PAD + String(Math.max(rowCount, 1)).length * DIGIT_W) * Math.max(1, em));
   const { wasmReady, setW, widths, shown, classOf, aligns, jsonCol, fitColumn, resetWidths, toggleFit, fitAll, stepColumn, startResize } = useGridWidths({
     cols, em, keyCols, pkIdx, join, result, firstRow, rowCount, valueAt, p,
   });
