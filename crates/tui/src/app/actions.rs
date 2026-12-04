@@ -404,16 +404,16 @@ fn pin_result(app: &mut App) {
 fn close_result(app: &mut App) {
     let Some(Tab { kind: TabKind::Console(c), id, .. }) = app.tabs.get(app.active) else { return };
     let Some(t) = c.results.shown_tab() else { return app.status = no_result_tab(&app.keys) };
-    let (tab, rid, n) = (*id, t.id, t.grid.pending());
+    let (tab, rid, gid) = (*id, t.id, t.grid.id);
     let close = move |a: &mut App| {
         if let Some(TabKind::Console(c)) = a.tab_mut(tab).map(|t| &mut t.kind) {
             c.results.close(rid);
         }
     };
-    if n == 0 {
-        return close(app);
+    let grids = app.pending_grids(&[tab]).into_iter().filter(|g| g.gid == gid).collect();
+    if !app.ask_pending(grids, "closing the result", None, close) {
+        close(app);
     }
-    app.popup = Some(Popup::Confirm { opened: None, sql: None, text: app.pending_text(n, "close the result tab"), on_yes: Box::new(close) });
 }
 
 fn other_split(app: &mut App) {
@@ -565,8 +565,13 @@ fn spawn_opener(url: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Every workspace's grids with pending edits and open transactions in one question (app/pending.rs); with no edits, only the
+/// transactions are asked about
 fn quit(app: &mut App) {
     let n = app.pending_tabs(None).len();
+    if app.ask_pending(app.pending_grids(&app.all_tab_ids()), "quitting", Some(n), |a| a.quit = true) {
+        return;
+    }
     if n > 0 {
         app.popup = Some(Popup::Confirm { opened: None, sql: None, text: format!("{n} console(s) have uncommitted changes. Roll them back and quit?"), on_yes: Box::new(|a| a.quit = true) });
     } else {

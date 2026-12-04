@@ -982,11 +982,15 @@ pub fn set_update_channel(state: State<'_, AppState>, channel: qurry_core::updat
     }))
 }
 
-/// Download the new version, replace the running app, and restart (Tauri updater: the release's latest.json + signature check).
-/// The release is the one the update channel offers, through its own latest.json (releases/latest in tauri.conf.json skips betas).
-/// Sends (bytes received, total bytes) via "update-progress" while downloading
+/// The new version downloaded and verified by download_update, until install_update replaces the app with it
+#[derive(Default)]
+pub struct DownloadedUpdate(pub std::sync::Mutex<Option<(tauri_plugin_updater::Update, Vec<u8>)>>);
+
+/// Download the new version (Tauri updater: the release's latest.json + signature check) for install_update; the webview asks about
+/// unsaved work in between, right before the restart. The release is the one the update channel offers, through its own latest.json
+/// (releases/latest in tauri.conf.json skips betas). Sends (bytes received, total bytes) via "update-progress" while downloading
 #[tauri::command]
-pub async fn install_update(app: tauri::AppHandle, state: State<'_, AppState>) -> AppResult<()> {
+pub async fn download_update(app: tauri::AppHandle, state: State<'_, AppState>, ready: State<'_, DownloadedUpdate>) -> AppResult<()> {
     use tauri::Emitter;
     use tauri_plugin_updater::UpdaterExt;
     let msg = |e: tauri_plugin_updater::Error| crate::error::AppError::Msg(format!("Update failed: {e}"));
@@ -1014,6 +1018,17 @@ pub async fn install_update(app: tauri::AppHandle, state: State<'_, AppState>) -
         )
         .await
         .map_err(msg)?;
+    *ready.0.lock().unwrap_or_else(|e| e.into_inner()) = Some((update, bytes));
+    Ok(())
+}
+
+/// Replace the running app with the version download_update got, and restart
+#[tauri::command]
+pub async fn install_update(app: tauri::AppHandle, ready: State<'_, DownloadedUpdate>) -> AppResult<()> {
+    let msg = |e: tauri_plugin_updater::Error| crate::error::AppError::Msg(format!("Update failed: {e}"));
+    let Some((update, bytes)) = ready.0.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return Err(crate::error::AppError::Msg("Update failed: nothing downloaded. Try again.".into()));
+    };
     // restart() exits without RunEvent::Exit: stop the AWS SSM tunnels' aws CLI first
     qurry_core::ssm::kill_all();
     // and save the window frame, which the window-state plugin saves on RunEvent::Exit (#206)

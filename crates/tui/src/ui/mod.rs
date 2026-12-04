@@ -216,7 +216,7 @@ mod tests {
             c.in_tx = true;
         }
         let s = h.screen(100, 9);
-        assert!(s.contains("1 console(s) have uncommitted changes: make the window larger to quit"), "{s}");
+        assert!(s.contains("1 console(s) have uncommitted changes: make the window larger to answer"), "{s}");
         for k in ["Ctrl+Q", "y", "Enter"] {
             h.key(k);
         }
@@ -227,6 +227,24 @@ mod tests {
         assert!(h.screen(120, 30).contains("Roll them back and quit?"));
         h.key("y");
         assert!(h.app.quit);
+    }
+
+    /// #251: unsaved grid edits under the message: the quit key once does nothing, twice within 2 s discards them and quits
+    #[tokio::test]
+    async fn too_small_terminal_quit_twice_discards_unsaved_edits() {
+        let mut h = crate::testkit::Harness::new().await;
+        h.table_tab("users", &["id", "name"], &[&["1", "a"]], &["id"]);
+        h.key("Right");
+        h.key("Enter");
+        h.type_str("x");
+        h.key("Enter");
+        let s = h.screen(100, 9);
+        assert!(s.contains("Grid edits aren't saved: make the window larger to answer, or press ⌃q twice to"), "{s}");
+        h.key("Ctrl+Q");
+        assert!(!h.app.quit && h.app.popup.is_none());
+        h.key("Ctrl+Q");
+        assert!(h.app.quit);
+        assert!(h.app.pending_grids(&h.app.all_tab_ids()).is_empty(), "the edits were discarded");
     }
 
     /// The startup notices fit an 80-column status line whole, with a gap before the key hints: one at a time, the light

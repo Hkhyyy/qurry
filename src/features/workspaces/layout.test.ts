@@ -47,3 +47,12 @@ it("a Redis tab on the source's own database restores on the default target and 
   // useEditorGroups renders <RedisBrowser database={t.database ?? redisDb(c?.database)}>
   expect(restored[0].database ?? redisDb(rd.database)).toBe("db3");
 });
+
+// #249: a tab's open Value Editor panel comes back open; anything but true reads as closed and isn't written
+it("an open Value Editor panel is saved and restored with its tab", () => {
+  const tab = (title: string, valuePanel?: unknown) => ({ kind: "table", title, connId: "dev", group: 0, sql: "", where: "", orderBy: "", edit: { schema: "public", table: title }, valuePanel });
+  const file = { version: 2, shared: true, current: "w1", workspaces: [{ id: "w1", name: "Default", connIds: ["dev"], tabs: [tab("users", true), tab("contracts", "yes"), tab("payments")], panes: { t: "leaf", g: 0 }, activeIds: [0, -1, -1, -1], focused: 0 }] };
+  restoreWs(file, CONNS);
+  expect(useTabsStore.getState().tabs.map((t) => t.valuePanel)).toEqual([true, undefined, undefined]);
+  expect(JSON.parse(wsJson()).workspaces[0].tabs.map((t: { valuePanel?: boolean }) => t.valuePanel)).toEqual([true, undefined, undefined]);
+});

@@ -28,7 +28,9 @@ export const cutTitle = (n: number) => `Cut at ${n} characters — the Value Edi
  *  only when a run replaced the result it was asked for */
 const runs = new WeakMap<QueryResult, QueryResult>();
 export const ofRun = (next: QueryResult, prev: QueryResult) => (runs.set(next, runs.get(prev) ?? prev), next);
-export const sameRun = (a?: QueryResult | null, b?: QueryResult | null) => !!a && !!b && (runs.get(a) ?? a) === (runs.get(b) ?? b);
+export const sameRun = (a?: QueryResult | null, b?: QueryResult | null) => !!a && !!b && runOf(a) === runOf(b);
+/** The first result object of a's run */
+export const runOf = (a: QueryResult) => runs.get(a) ?? a;
 
 /** The result with a load-more's rows after its own: their cut cells move down by the rows already loaded */
 export const appendRows = (x: QueryResult, more: QueryResult): QueryResult =>

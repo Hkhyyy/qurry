@@ -25,7 +25,7 @@ import { Button, CellEditor, CheckListPopover, FixSql, GridCell, GridHead, GridH
 import {
   IcChart, IcClock, IcExport, IcGear, IcMinus, IcPlus, IcPreview, IcReload, IcRevert, IcSearch, IcStop, IcSubmit, IcTranspose, IcView,
 } from "../ui/icons";
-import { cellKey, cutLength, cutSet, cutTitle, keyColumns, keyed, type SortKey } from "../features/grid/shared";
+import { cellKey, cutLength, cutSet, cutTitle, keyColumns, keyed, runOf, type SortKey } from "../features/grid/shared";
 import { TransposedView } from "./TransposedView";
 import { useColumnLayout } from "../features/grid/useColumnLayout";
 import { useGridClipboard } from "../features/grid/useGridClipboard";
@@ -35,6 +35,7 @@ import { useGridStatus } from "../features/grid/useGridStatus";
 import { useGridWidths } from "../features/grid/useGridWidths";
 import { useSortOrder } from "../features/grid/useSortOrder";
 import { useValuePanel } from "../features/grid/useValuePanel";
+import { keep, keptOf, onForget } from "../features/grid/pending";
 import { ErrorText } from "./ErrorText";
 
 const ROW_H = 24;
@@ -105,6 +106,10 @@ interface Props {
   widthsOf?: WidthsOf;
   /** The data source (target id) the grid's table is in: the status bar's Size reads its columns' declared types from it */
   target?: string;
+  /** The Value Editor panel is open, kept with the editor tab so a grid shown again (workspace switch, pane move, relaunch) has it
+   *  as left · open or close it. Without onValuePanel: this grid's own */
+  valuePanel?: boolean;
+  onValuePanel?: (open: boolean) => void;
 }
 
 /** pgvector columns (vector · halfvec · sparsevec) */
@@ -120,12 +125,12 @@ export function ResultGrid(p: Props) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const [sorts, setSorts] = useState<SortKey[]>([]);
   /** Selected ranges in display coordinates (lib/gridSelection.ts) */
-  const [selState, setSel] = useState<Selection | null>(null);
+  const [selState, setSel] = useState<Selection | null>(() => keptOf(result).sel);
   const [editing, setEditing] = useState<{ r: number; c: number; value: string; picker?: boolean } | null>(null);
-  const [changes, setChanges] = useState<Record<number, Record<number, Cell>>>({});
-  const [deleted, setDeleted] = useState<Set<number>>(new Set());
+  const [changes, setChanges] = useState<Record<number, Record<number, Cell>>>(() => keptOf(result).changes);
+  const [deleted, setDeleted] = useState<Set<number>>(() => keptOf(result).deleted);
   /** New rows: a cell never set is undefined (left out of the INSERT, so the column default applies), one set to NULL is null */
-  const [added, setAdded] = useState<NewRow[]>([]);
+  const [added, setAdded] = useState<NewRow[]>(() => keptOf(result).added);
   const [preview, setPreview] = useState<{ sql: string[]; readOnly?: boolean } | null>(null);
   const [submitErr, setSubmitErr] = useState<string | null>(null);
   const [extractor, setExtractorState] = useState<Extractor>(lastExtractor);
@@ -139,9 +144,11 @@ export function ResultGrid(p: Props) {
   const [chart, setChart] = useState(false);
   const [interval, setIntervalSec] = useState(0);
   /** Value Editor side panel: open, a request to focus it (⇧↩), the edit typed there, why its last apply was refused */
-  const [panel, setPanel] = useState(false);
+  const [ownPanel, setOwnPanel] = useState(false);
+  const panel = p.onValuePanel ? !!p.valuePanel : ownPanel;
+  const setPanel = p.onValuePanel ?? setOwnPanel;
   const [panelFocus, setPanelFocus] = useState(0);
-  const [draft, setDraft] = useState<PanelDraft | null>(null);
+  const [draft, setDraft] = useState<PanelDraft | null>(() => keptOf(result).draft);
   const [panelError, setPanelError] = useState<string | null>(null);
   const valueLayout = useDefaultLayout({ id: "dbtool-value-panel", panelIds: panel && !chart ? ["grid", "value"] : ["grid"] });
   const [showQuery, setShowQuery] = useState(false);
@@ -220,17 +227,35 @@ export function ResultGrid(p: Props) {
     setDraft((d) => d && { ...d, r: mv(d.r) });
   }, [baseCount]);
 
-  // Reset edit state when the result changes (kept when load more only added rows)
+  // Reset edit state when the result changes (kept when load more only added rows): what was kept for that result, if any (a new
+  // run's result has none)
   const firstRow = result.rows[0];
   useEffect(() => {
-    setSel(null);
+    const k = keptOf(result);
+    setSel(k.sel);
     setEditing(null);
-    setChanges({});
-    setDeleted(new Set());
-    setAdded([]);
-    setDraft(null);
+    setChanges(k.changes);
+    setDeleted(k.deleted);
+    setAdded(k.added);
+    setDraft(k.draft);
     setPanelError(null);
   }, [cols, firstRow]);
+  // After the reset above, which reads what was kept before this writes. A grid shown again (workspace switch, pane move, a console's
+  // result tab) starts on the cell it was on, with its pending edits (features/grid/pending.ts)
+  useEffect(() => keep(result, { sel: selState, changes, deleted, added, draft }), [selState, changes, deleted, added, draft, result]);
+  // Submitted or discarded from a question (closing, reloading, quitting): the edits go here too
+  useEffect(
+    () =>
+      onForget((run) => {
+        if (run !== runOf(result)) return;
+        setEditing(null);
+        setChanges({});
+        setDeleted(new Set());
+        setAdded([]);
+        setDraft(null);
+      }),
+    [result],
+  );
 
   // Auto refresh (Update Interval)
   const pendingCount = Object.keys(changes).length + deleted.size + added.length;
@@ -336,7 +361,7 @@ export function ResultGrid(p: Props) {
 
   const { commitEdit, setCell, startEdit, setNull, setDefault, genUuid, addRow, cloneRow, deleteRows, revertSelected, submit, fix, previewPending, doSubmitPreview } = useGridEdits({
     editing, setEditing, changes, setChanges, deleted, setDeleted, added, setAdded, preview, setPreview, submitErr, setSubmitErr,
-    result, cols, baseCount, rowCount, join, canEdit, anyEdit, pkIdx, edit, D, tcol, valueAt, cellReason, cellOk,
+    result, cols, baseCount, rowCount, join, canEdit, anyEdit, pkIdx, edit, D, valueAt, cellReason, cellOk,
     active, hasSel, selRows, forSelected, selectCell, virt, scrollRef, cut, cutAt, canFetch, cutReason, fetchCells, p,
   });
   const focusGrid = () => (scrollRef.current ?? wrapRef.current)?.focus();

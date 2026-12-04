@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import type { Page } from "@playwright/test";
-import { dialog, expect, openApp, tabStrips, test } from "./app";
+import { asIpc, dialog, expect, menuItem, openApp, runAll, tabStrips, test } from "./app";
 
 // Captured from the app as it saves today: two workspaces, same-name tables, a console with SQL, a right split
 const fixture = readFileSync(new URL("fixtures/workspace-gui.json", import.meta.url), "utf8");
@@ -127,4 +127,186 @@ test("⌘⇧L opens a console for the shown workspace's selection, after visitin
   await page.keyboard.press("Meta+Shift+L");
   await page.waitForTimeout(300);
   await expect(consoles()).toHaveCount(0);
+});
+
+// ── A grid's state is kept with its tab: the Value Editor panel (⇧↩) on the cell it was on (#249), pending edits (#250) ──
+test.describe("grid state kept with the tab", () => {
+  const tab = (title: string, group: number, extra = {}) => ({ kind: "table", title, connId: "dev", group, sql: "", where: "", orderBy: "", ...extra });
+  // Main: users and contracts on the left, a console on the right; Other: empty
+  const file = {
+    version: 2,
+    shared: true,
+    current: "w1",
+    workspaces: [
+      {
+        id: "w1",
+        name: "Main",
+        connIds: ["dev"],
+        tabs: [tab("users", 0, { edit: { schema: "public", table: "users" } }), tab("contracts", 0, { edit: { schema: "public", table: "contracts" } }), tab("console [DEV] shop_app", 1, { kind: "console", sql: "select * from users;" })],
+        panes: { t: "split", dir: "right", a: { t: "leaf", g: 0 }, b: { t: "leaf", g: 1 } },
+        activeIds: [0, 2, -1, -1],
+        focused: 0,
+      },
+      { id: "w2", name: "Other", connIds: ["dev"], tabs: [], panes: { t: "leaf", g: 0 }, activeIds: [-1, -1, -1, -1], focused: 0 },
+    ],
+  };
+  // Set once: a reload (the relaunch) reads back what the app saved
+  test.beforeEach(async ({ page }) => {
+    await page.addInitScript((f) => localStorage.getItem("mock-ws") || localStorage.setItem("mock-ws", f), JSON.stringify(file));
+    await openApp(page);
+  });
+  const users = (page: Page) => page.locator(".work-layer:visible", { has: page.getByRole("gridcell", { name: "user_1", exact: true }) });
+  const panel = (page: Page) => users(page).locator(".value-panel");
+  const width = async (page: Page) => Math.round((await panel(page).boundingBox())!.width);
+  const go = (page: Page, name: string) => page.getByRole("button", { name: new RegExp(`${name}$`) }).click();
+  /** Open the panel on users.user_name of row 3; its width */
+  async function open(page: Page) {
+    await users(page).getByRole("gridcell", { name: "user_3", exact: true }).click();
+    await page.keyboard.press("Shift+Enter");
+    await expect(panel(page).locator("textarea.ve-text")).toHaveValue("user_3");
+    return width(page);
+  }
+  async function expectKept(page: Page, w: number) {
+    await expect(panel(page).locator(".ve-title")).toHaveText("user_name : varchar");
+    await expect(panel(page).locator("textarea.ve-text")).toHaveValue("user_3");
+    await expect(users(page).getByRole("gridcell", { name: "user_3", exact: true })).toHaveClass(/\bactive\b/);
+    expect(await width(page)).toBe(w);
+  }
+
+  test("a workspace switch and back", async ({ page }) => {
+    const w = await open(page);
+    await go(page, "Other");
+    await expect(panel(page)).toHaveCount(0);
+    await go(page, "Main");
+    await expectKept(page, w);
+    // The grid still has the keys: ↓ moves the cell and the panel follows
+    await users(page).locator(".grid-scroll").focus();
+    await page.keyboard.press("ArrowDown");
+    await expect(panel(page).locator("textarea.ve-text")).toHaveValue("user_4");
+  });
+
+  test("a tab switch and back; another tab has its own", async ({ page }) => {
+    const w = await open(page);
+    await page.getByRole("tab", { name: /contracts/ }).click();
+    await expect(page.locator(".work-layer:visible .value-panel")).toHaveCount(0);
+    await page.getByRole("tab", { name: /users/ }).click();
+    await expectKept(page, w);
+  });
+
+  test("a move to another pane", async ({ page }) => {
+    await open(page);
+    await page.getByRole("tab", { name: /users/ }).click({ button: "right" });
+    await menuItem(page, "Move To Next Group").click();
+    await expect.poll(() => tabStrips(page)).toEqual(["contracts", "users | console [DEV] shop_app"]);
+    // The panes differ in width: the panel keeps its share of the grid, not its pixels. (contracts, on the left, has the same mock rows)
+    const right = page.getByTestId("b").locator(".work-layer:visible");
+    await expect(right.locator(".value-panel .ve-title")).toHaveText("user_name : varchar");
+    await expect(right.locator(".value-panel textarea.ve-text")).toHaveValue("user_3");
+    await expect(right.getByRole("gridcell", { name: "user_3", exact: true })).toHaveClass(/\bactive\b/);
+    await expect(page.locator(".value-panel")).toHaveCount(1);
+  });
+
+  test("a console's result: a workspace switch and back", async ({ page }) => {
+    const right = page.getByTestId("b").locator(".work-layer:visible");
+    await right.locator(".monaco-editor").click();
+    await runAll(page);
+    await right.getByRole("gridcell", { name: "user_2", exact: true }).click();
+    await page.keyboard.press("Shift+Enter");
+    await expect(right.locator(".value-panel textarea.ve-text")).toHaveValue("user_2");
+    await go(page, "Other");
+    await go(page, "Main");
+    await expect(right.locator(".value-panel .ve-title")).toHaveText("user_name : varchar");
+    await expect(right.locator(".value-panel textarea.ve-text")).toHaveValue("user_2");
+    await expect(right.getByRole("gridcell", { name: "user_2", exact: true })).toHaveClass(/\bactive\b/);
+  });
+
+  test("a relaunch: open again, closed stays closed", async ({ page }) => {
+    await open(page);
+    await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem("mock-ws")!).workspaces[0].tabs.map((t: { valuePanel?: boolean }) => !!t.valuePanel))).toEqual([true, false, false]);
+    await page.reload();
+    await expect(panel(page)).toBeVisible();
+    await page.getByRole("tab", { name: /contracts/ }).click();
+    await expect(page.locator(".work-layer:visible .value-panel")).toHaveCount(0);
+    // Closed (×) is saved too
+    await page.getByRole("tab", { name: /users/ }).click();
+    await panel(page).getByRole("button", { name: /Close/ }).click();
+    await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem("mock-ws")!).workspaces[0].tabs[0].valuePanel)).toBeUndefined();
+  });
+  // ── #250: pending edits ──
+  const left = (page: Page) => page.getByTestId("a").locator(".work-layer:visible");
+  const info = (page: Page) => left(page).locator(".tb-info").first();
+  const submitted = (page: Page) => page.evaluate(() => ((window as any).__mockSubmitted ?? []) as string[]);
+  /** users.user_name of row 2 → CHANGED_X */
+  async function edit(page: Page) {
+    await left(page).getByRole("gridcell", { name: "user_2", exact: true }).click();
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("ControlOrMeta+A");
+    await page.keyboard.type("CHANGED_X");
+    await page.keyboard.press("Enter");
+    await expect(info(page)).toHaveText("500+ rows · 1 pending");
+  }
+
+  test("an edit: a workspace switch and back keeps it, and Submit saves it", async ({ page }) => {
+    await asIpc(page);
+    await edit(page);
+    await go(page, "Other");
+    await go(page, "Main");
+    await expect(info(page)).toHaveText("500+ rows · 1 pending");
+    await expect(left(page).getByRole("gridcell", { name: "CHANGED_X", exact: true })).toBeVisible();
+    await expect(left(page).getByRole("gridcell", { name: "user_2", exact: true })).toHaveCount(0);
+    await left(page).getByRole("button", { name: /^Submit/ }).click();
+    await expect.poll(() => submitted(page)).toEqual(["UPDATE public.users SET user_name = 'CHANGED_X' WHERE id = '2';"]);
+    await expect(info(page)).not.toContainText("pending");
+  });
+
+  test("an added and a deleted row: a workspace switch and back keeps them", async ({ page }) => {
+    const button = (name: RegExp) => left(page).getByRole("button", { name });
+    await left(page).getByRole("rowheader", { name: "1", exact: true }).click();
+    await button(/^Delete Row/).click();
+    await button(/^Add Row/).click();
+    // Showing the new row loads the next rows
+    await expect(info(page)).toHaveText("620 rows · 2 pending");
+    await go(page, "Other");
+    await go(page, "Main");
+    await expect(info(page)).toHaveText("620 rows · 2 pending");
+    await expect(left(page).locator(".grid-row.deleted")).toHaveCount(1);
+    await button(/^Preview Pending Changes/).click();
+    await expect(dialog(page).locator(".sql-preview")).toHaveText(["DELETE FROM public.users WHERE id = '1';", "INSERT INTO public.users DEFAULT VALUES;"].join("\n"));
+  });
+
+  test("an edit: a move to another pane keeps it", async ({ page }) => {
+    await edit(page);
+    await page.getByRole("tab", { name: /users/ }).click({ button: "right" });
+    await menuItem(page, "Move To Next Group").click();
+    const right = page.getByTestId("b").locator(".work-layer:visible");
+    await expect(right.locator(".tb-info").first()).toHaveText("500+ rows · 1 pending");
+    await expect(right.getByRole("gridcell", { name: "CHANGED_X", exact: true })).toBeVisible();
+  });
+
+  test("a console's edit: a workspace switch and back keeps it, and a run again still asks first", async ({ page }) => {
+    const right = page.getByTestId("b").locator(".work-layer:visible");
+    await right.locator(".monaco-editor").click();
+    await runAll(page);
+    await right.getByRole("gridcell", { name: "user_2", exact: true }).click();
+    await page.keyboard.press("Meta+Alt+KeyN");
+    await expect(right.locator(".tb-info").first()).toContainText("1 pending");
+    await go(page, "Other");
+    await go(page, "Main");
+    await expect(right.locator(".tb-info").first()).toContainText("1 pending");
+    await right.locator(".monaco-editor").click();
+    await runAll(page);
+    await expect(dialog(page).locator(".ui-modal-title")).toHaveText("Pending changes");
+  });
+
+  test("Reload, after its question's Discard, drops the edits", async ({ page }) => {
+    await asIpc(page);
+    await edit(page);
+    await left(page).getByRole("button", { name: /^Reload/ }).first().click();
+    await dialog(page).getByRole("button", { name: "Discard" }).click();
+    await expect(info(page)).toHaveText("500+ rows");
+    await go(page, "Other");
+    await go(page, "Main");
+    await expect(info(page)).toHaveText("500+ rows");
+    await expect(left(page).getByRole("gridcell", { name: "user_2", exact: true })).toBeVisible();
+  });
 });

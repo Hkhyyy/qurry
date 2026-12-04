@@ -436,11 +436,18 @@ impl App {
         if !self.completion.contains_key(&target) {
             self.load_completion(target);
         }
+        // The grid's unsaved edits are asked about before the filter changes: Cancel leaves both as they were
         self.input(if order_by { "ORDER BY" } else { "WHERE" }, &init, move |a, s| {
-            if let Some(TabKind::Table(tt)) = a.tab_mut(id).map(|t| &mut t.kind) {
-                if order_by { tt.order = s } else { tt.where_ = s }
+            let apply = move |a: &mut App| {
+                if let Some(TabKind::Table(tt)) = a.tab_mut(id).map(|t| &mut t.kind) {
+                    if order_by { tt.order = s } else { tt.where_ = s }
+                }
+                a.reload_table(id);
+            };
+            let grids = a.pending_grids(&[id]);
+            if !a.ask_pending(grids, "reloading", None, apply.clone()) {
+                apply(a);
             }
-            a.reload_table_checked(id);
         });
         if let Some(Popup::Input { filter, .. }) = &mut self.popup {
             *filter = Some(FilterSource { meta, schema, table, order_by, db, kind, scroll: 0 });

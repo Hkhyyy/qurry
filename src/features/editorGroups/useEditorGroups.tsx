@@ -32,6 +32,7 @@ import { Group, snapKey, Tab, TabSnapshot } from "../tabs/types";
 import type { useTabs } from "../tabs/useTabs";
 import { setHistoryFor, setHistoryTab } from "../dialogs/store";
 import { countable, countRows, stopCount } from "../grid/rowCount";
+import { pendingItems, settlePending } from "../grid/askPending";
 import { setWorkspaces, useWorkspacesStore } from "../workspaces/store";
 import type { useWorkspaces } from "../workspaces/useWorkspaces";
 
@@ -447,10 +448,10 @@ export function useEditorGroups({
                       onStopCount={() => stopCount(t)}
                       onFetchFull={(entryId, cells) => fetchFull(t.id, entryId, cells)}
                       readOnly={!!c?.readOnly}
-                      onSubmit={(entryId, st) => submitEdits(t, st, () => {
+                      onSubmit={async (entryId, st) => void (await submitEdits(t, st, t.results.find((r) => r.id === entryId)?.result, () => {
                         const e = t.results.find((r) => r.id === entryId);
                         if (e) void executeConsole(t.id, [{ sql: e.sql, stmt: e.stmt, into: e.id }]);
-                      })}
+                      }))}
                       onExport={(sql, g) => exportCsv({ ...t, lastSql: sql }, g, conns.find((x) => x.id === t.connId)?.kind)}
                       onHistory={() => (setHistoryTab("history"), setHistoryFor(t.id))}
                       onTxMode={(manual) => setTxMode(t, manual)}
@@ -466,6 +467,9 @@ export function useEditorGroups({
                       errorAction={<TlsFix conn={c} msg={t.output[t.output.length - 1]?.level === "error" ? t.output[t.output.length - 1].text : null} then={() => (editorApis.get(t.id)?.focus(), reconnectAfterTls(t.connId, t.id))} />}
                       onError={(m) => (log(t.id, "error", m), patch(t.id, { activeResult: "output" }), setStatus("Not run: the statement splitter couldn't load (see Output)"))}
                       onLoadingChange={() => setPendingRuns((n) => n + 1)}
+                      valuePanel={t.valuePanel}
+                      onValuePanel={(open) => patch(t.id, { valuePanel: open || undefined })}
+                      onPendingEdits={async (verb, reload) => (await settlePending(pendingItems([t]), verb, { reload })) !== "stop"}
                     />
                   </ErrorBoundary>
                 </div>
@@ -593,6 +597,8 @@ export function useEditorGroups({
                     loadingMore={t.loadingMore}
                     table={t.edit && { source: t.connId, database: t.database ?? "", schema: t.edit.schema, table: t.edit.table }}
                     target={t.target}
+                    valuePanel={t.valuePanel}
+                    onValuePanel={(open) => patch(t.id, { valuePanel: open || undefined })}
                     completion={t.edit && { target: t.target, schema: t.edit.schema, table: t.edit.table, db: tabDatabase(t, conns.find((x) => x.id === t.connId)), mysql: conns.find((x) => x.id === t.connId)?.kind === "mysql" }}
                     onApply={(w, o) => applyTableFilter(t, w, o)}
                     onCancel={() => cancel(t)}
@@ -600,7 +606,7 @@ export function useEditorGroups({
                     onCountRows={countable(t, conns.find((x) => x.id === t.connId)?.kind) ? () => countRows(t, setStatus) : undefined}
                     onStopCount={() => stopCount(t)}
                     onFetchFull={(cells) => fetchFull(t.id, undefined, cells)}
-                    onSubmit={(st) => submitEdits(t, st)}
+                    onSubmit={async (st) => void (await submitEdits(t, st, t.result))}
                     onExportCsv={(g) => exportCsv(t, g, conns.find((x) => x.id === t.connId)?.kind)}
                     onDdl={() => {
                       const c = conns.find((x) => x.id === t.connId);

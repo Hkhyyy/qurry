@@ -760,20 +760,20 @@ async fn console_result_read_only_says_why() {
     assert_eq!(console(&h).grid().unwrap().pending(), 1);
 }
 
-/// Running again with pending edits asks first: no keeps them, yes drops them and runs
+/// Running again with pending edits asks first: n keeps them, d drops them and runs
 #[tokio::test]
 async fn console_rerun_with_pending_edits_asks_first() {
     let mut h = prod_console("select id, user_name as name from users").await;
     h.key("a");
     h.app.focus = crate::app::Focus::Editor;
     h.key("F5");
-    let Some(Popup::Confirm { text, .. }) = &h.app.popup else { panic!("no confirm: {}", h.app.status) };
-    assert_eq!(text, "1 pending change(s) are not saved to the database (⌃s submits them). Discard them and run the statement?");
+    let Some(Popup::Pending { text, .. }) = &h.app.popup else { panic!("no question: {}", h.app.status) };
+    assert_eq!(text, "1 pending change(s) are not saved to the database. Submit or discard them before running?");
     h.key("n");
     assert_eq!(console(&h).grid().unwrap().pending(), 1);
     let before = h.console_output().len();
     h.key("F5");
-    h.key("y");
+    h.key("d");
     h.settle().await;
     assert!(h.console_output().len() > before, "it ran");
     assert_eq!(console(&h).grid().unwrap().pending(), 0);
@@ -1250,13 +1250,13 @@ async fn rerun_after_a_failed_load_with_pending_edits_asks_first() {
     h.app.focus = crate::app::Focus::Grid;
     let before = h.console_output().len();
     h.key("F5");
-    let Some(Popup::Confirm { text, .. }) = &h.app.popup else { panic!("no confirm: {}", h.app.status) };
-    assert_eq!(text, "1 pending change(s) are not saved to the database (⌃s submits them). Discard them and run the statement?");
+    let Some(Popup::Pending { text, .. }) = &h.app.popup else { panic!("no question: {}", h.app.status) };
+    assert_eq!(text, "1 pending change(s) are not saved to the database. Submit or discard them before running?");
     h.key("n");
     assert_eq!(console(&h).grid().unwrap().pending(), 1, "the edit stays");
     assert_eq!(h.console_output().len(), before, "nothing ran");
     h.key("F5");
-    h.key("y");
+    h.key("d");
     h.settle().await;
     assert!(h.console_output().len() > before, "it ran");
     assert_eq!(console(&h).grid().unwrap().pending(), 0);

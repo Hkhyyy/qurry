@@ -6,6 +6,7 @@ import { ask, notice } from "../../lib/dialogs";
 import { cmd } from "../../lib/shortcuts";
 import { confirm, confirmPick, type MenuEntry } from "../../ui";
 import { closeTabs } from "../tabs/ops";
+import { pendingItems, settlePending } from "../grid/askPending";
 import { useTabsStore } from "../tabs/store";
 
 /** Data Source actions: color, shown schemas, export / import of the list, remove */
@@ -76,6 +77,9 @@ export function useConnActions({ conns, refresh, setStatus }: { conns: Connectio
 
   const removeConn = async (c: ConnectionView) => {
     if (!(await ask(`Delete data source "${c.name}"?`, { okLabel: "Delete", danger: true }))) return;
+    // Its tabs' unsaved grid edits are asked about while it still exists (Submit needs it); Cancel keeps it
+    const tabs = useTabsStore.getState().tabs.filter((t) => t.connId === c.id);
+    if ((await settlePending(pendingItems(tabs), "deleting the data source", { close: { rollback: tabs.filter((t) => t.inTx) } })) === "stop") return;
     try {
       await api.deleteConnection(c.id);
     } catch (e) {

@@ -7,7 +7,7 @@ import { emptyLayout, Tab, WsLayout } from "../tabs/types";
 import { setCurWs, setWorkspaces, stash, useWorkspacesStore } from "./store";
 
 // ───────── workspace-gui.json: what is saved, and how it comes back on relaunch ─────────
-/** What to save: tabs (console SQL, table WHERE/ORDER BY, DDL, Redis, DBA report, diagram schemas), splits, the tab shown in each pane, and focus */
+/** What to save: tabs (console SQL, table WHERE/ORDER BY, an open Value Editor panel, DDL, Redis, DBA report, diagram schemas), splits, the tab shown in each pane, and focus */
 const wsJson = () => {
   const ser = (l: WsLayout) => ({
     tabs: l.tabs.map((t) => ({
@@ -21,6 +21,7 @@ const wsJson = () => {
       orderBy: t.orderBy,
       edit: t.edit ? { schema: t.edit.schema, table: t.edit.table } : undefined,
       pinned: t.pinned,
+      valuePanel: t.valuePanel,
       redisKey: t.redisKey,
       dbaReport: t.dbaReport,
       erdSchemas: t.erdSchemas,
@@ -66,7 +67,7 @@ const buildLayout = (ws: any, conns: ConnectionView[]): WsLayout => {
       tableSql = `SELECT * FROM ${q(x.edit.schema)}.${q(x.edit.table)}${x.where ? ` WHERE ${x.where}` : ""}${x.orderBy ? ` ORDER BY ${x.orderBy}` : ""};`;
     }
     const t = buildTab(c, x.kind, { sql: x.kind === "table" ? tableSql : x.sql, database: x.database, tableSql, edit: x.edit ? { ...x.edit, pk: [] } : undefined, where: x.where, orderBy: x.orderBy, objKind: typeof x.objKind === "string" ? x.objKind : undefined, ddlOf: typeof x.ddlOf?.schema === "string" && typeof x.ddlOf?.name === "string" ? { schema: x.ddlOf.schema, name: x.ddlOf.name } : undefined }, group, x.title);
-    const tab: Tab = { ...t, pinned: x.pinned, redisKey: x.redisKey, dbaReport: x.dbaReport, erdSchemas: x.erdSchemas, stale: x.kind !== "ddl" };
+    const tab: Tab = { ...t, pinned: x.pinned, valuePanel: x.valuePanel === true || undefined, redisKey: x.redisKey, dbaReport: x.dbaReport, erdSchemas: x.erdSchemas, stale: x.kind !== "ddl" };
     if (x.kind === "redis") redisTabs.set(c.id, tab);
     return tab;
   });

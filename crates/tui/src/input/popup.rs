@@ -104,6 +104,18 @@ pub(super) fn popup_key(app: &mut App, k: KeyEvent) {
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => on_yes(app),
             _ => app.popup = Some(Popup::Confirm { text, sql, on_yes, opened: opened.map(|_| Instant::now()) }),
         },
+        // Pending changes: s submits, d discards, n / Esc keep everything; Enter answers nothing (each answer is a choice). An
+        // answer needs the whole question on screen
+        Popup::Pending { text, submit, discard } => match k.code {
+            KeyCode::Char('n') | KeyCode::Esc => {}
+            KeyCode::Char('s' | 'S' | 'd' | 'D') if app.hits.confirm_unseen => {
+                app.status = "The window is too small to show the whole question: enlarge it, then answer (n / Esc cancels)".into();
+                app.popup = Some(Popup::Pending { text, submit, discard });
+            }
+            KeyCode::Char('s' | 'S') if submit.is_some() => submit.unwrap()(app),
+            KeyCode::Char('d' | 'D') => discard(app),
+            _ => app.popup = Some(Popup::Pending { text, submit, discard }),
+        },
         // Only a y after a pause counts: every other key (and any key inside the grace) starts the grace again, so typing that
         // goes on into the popup never allows plaintext. n / Esc cancel at once
         Popup::AllowPlaintext { text, on_yes, opened } => match k.code {

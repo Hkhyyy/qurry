@@ -78,24 +78,13 @@ impl App {
     pub fn execute(&mut self, explain: bool) {
         let Some(t) = self.tabs.get(self.active) else { return };
         let id = t.id;
-        let n = match &t.kind {
-            TabKind::Console(c) if !c.running => c.results.tabs.iter().map(|t| t.grid.pending()).sum(),
-            _ => 0,
+        let grids = match &t.kind {
+            TabKind::Console(c) if !c.running => self.pending_grids(&[id]),
+            _ => vec![],
         };
-        if n == 0 {
-            return self.execute_checked(explain, false);
+        if !self.ask_pending(grids, "running", None, move |a| Self::in_console(id, move |a| a.execute_checked(explain, false))(a)) {
+            self.execute_checked(explain, false);
         }
-        self.popup = Some(Popup::Confirm {
-            opened: None,
-            sql: None,
-            text: self.pending_text(n, "run the statement"),
-            on_yes: Self::in_console(id, move |a| {
-                if let Some(TabKind::Console(c)) = a.tabs.get_mut(a.active).map(|t| &mut t.kind) {
-                    c.results.tabs.iter_mut().for_each(|t| t.grid.revert());
-                }
-                a.execute_checked(explain, false)
-            }),
-        });
     }
 
     /// What to run follows the execution settings (self.exec). If it needs asking, open the picker (DataGrip)
@@ -623,22 +612,11 @@ impl App {
         let TabKind::Console(c) = &tab.kind else { return false };
         let Some(t) = c.results.shown_tab().filter(|t| t.grid.more_error.is_some()) else { return false };
         let (at, run) = (result_tabs::RunAt { stmt: t.stmt, sql: t.sql.clone(), into: Some(t.id) }, t.ran.clone());
-        let n: usize = c.results.tabs.iter().map(|t| t.grid.pending()).sum();
-        if n == 0 {
+        let grids = self.pending_grids(&[id]);
+        let (at2, run2) = (at.clone(), run.clone());
+        if !self.ask_pending(grids, "running", None, move |a| Self::in_console(id, move |a| a.run_stmts(vec![run2], vec![at2], false, false))(a)) {
             self.run_stmts(vec![run], vec![at], false, false);
-            return true;
         }
-        self.popup = Some(Popup::Confirm {
-            opened: None,
-            sql: None,
-            text: self.pending_text(n, "run the statement"),
-            on_yes: Self::in_console(id, move |a| {
-                if let Some(TabKind::Console(c)) = a.tabs.get_mut(a.active).map(|t| &mut t.kind) {
-                    c.results.tabs.iter_mut().for_each(|t| t.grid.revert());
-                }
-                a.run_stmts(vec![run], vec![at], false, false)
-            }),
-        });
         true
     }
 

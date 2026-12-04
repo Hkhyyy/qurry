@@ -141,7 +141,12 @@ async fn callers_on_many_databases_share_one_failed_connect() {
     tokio::spawn(async move {
         while let Ok((s, _)) = listener.accept().await {
             n.fetch_add(1, SeqCst);
-            drop(s);
+            // Held a moment before it's dropped, so every caller is already waiting on this connect when it fails (a drop at once
+            // let a fast runner fail it before the others had asked, and they then connected again)
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                drop(s);
+            });
         }
     });
     let (st, _dir) = state(&[("down", port)]).await;
