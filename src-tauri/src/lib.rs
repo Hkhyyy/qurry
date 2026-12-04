@@ -84,6 +84,10 @@ pub fn run() {
                 } else if ev.id() == "quit"
                     && let Some(w) = app.get_webview_window("main")
                 {
+                    // The question shows in the window: a minimized or hidden one comes back first
+                    let _ = w.unminimize();
+                    let _ = w.show();
+                    let _ = w.set_focus();
                     let _ = w.close();
                 }
             });
@@ -95,6 +99,7 @@ pub fn run() {
             app.manage(state);
             app.manage(commands::PendingImport::default());
             app.manage(commands::PendingData::default());
+            app.manage(commands::DownloadedUpdate::default());
             app.manage(commands::PickedDirs::default());
             // keep-alive / auto-disconnect
             let handle = app.handle().clone();
@@ -267,6 +272,7 @@ pub fn run() {
             fonts::add_font_file,
             fonts::remove_font_file,
             fonts::font_file,
+            commands::download_update,
             commands::install_update,
             commands::show_log,
             commands::diagnostics,

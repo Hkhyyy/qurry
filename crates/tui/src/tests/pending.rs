@@ -153,3 +153,74 @@ async fn closing_a_console_in_a_transaction_with_an_edit_can_only_discard() {
     h.key("d");
     assert!(h.app.tabs.is_empty());
 }
+
+/// While a Submit is on its way, a second ⌃w or ⌃q doesn't ask again: the same edits are never sent twice
+#[tokio::test]
+async fn a_second_close_or_quit_while_submitting_asks_nothing_and_sends_nothing() {
+    static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    fn record(q: &str) -> Result<QueryResult, String> {
+        SEEN.lock().unwrap().push(q.into());
+        Ok(one_row())
+    }
+    let mut h = source(record).await;
+    edited(&mut h, "users", "x");
+    h.app.run_action(Action::CloseTab);
+    h.key("s");
+    for a in [Action::CloseTab, Action::Quit] {
+        h.app.run_action(a);
+        assert!(h.app.popup.is_none(), "asked again");
+        assert_eq!(h.app.status, "The edits are being submitted: try again when that's done");
+    }
+    assert!(!h.app.quit);
+    h.settle().await;
+    assert_eq!(SEEN.lock().unwrap().len(), 1);
+    assert!(h.app.tabs.is_empty());
+}
+
+/// A new WHERE or a sort asks first; Cancel leaves the filter, the order and the edit as they were
+#[tokio::test]
+async fn a_new_where_or_sort_asks_first_and_cancel_changes_nothing() {
+    let mut h = source(|_| Ok(one_row())).await;
+    let id = edited(&mut h, "users", "x");
+    h.app.input_filter(id, false);
+    h.type_str("id > 1");
+    h.key("Enter");
+    assert_eq!(question(&h), "1 pending change(s) are not saved to the database. Submit or discard them before reloading?");
+    h.key("Esc");
+    h.app.sort_table(id);
+    assert!(matches!(h.app.popup, Some(Popup::Pending { .. })));
+    h.key("Esc");
+    let tt = h.table(id);
+    assert_eq!((tt.where_.as_str(), tt.order.as_str()), ("", ""));
+    assert_eq!(pending(&h), 1);
+}
+
+/// Quitting with a console in a transaction among them: s saves the table's edits, the console's roll back with it (marked)
+#[tokio::test]
+async fn quitting_with_a_console_in_a_transaction_submits_the_others() {
+    static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    fn record(q: &str) -> Result<QueryResult, String> {
+        SEEN.lock().unwrap().push(q.into());
+        Ok(one_row())
+    }
+    let mut h = source(record).await;
+    let id = edited(&mut h, "orders", "o");
+    let grid = match &mut h.app.tab_mut(id).unwrap().kind {
+        TabKind::Table(tt) => tt.grid.take().unwrap(),
+        _ => unreachable!(),
+    };
+    h.app.close_tab_now(h.app.active);
+    edited(&mut h, "users", "x");
+    h.console_tab();
+    if let TabKind::Console(c) = &mut h.app.tabs[h.app.active].kind {
+        c.in_tx = true;
+        let sql = "select * from orders".to_string();
+        c.results.ran(10, None, None, sql.clone(), sql, "orders".into(), grid);
+    }
+    h.app.run_action(Action::Quit);
+    assert!(question(&h).contains("\n  users · 1 pending change(s)\n  console · 1 pending change(s) · rolled back\n"), "{}", question(&h));
+    h.key("s");
+    h.settle().await;
+    assert_eq!(*SEEN.lock().unwrap(), ["UPDATE public.users SET name = 'x' WHERE id = '1'"]);
+    assert!(h.app.quit);
+}

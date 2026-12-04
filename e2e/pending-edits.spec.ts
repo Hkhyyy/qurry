@@ -133,3 +133,71 @@ test("deleting a workspace whose table has an edit asks once, with Submit", asyn
   await expect(dialog(page)).toHaveCount(0);
   await expect(page.getByRole("button", { name: /Default$/ })).toHaveCount(0);
 });
+
+/** From now on `cmd` answers `ms` later (a slow database) */
+const slow = (page: Page, cmd: string, ms: number) =>
+  page.evaluate(
+    ([cmd, ms]) => {
+      const w = window as any;
+      const orig = w.__TAURI_INTERNALS__.invoke;
+      w.__TAURI_INTERNALS__.invoke = async (c: string, args: unknown) => (c === cmd && (await new Promise((r) => setTimeout(r, ms as number))), orig(c, args));
+    },
+    [cmd, ms] as const,
+  );
+
+test("a second ⌘w while the first Submit saves asks nothing and sends nothing again", async ({ page }) => {
+  await slow(page, "submit_edits", 1500);
+  await edit(page, "CHANGED_X");
+  await page.keyboard.press("Meta+W");
+  await button(page, "Submit").click();
+  await page.keyboard.press("Meta+W");
+  await expect(dialog(page)).toHaveCount(0);
+  await expect.poll(() => tabStrips(page)).toEqual([""]);
+  await page.waitForTimeout(300);
+  expect(await submitted(page)).toEqual(["UPDATE public.users SET user_name = 'CHANGED_X' WHERE id = '2';"]);
+});
+
+test("switching a console's database asks first, and Submit sends the edits to the database they were read from", async ({ page }) => {
+  await openConsole(page);
+  await typeSql(page, "select * from users");
+  await runAll(page);
+  await work(page).getByRole("gridcell", { name: "user_2", exact: true }).click();
+  await page.keyboard.press("Meta+Alt+KeyN");
+  await expect(info(page)).toContainText("1 pending");
+  const targets = await page.evaluate(() => {
+    const w = window as any;
+    const orig = w.__TAURI_INTERNALS__.invoke;
+    w.__targets = [];
+    w.__TAURI_INTERNALS__.invoke = (c: string, a: any) => (c === "submit_edits" && w.__targets.push(a.id), orig(c, a));
+  }).then(() => () => page.evaluate(() => (window as any).__targets as string[]));
+  const db = work(page).getByTitle("Database", { exact: true });
+  await db.selectOption("shop_app_test");
+  await expect(dialog(page)).toContainText("Submit or discard it before switching the database?");
+  await button(page, "Cancel").click();
+  await expect(db).toHaveValue("shop_app");
+  await expect(info(page)).toContainText("1 pending");
+  await db.selectOption("shop_app_test");
+  await button(page, "Submit").click();
+  await expect.poll(targets).toEqual(["dev"]);
+  await expect(db).toHaveValue("shop_app_test");
+});
+
+test("an edit made before a load-more that answers while another workspace is shown is still there, and asked about", async ({ page }) => {
+  await page.getByRole("button", { name: "New Workspace" }).click();
+  await page.keyboard.press("Enter");
+  await page.getByRole("button", { name: /Default$/ }).click();
+  await openConsole(page);
+  await typeSql(page, "select * from users");
+  await runAll(page);
+  await work(page).getByRole("gridcell", { name: "user_2", exact: true }).click();
+  await page.keyboard.press("Meta+Alt+KeyN");
+  await expect(info(page)).toContainText("1 pending");
+  await slow(page, "fetch_more", 1000);
+  await work(page).locator(".grid-scroll").first().evaluate((el) => (el.scrollTop = el.scrollHeight));
+  await page.getByRole("button", { name: /Workspace 2$/ }).click();
+  await page.waitForTimeout(1500);
+  await page.getByRole("button", { name: /Default$/ }).click();
+  await expect(info(page)).toHaveText("620 rows · 1 pending");
+  await page.getByRole("tab", { name: /^console/ }).click({ button: "middle" });
+  await expect(dialog(page)).toContainText("1 pending change is not saved to the database.");
+});

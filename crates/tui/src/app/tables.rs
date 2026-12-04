@@ -189,7 +189,8 @@ impl App {
         }
     }
 
-    /// Table tab header sort: ORDER BY on the selected column ↑ → ↓ → off (the GUI's Sort via ORDER BY)
+    /// Table tab header sort: ORDER BY on the selected column ↑ → ↓ → off (the GUI's Sort via ORDER BY). Unsaved edits are asked
+    /// about first, as the GUI does: Cancel leaves the order as it was
     pub fn sort_table(&mut self, id: u64) {
         let Some(conn) = self.tab_mut(id).map(|t| t.conn.clone()) else { return };
         let kind = self.kind_of(&conn);
@@ -198,19 +199,24 @@ impl App {
         if g.cols() == 0 {
             return;
         }
-        if g.dirty() {
-            self.status = "Save (⌃s) or revert (⌃z) pending changes before sorting".into();
-            return;
-        }
         let q = sql::quote_ident(kind, &g.result.columns[g.col].name);
-        tt.order = if tt.order == format!("{q} ASC") {
+        let order = if tt.order == format!("{q} ASC") {
             format!("{q} DESC")
         } else if tt.order == format!("{q} DESC") {
             String::new()
         } else {
             format!("{q} ASC")
         };
-        self.reload_table(id);
+        let apply = move |a: &mut App| {
+            if let Some(TabKind::Table(tt)) = a.tab_mut(id).map(|t| &mut t.kind) {
+                tt.order = order;
+            }
+            a.reload_table(id);
+        };
+        let grids = self.pending_grids(&[id]);
+        if !self.ask_pending(grids, "reloading", None, apply.clone()) {
+            apply(self);
+        }
     }
 
     pub fn open_ddl(&mut self, conn: &str, db: String, schema: String, name: String, kind: String) {
@@ -482,6 +488,7 @@ impl App {
             _ => None,
         });
         self.status = format!("Submitting {n} statement(s)…");
+        self.submitting.insert(gid);
         self.spawn(
             async move {
                 let r = match fake {
@@ -501,6 +508,7 @@ impl App {
                 (r.map_err(|e| match fix { Some(f) => qurry_shared::error_text::append(&e, &format!("\n\n{}\n{}", f.text, f.sql)), None => e }), in_tx)
             },
             move |a, (r, in_tx)| {
+                a.submitting.remove(&gid);
                 if let Some(TabKind::Console(c)) = a.tab_mut(id).map(|t| &mut t.kind) {
                     c.in_tx = in_tx;
                 }

@@ -556,7 +556,7 @@ impl App {
     }
 
     /// Apply the shared list: order · names · Data Sources. Workspaces deleted on the other side close their tabs
-    /// (kept if a console has uncommitted changes — it comes back on the next sync)
+    /// (kept if a console has uncommitted changes or a grid unsaved edits, as in the GUI — it comes back on the next sync)
     fn ws_apply_shared(&mut self, list: &[qurry_core::workspaces::WsInfo]) {
         if list.is_empty() {
             return;
@@ -564,7 +564,7 @@ impl App {
         let cur_id = self.workspaces[self.cur_ws].id.clone();
         let dirty = |a: &App, i: usize| {
             let tabs: &[Tab] = if i == a.cur_ws { &a.tabs } else { a.workspaces[i].saved.as_ref().map(|s| s.tabs.as_slice()).unwrap_or(&[]) };
-            tabs.iter().any(|t| matches!(&t.kind, TabKind::Console(c) if c.in_tx))
+            tabs.iter().any(unsaved)
         };
         // If the current workspace was deleted, detach the screen
         let cur_gone = !list.iter().any(|w| w.id == cur_id) && !dirty(self, self.cur_ws);
@@ -583,8 +583,7 @@ impl App {
         }
         let mut kept = vec![];
         for o in old.into_iter().filter(|o| !list.iter().any(|w| w.id == o.id)) {
-            let has_tx = o.saved.as_ref().is_some_and(|s| s.tabs.iter().any(|t| matches!(&t.kind, TabKind::Console(c) if c.in_tx)));
-            if has_tx {
+            if o.saved.as_ref().is_some_and(|s| s.tabs.iter().any(unsaved)) {
                 kept.push(o.name.clone());
                 next.push(o);
             } else if let Some(s) = &o.saved {
@@ -601,8 +600,17 @@ impl App {
             self.status = format!("This workspace was deleted in the GUI — now in {}", self.workspaces[self.cur_ws].name);
         }
         if !kept.is_empty() {
-            self.status = format!("Kept workspace {} — it was deleted elsewhere but has uncommitted changes", kept.join(", "));
+            self.status = format!("Kept workspace {} — it was deleted elsewhere but has uncommitted changes or unsaved grid edits", kept.join(", "));
         }
+    }
+}
+
+/// A tab whose closing would lose work: an open transaction, or a grid's unsaved edits
+fn unsaved(t: &Tab) -> bool {
+    match &t.kind {
+        TabKind::Console(c) => c.in_tx || c.results.tabs.iter().any(|r| r.grid.dirty()),
+        TabKind::Table(tt) => tt.grid.as_ref().is_some_and(|g| g.dirty()),
+        _ => false,
     }
 }
 
@@ -898,5 +906,26 @@ mod tests {
         // Loading on showing (the test Data Source has no server; a_failed_structure… covers the failure)
         let s = h2.screen(140, 20);
         assert!(s.contains("Loading the structure of public.users…"), "{s}");
+    }
+
+    /// #251: a workspace the GUI deleted stays while a grid in it has unsaved edits, as for an open transaction
+    #[tokio::test]
+    async fn a_workspace_deleted_in_the_gui_stays_while_a_grid_has_unsaved_edits() {
+        use qurry_core::workspaces::WsInfo;
+        let mut h = harness().await;
+        let st = h.app.state.clone();
+        let store = &st.store;
+        h.table_tab("orders", &["id", "name"], &[&["1", "a"]], &["id"]);
+        h.key("Right");
+        h.key("Enter");
+        h.type_str("x");
+        h.key("Enter");
+        let now = store.shared_workspaces().unwrap();
+        // The GUI deleted this workspace, leaving Reports
+        store.sync_workspaces(&now, &[WsInfo { id: "g2".into(), name: "Reports".into(), conn_ids: vec![] }]).unwrap();
+        h.app.ws_pull();
+        assert_eq!(h.app.workspaces.len(), 2, "kept");
+        assert_eq!(h.app.tabs.len(), 1, "the tab stays");
+        assert!(h.app.status.contains("unsaved grid edits"), "{}", h.app.status);
     }
 }

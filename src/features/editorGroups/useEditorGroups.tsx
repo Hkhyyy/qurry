@@ -448,7 +448,7 @@ export function useEditorGroups({
                       onStopCount={() => stopCount(t)}
                       onFetchFull={(entryId, cells) => fetchFull(t.id, entryId, cells)}
                       readOnly={!!c?.readOnly}
-                      onSubmit={async (entryId, st) => void (await submitEdits(t, st, () => {
+                      onSubmit={async (entryId, st) => void (await submitEdits(t, st, t.results.find((r) => r.id === entryId)?.result, () => {
                         const e = t.results.find((r) => r.id === entryId);
                         if (e) void executeConsole(t.id, [{ sql: e.sql, stmt: e.stmt, into: e.id }]);
                       }))}
@@ -469,7 +469,7 @@ export function useEditorGroups({
                       onLoadingChange={() => setPendingRuns((n) => n + 1)}
                       valuePanel={t.valuePanel}
                       onValuePanel={(open) => patch(t.id, { valuePanel: open || undefined })}
-                      onPendingEdits={async (verb) => (await settlePending(pendingItems([t]), verb)) !== "stop"}
+                      onPendingEdits={async (verb, reload) => (await settlePending(pendingItems([t]), verb, { reload })) !== "stop"}
                     />
                   </ErrorBoundary>
                 </div>
@@ -606,7 +606,7 @@ export function useEditorGroups({
                     onCountRows={countable(t, conns.find((x) => x.id === t.connId)?.kind) ? () => countRows(t, setStatus) : undefined}
                     onStopCount={() => stopCount(t)}
                     onFetchFull={(cells) => fetchFull(t.id, undefined, cells)}
-                    onSubmit={async (st) => void (await submitEdits(t, st))}
+                    onSubmit={async (st) => void (await submitEdits(t, st, t.result))}
                     onExportCsv={(g) => exportCsv(t, g, conns.find((x) => x.id === t.connId)?.kind)}
                     onDdl={() => {
                       const c = conns.find((x) => x.id === t.connId);

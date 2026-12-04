@@ -5,7 +5,8 @@ import { Button, Hint, Modal, Spacer, Text } from "../ui";
 import { ErrorText } from "./ErrorText";
 
 /** New version notice: release notes + Update & Restart (downloads, replaces and restarts in the app). If that fails, download from the release page */
-/** beforeInstall: what to do before restarting (save the workspace, ask about uncommitted changes). false cancels */
+/** beforeInstall: once the update is downloaded, right before the restart: save the workspace, ask about unsaved edits and uncommitted
+ *  changes. false cancels */
 export function UpdateDialog({ info, onClose, beforeInstall }: { info: UpdateInfo; onClose: () => void; beforeInstall?: () => boolean | Promise<boolean> }) {
   const r = info.latest!;
   // Only open release URLs of this repository (otherwise the release list)
@@ -24,11 +25,18 @@ export function UpdateDialog({ info, onClose, beforeInstall }: { info: UpdateInf
     return () => off?.();
   }, []);
   const install = async () => {
-    if (beforeInstall && !(await beforeInstall())) return;
     setBusy(true);
     setError(null);
     setProgress("Checking…");
     try {
+      await api.downloadUpdate();
+      // Asked right before the restart, about the work as it is once the download is done; Cancel keeps the app as it is
+      if (beforeInstall && !(await beforeInstall())) {
+        setProgress(null);
+        setBusy(false);
+        return;
+      }
+      setProgress("Installing…");
       await api.installUpdate(); // the app restarts on success
     } catch (e) {
       setError(String(e));

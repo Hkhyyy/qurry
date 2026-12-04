@@ -385,6 +385,19 @@ export const PendingChangesSeveralTabs: S = {
     />
   ),
 };
+/** Quitting with a console in a transaction among them: Submit saves the others, that console's edits roll back with it (marked) */
+export const PendingChangesOneRollsBack: S = {
+  parameters: { layout: "fullscreen" },
+  render: () => (
+    <OpenChoose
+      title="Pending changes"
+      message={"4 pending changes are not saved to the database. Submit or discard them before quitting?\n\nA console has uncommitted changes: quitting rolls them back."}
+      detail={[{ text: "users", value: "3 pending changes" }, { text: "console [PROD] shop", value: "1 pending change · rolled back", tone: "warn" }]}
+      okLabel="Submit"
+      altLabel="Discard"
+    />
+  ),
+};
 /** A console in a transaction closes with it: its edits can only be discarded (a Submit would roll back with the transaction) */
 export const PendingChangesInTransaction: S = {
   parameters: { layout: "fullscreen" },

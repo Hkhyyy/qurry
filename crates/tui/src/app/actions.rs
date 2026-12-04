@@ -569,8 +569,7 @@ fn spawn_opener(url: &str) -> std::io::Result<()> {
 /// transactions are asked about
 fn quit(app: &mut App) {
     let n = app.pending_tabs(None).len();
-    let all: Vec<u64> = app.tabs.iter().chain(app.workspaces.iter().filter_map(|w| w.saved.as_ref()).flat_map(|s| s.tabs.iter())).map(|t| t.id).collect();
-    if app.ask_pending(app.pending_grids(&all), "quitting", Some(n), |a| a.quit = true) {
+    if app.ask_pending(app.pending_grids(&app.all_tab_ids()), "quitting", Some(n), |a| a.quit = true) {
         return;
     }
     if n > 0 {

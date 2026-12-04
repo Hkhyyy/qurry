@@ -112,7 +112,7 @@ const closeTabs = async (ids: string[]) => {
   // transaction; with no edits, only the transaction is asked about
   const closing = useTabsStore.getState().tabs.filter((t) => ids.includes(t.id));
   const pending = closing.filter((t) => t.inTx);
-  const edits = await settlePending(pendingItems(closing), "closing", { rollback: pending });
+  const edits = await settlePending(pendingItems(closing), "closing", { close: { rollback: pending } });
   if (edits === "stop") return;
   if (edits === "none" && pending.length && !(await ask(`${pending.length === 1 ? `"${pending[0].title}" has` : `${pending.length} consoles have`} uncommitted changes. Roll them back and close?`, { okLabel: "Roll Back and Close", danger: true }))) return;
   for (const t of useTabsStore.getState().tabs.filter((x) => ids.includes(x.id))) useTabsStore.setState({ closedStack: [snapshot(t), ...useTabsStore.getState().closedStack].slice(0, 30) });

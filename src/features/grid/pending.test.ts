@@ -9,7 +9,13 @@ vi.mock("../../lib/dialogs", () => ({
   ask: async (message: string, o: object) => (answers.asked.push({ message, ...o }), answers.ask.shift() ?? false),
   notice: async (message: string) => void answers.notices.push(message),
 }));
-const { pendingItems, pendingText, registerPendingDeps, settlePending } = await import("./askPending");
+const { pendingItems, pendingText, registerPendingDeps, settlePending: settleOf } = await import("./askPending");
+const { useTabsStore } = await import("../tabs/store");
+/** The question asks about tabs as they are now: these are the open ones */
+const settle = (items: ReturnType<typeof pendingItems>, verb: string, opts?: Parameters<typeof settleOf>[2]) => {
+  useTabsStore.setState({ tabs: [...new Set(items.map((x) => x.tab))] });
+  return settleOf(items, verb, opts);
+};
 
 const result = (): QueryResult =>
   ({
@@ -75,7 +81,7 @@ describe("the question before closing, reloading, running or quitting", () => {
         submitted.push(sql);
         return true;
       },
-      reload: (tab) => void reloaded.push(tab.title),
+      reload: async (tab) => void reloaded.push(tab.title),
       quoting: () => "postgres",
     });
   });
@@ -92,7 +98,7 @@ describe("the question before closing, reloading, running or quitting", () => {
   });
 
   it("nothing pending: nothing asked", async () => {
-    expect(await settlePending([], "quitting")).toBe("none");
+    expect(await settleOf([], "quitting")).toBe("none");
     expect(answers.asked).toEqual([]);
   });
 
@@ -102,15 +108,15 @@ describe("the question before closing, reloading, running or quitting", () => {
     edits(b, { 1: { 1: "y" } });
     const items = () => pendingItems([tableTab(a), tableTab(b, "contracts", { edit: { ...users, table: "contracts" } })]);
     answers.choose = [null];
-    expect(await settlePending(items(), "quitting")).toBe("stop");
+    expect(await settle(items(), "quitting")).toBe("stop");
     expect(pendingCount(a) + pendingCount(b)).toBe(2);
     answers.choose = ["ok"];
-    expect(await settlePending(items(), "quitting")).toBe("go");
+    expect(await settle(items(), "quitting")).toBe("go");
     expect(submitted).toEqual([["UPDATE public.users SET user_name = 'x' WHERE id = '1';"], ["UPDATE public.contracts SET user_name = 'y' WHERE id = '2';"]]);
     expect(pendingCount(a) + pendingCount(b)).toBe(0);
     edits(a, { 0: { 1: "z" } });
     answers.choose = ["alt"];
-    expect(await settlePending(items(), "quitting")).toBe("go");
+    expect(await settle(items(), "quitting")).toBe("go");
     expect(pendingCount(a)).toBe(0);
     expect(submitted).toHaveLength(2);
   });
@@ -120,7 +126,7 @@ describe("the question before closing, reloading, running or quitting", () => {
     edits(a, { 0: { 1: "x" } });
     edits(b, { 0: { 1: "y" } });
     answers.choose = ["ok"];
-    expect(await settlePending(pendingItems([tableTab(a), tableTab(b, "broken")]), "quitting")).toBe("stop");
+    expect(await settle(pendingItems([tableTab(a), tableTab(b, "broken")]), "quitting")).toBe("stop");
     expect(reloaded).toEqual(["users"]);
     expect(answers.notices).toEqual(["broken: duplicate key"]);
     expect(pendingCount(b)).toBe(1);
@@ -132,10 +138,46 @@ describe("the question before closing, reloading, running or quitting", () => {
     const console_ = { id: "c", kind: "console", title: "console", inTx: true, txManual: true, connId: "dev", results: [{ id: "e1", result: { ...r, edit: users } }] } as unknown as Tab;
     keep(console_.results[0].result!, keptOf(r));
     answers.ask = [true];
-    expect(await settlePending(pendingItems([console_]), "quitting", { rollback: [console_] })).toBe("go");
+    expect(await settle(pendingItems([console_]), "quitting", { close: { rollback: [console_] } })).toBe("go");
     expect(answers.asked).toEqual([
       expect.objectContaining({ message: "1 pending change is not saved to the database. Discard it before quitting?\n\nA console has uncommitted changes: quitting rolls them back.", okLabel: "Discard" }),
     ]);
     expect(submitted).toEqual([]);
+  });
+
+  it("one console in a transaction: Submit still saves the other tabs, and the question says that one rolls back", async () => {
+    const [a, b] = [result(), result()];
+    edits(a, { 0: { 1: "x" } });
+    edits(b, { 0: { 1: "y" } });
+    const console_ = { id: "c", kind: "console", title: "console", inTx: true, connId: "dev", results: [{ id: "e1", result: { ...b, edit: users } }] } as unknown as Tab;
+    keep(console_.results[0].result!, keptOf(b));
+    answers.choose = ["ok"];
+    expect(await settle(pendingItems([tableTab(a), console_]), "closing", { close: { rollback: [console_] } })).toBe("go");
+    expect(answers.asked).toEqual([expect.objectContaining({ detail: [{ text: "users", value: "1 pending change" }, { text: "console", value: "1 pending change · rolled back", tone: "warn" }] })]);
+    expect(submitted).toEqual([["UPDATE public.users SET user_name = 'x' WHERE id = '1';"]]);
+    expect(pendingCount(console_.results[0].result!)).toBe(0);
+  });
+
+  it("a second question waits for the first and asks only about what is still pending: nothing is submitted twice", async () => {
+    const r = result();
+    edits(r, { 0: { 1: "x" } });
+    const tab = tableTab(r);
+    useTabsStore.setState({ tabs: [tab] });
+    answers.choose = ["ok", "ok"];
+    const [first, second] = [settleOf(pendingItems([tab]), "closing"), settleOf(pendingItems([tab]), "quitting")];
+    expect(await first).toBe("go");
+    expect(await second).toBe("none");
+    expect(submitted).toHaveLength(1);
+    expect(answers.asked).toHaveLength(1);
+  });
+
+  it("the edits are kept by the run: a load-more's new object of it still has them", async () => {
+    const { ofRun } = await import("./shared");
+    const r = result();
+    edits(r, { 0: { 1: "x" } });
+    const more = ofRun({ ...r, rows: [...r.rows, [3, "c", "{}"]] }, r);
+    expect(pendingCount(more)).toBe(1);
+    forgetEdits(more);
+    expect(pendingCount(r)).toBe(0);
   });
 });

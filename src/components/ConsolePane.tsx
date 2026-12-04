@@ -155,8 +155,9 @@ interface Props {
   onError: (message: string) => void;
   /** A ⌘↩ started or stopped waiting for the module (the status bar's running indicator follows it) */
   onLoadingChange: () => void;
-  /** Before its grid's pending edits are dropped (`verb`: "running", …): asks, submits or discards them; false to stay */
-  onPendingEdits?: (verb: string) => Promise<boolean>;
+  /** Before its grid's pending edits are dropped (`verb`: "running", …): asks, submits or discards them; false to stay. `reload`: the
+   *  result stays open, so a Submit shows its rows again first */
+  onPendingEdits?: (verb: string, reload?: boolean) => Promise<boolean>;
   /** The tab's Value Editor panel is open (one for its result tabs) · open or close it */
   valuePanel?: boolean;
   onValuePanel?: (open: boolean) => void;
@@ -190,12 +191,12 @@ export function ConsolePane(p: Props) {
   /** Pending edits in the shown result's grid, the only one that has them (showing another result tab asks first) */
   const edits = useRef(0);
   /** A run, or showing or closing a result tab, would drop them: Submit, Discard or Cancel (features/grid/askPending) */
-  const dropEdits = async (verb: string) => !p.onPendingEdits || (await p.onPendingEdits(verb));
+  const dropEdits = async (verb: string, reload = false) => !p.onPendingEdits || (await p.onPendingEdits(verb, reload));
   const execute = async (stmts: RunStmt[], explain?: "plan" | "analyze", mark?: MarkStmt) => {
     if (await dropEdits("running")) await p.onExecute(stmts, explain, mark);
   };
   const showResult = async (id: string) => {
-    if (id === p.activeResult || (await dropEdits("showing another result"))) p.onSetActiveResult(id);
+    if (id === p.activeResult || (await dropEdits("showing another result", true))) p.onSetActiveResult(id);
   };
   const closeResult = async (id: string) => {
     if (id !== p.activeResult || (await dropEdits("closing the result"))) p.onCloseResult(id);

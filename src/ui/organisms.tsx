@@ -652,11 +652,11 @@ export function confirmPick(o: PickOptions): Promise<boolean[] | null> {
 }
 
 /** A confirm with a third answer, destructive, between Cancel and OK (Pending changes: Cancel · Discard · Submit): "ok", "alt", or null
- *  if cancelled. Cancel has the focus, so Enter changes nothing. Without a ConfirmHost (tests), the browser confirm answers "alt" */
+ *  if cancelled. Cancel has the focus, so Enter changes nothing. Without a ConfirmHost (tests) it is cancelled: nothing changes */
 export function choose(o: ConfirmOptions & { altLabel: string }): Promise<"ok" | "alt" | null> {
   return new Promise((resolve) => {
     if (showConfirm) showConfirm({ ...o, resolve: (a) => resolve(a === "alt" ? "alt" : a ? "ok" : null) });
-    else resolve(window.confirm(typeof o.message === "string" ? o.message : o.title ?? "") ? "alt" : null);
+    else resolve(null);
   });
 }
 

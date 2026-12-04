@@ -1003,6 +1003,8 @@ pub struct App {
     pub console_pct: u16,
     /// The value panel beside result and table grids (v in the grid, as the GUI's Value Editor panel): the current cell's whole value
     pub value_panel: bool,
+    /// Grids (Grid::id) whose Submit is on its way: their edits aren't asked about again until it answers (app/pending.rs)
+    pub submitting: HashSet<u64>,
     /// Database Explorer width (None = auto, fit to screen width)
     pub explorer_w: Option<u16>,
     /// What is being dragged and the current position
@@ -1070,6 +1072,8 @@ pub struct App {
     pub stats_cache: Option<(u64, qurry_core::statusbar::Stats)>,
     /// The last frame was the 'terminal too small' message: keys and clicks would act on a screen that isn't drawn
     pub too_small: bool,
+    /// Under 'terminal too small' with unsaved work, when the quit key was pressed: a second press soon after discards it and quits
+    pub quit_again: Option<std::time::Instant>,
     /// Tests only (testkit): answers console statements and the Production row counts instead of the database
     #[cfg(test)]
     pub fake_db: Option<FakeDb>,
@@ -1157,6 +1161,7 @@ impl App {
             group_active: [None; crate::panes::MAX],
             console_pct: 42,
             value_panel: false,
+            submitting: HashSet::new(),
             explorer_w: None,
             drag: None,
             drag_pos: (0, 0),
@@ -1182,6 +1187,7 @@ impl App {
             themes,
             auto_light: false,
             too_small: false,
+            quit_again: None,
             #[cfg(test)]
             fake_db: None,
             #[cfg(test)]

@@ -166,11 +166,12 @@ impl App {
         if self.popup.is_some() || self.designer.is_some() {
             return Some("A dialog is open: make the window larger to answer it".into());
         }
-        if self.tabs.iter().chain(self.workspaces.iter().filter_map(|w| w.saved.as_ref()).flat_map(|s| s.tabs.iter())).any(|t| !self.pending_grids(&[t.id]).is_empty()) {
-            return Some("Grid edits aren't saved: make the window larger to quit".into());
+        let again = format!("make the window larger to answer, or press {} twice to discard them and quit", self.keys.label(Action::Quit));
+        if !self.pending_grids(&self.all_tab_ids()).is_empty() {
+            return Some(format!("Grid edits aren't saved: {again}"));
         }
         let n = self.pending_tabs(None).len();
-        (n > 0).then(|| format!("{n} console(s) have uncommitted changes: make the window larger to quit"))
+        (n > 0).then(|| format!("{n} console(s) have uncommitted changes: {again}"))
     }
 
     /// Close a tab. Its grids' pending edits are asked about first (app/pending.rs), in the same question as an open transaction

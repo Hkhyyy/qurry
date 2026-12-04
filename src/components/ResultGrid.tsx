@@ -25,7 +25,7 @@ import { Button, CellEditor, CheckListPopover, FixSql, GridCell, GridHead, GridH
 import {
   IcChart, IcClock, IcExport, IcGear, IcMinus, IcPlus, IcPreview, IcReload, IcRevert, IcSearch, IcStop, IcSubmit, IcTranspose, IcView,
 } from "../ui/icons";
-import { cellKey, cutLength, cutSet, cutTitle, keyColumns, keyed, type SortKey } from "../features/grid/shared";
+import { cellKey, cutLength, cutSet, cutTitle, keyColumns, keyed, runOf, type SortKey } from "../features/grid/shared";
 import { TransposedView } from "./TransposedView";
 import { useColumnLayout } from "../features/grid/useColumnLayout";
 import { useGridClipboard } from "../features/grid/useGridClipboard";
@@ -246,8 +246,8 @@ export function ResultGrid(p: Props) {
   // Submitted or discarded from a question (closing, reloading, quitting): the edits go here too
   useEffect(
     () =>
-      onForget((r) => {
-        if (r !== result) return;
+      onForget((run) => {
+        if (run !== runOf(result)) return;
         setEditing(null);
         setChanges({});
         setDeleted(new Set());

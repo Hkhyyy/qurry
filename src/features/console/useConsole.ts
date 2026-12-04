@@ -23,6 +23,7 @@ import type { Tab } from "../tabs/types";
 import { appendRows, applyFull, fullRequest, ofRun, sameRun } from "../grid/shared";
 import { counting, stopCount } from "../grid/rowCount";
 import { pendingItems, registerPendingDeps, settlePending } from "../grid/askPending";
+import { otherTarget, readFrom } from "../grid/pending";
 
 /** Max rows kept in the result grid (same as the TUI). Beyond that, export to CSV */
 const MAX_ROWS = 100_000;
@@ -85,7 +86,10 @@ export function useConsole({ conns, setStatus, refresh }: { conns: ConnectionVie
   const switchDatabase = async (tab: Tab, db: string) => {
     const c = conns.find((x) => x.id === tab.connId);
     if (!c) return;
-    if (tab.inTx && !(await ask("This console has uncommitted changes. Switching the database rolls them back. Continue?", { okLabel: "Switch and Roll Back", danger: true }))) return;
+    // Its grids' edits were read from this database and go only there: asked about first, in one question with the transaction
+    const edits = await settlePending(pendingItems([tab]), "switching the database", { close: { rollback: tab.inTx ? [tab] : [] } });
+    if (edits === "stop") return;
+    if (edits === "none" && tab.inTx && !(await ask("This console has uncommitted changes. Switching the database rolls them back. Continue?", { okLabel: "Switch and Roll Back", danger: true }))) return;
     const database = db !== defaultDbOf(c) ? db : undefined;
     api.closeSession(tab.id).catch(() => {}); // The next run opens a session on the new DB
     patch(tab.id, { database, target: targetId(c.id, database), schema: undefined, inTx: false });
@@ -304,7 +308,10 @@ export function useConsole({ conns, setStatus, refresh }: { conns: ConnectionVie
           ok(`Plan retrieved in ${r.elapsedMs} ms`);
         } else if (r.hasResultSet) {
           // One that can't load more says why at once
-          lastActive = toTab(i, { title: resultTitle(sql0, i + 1), sql: sql0, kind: "result", result: r.noMore ? { ...r, moreError: moreRowsFailed(r.noMore) } : r });
+          const shown = r.noMore ? { ...r, moreError: moreRowsFailed(r.noMore) } : r;
+          // Its edits go only to the database it was read from (the console may switch to another)
+          readFrom(shown, tab.target);
+          lastActive = toTab(i, { title: resultTitle(sql0, i + 1), sql: sql0, kind: "result", result: shown });
           ok(`${r.rows.length}${r.truncated ? "+" : ""} row${r.rows.length === 1 ? "" : "s"} retrieved starting from 1 in ${r.elapsedMs} ms`);
         } else {
           ok(`${r.rowsAffected} row${r.rowsAffected === 1 ? "" : "s"} affected in ${r.elapsedMs} ms`);
@@ -527,8 +534,11 @@ export function useConsole({ conns, setStatus, refresh }: { conns: ConnectionVie
 
   /** Save a grid's edits, for a table tab and a console result alike. then = show the saved rows (run the grid's statement again).
    *  A console in Manual mode or with a transaction open runs them in it: they stay pending until Commit / Roll back (#106) */
-  /** Save a grid's edits, then `then` (the rows again); false when Production's question was declined; throws why it failed */
-  const submitEdits = async (tab: Tab, statements: string[], then = () => void (tab.lastSql && run(tab, tab.lastSql))): Promise<boolean> => {
+  /** Save a grid's edits (of `result`), then `then` (the rows again); false when Production's question was declined; throws why it
+   *  failed, or that the console switched to another database since the result was read */
+  const submitEdits = async (tab: Tab, statements: string[], result: QueryResult | null | undefined, then = () => void (tab.lastSql && run(tab, tab.lastSql))): Promise<boolean> => {
+    const elsewhere = result && otherTarget(result, tab.target);
+    if (elsewhere) throw elsewhere;
     const console_ = tab.kind === "console";
     const inTx = console_ && (tab.txManual || tab.inTx);
     // Production asks first, listing the statements (each changes exactly one row)
@@ -558,11 +568,11 @@ export function useConsole({ conns, setStatus, refresh }: { conns: ConnectionVie
   };
   // The question before closing, reloading or quitting drops pending edits submits them as the grid's Submit does
   registerPendingDeps({
-    submit: (tab, statements) => submitEdits(tab, statements, () => {}),
-    reload: (tab, entry) => {
+    submit: (tab, statements, result) => submitEdits(tab, statements, result, () => {}),
+    reload: async (tab, entry) => {
       const e = tab.results.find((x) => x.id === entry);
-      if (e) void executeConsole(tab.id, [{ sql: e.sql, stmt: e.stmt, into: e.id }]);
-      else if (tab.kind === "table" && tab.lastSql) void run(tab, tab.lastSql);
+      if (e) await executeConsole(tab.id, [{ sql: e.sql, stmt: e.stmt, into: e.id }]);
+      else if (tab.kind === "table" && tab.lastSql) await run(tab, tab.lastSql);
     },
     quoting: (tab) => dialectOf(conns.find((c) => c.id === tab.connId)?.kind).quoting,
   });
