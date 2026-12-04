@@ -22,6 +22,7 @@ import { editorApis, setTabs, useTabsStore } from "../tabs/store";
 import type { Tab } from "../tabs/types";
 import { appendRows, applyFull, fullRequest, ofRun, sameRun } from "../grid/shared";
 import { counting, stopCount } from "../grid/rowCount";
+import { pendingItems, registerPendingDeps, settlePending } from "../grid/askPending";
 
 /** Max rows kept in the result grid (same as the TUI). Beyond that, export to CSV */
 const MAX_ROWS = 100_000;
@@ -424,8 +425,11 @@ export function useConsole({ conns, setStatus, refresh }: { conns: ConnectionVie
     }
   };
 
-  const applyTableFilter = (tab: Tab, where: string, orderBy: string) => {
+  /** Reload a table tab with this filter (Reload, WHERE / ORDER BY, a sort): its grid's pending edits are asked about first */
+  const applyTableFilter = async (tab: Tab, where: string, orderBy: string) => {
     if (!tab.edit) return;
+    const items = pendingItems([tab]);
+    if (items.length && (await settlePending(items, "reloading")) === "stop") return;
     const { q } = dialectOf(conns.find((x) => x.id === tab.connId)?.kind);
     let sql = `SELECT * FROM ${q(tab.edit.schema)}.${q(tab.edit.table)}`;
     if (where) sql += ` WHERE ${where}`;
@@ -523,7 +527,8 @@ export function useConsole({ conns, setStatus, refresh }: { conns: ConnectionVie
 
   /** Save a grid's edits, for a table tab and a console result alike. then = show the saved rows (run the grid's statement again).
    *  A console in Manual mode or with a transaction open runs them in it: they stay pending until Commit / Roll back (#106) */
-  const submitEdits = async (tab: Tab, statements: string[], then = () => void (tab.lastSql && run(tab, tab.lastSql))) => {
+  /** Save a grid's edits, then `then` (the rows again); false when Production's question was declined; throws why it failed */
+  const submitEdits = async (tab: Tab, statements: string[], then = () => void (tab.lastSql && run(tab, tab.lastSql))): Promise<boolean> => {
     const console_ = tab.kind === "console";
     const inTx = console_ && (tab.txManual || tab.inTx);
     // Production asks first, listing the statements (each changes exactly one row)
@@ -533,7 +538,7 @@ export function useConsole({ conns, setStatus, refresh }: { conns: ConnectionVie
       const n = statements.length;
       const what = `${n} change${n === 1 ? "" : "s"}`;
       const text = inTx ? `Run ${what} in this console's transaction? They stay pending until you Commit or Roll back.` : `Save ${what} to this data source?`;
-      if (!(await ask(text, { title: `Production: ${c.name}`, detail, okLabel: inTx ? "Run" : "Save", danger: true }))) return;
+      if (!(await ask(text, { title: `Production: ${c.name}`, detail, okLabel: inTx ? "Run" : "Save", danger: true }))) return false;
     }
     // None is saved unless each UPDATE/DELETE affects exactly 1 row
     const r = await api.submitEdits(tab.target, console_ ? tab.id : undefined, statements).catch((e) => {
@@ -549,6 +554,17 @@ export function useConsole({ conns, setStatus, refresh }: { conns: ConnectionVie
     then();
     // The reload replaces the status line right away, and a table tab has no Output: tell them in a dialog (as the TUI does)
     if (r.warning) void notice(r.warning, "Submitted, with a warning");
+    return true;
   };
+  // The question before closing, reloading or quitting drops pending edits submits them as the grid's Submit does
+  registerPendingDeps({
+    submit: (tab, statements) => submitEdits(tab, statements, () => {}),
+    reload: (tab, entry) => {
+      const e = tab.results.find((x) => x.id === entry);
+      if (e) void executeConsole(tab.id, [{ sql: e.sql, stmt: e.stmt, into: e.id }]);
+      else if (tab.kind === "table" && tab.lastSql) void run(tab, tab.lastSql);
+    },
+    quoting: (tab) => dialectOf(conns.find((c) => c.id === tab.connId)?.kind).quoting,
+  });
   return { dbCache, schemaCache, loadDbList, loadSchemaList, switchDatabase, switchSchema, run, log, reconnectAfterTls, focusTableGrid, executeConsole, fetchMoreEntry, setTxMode, txEnd, applyTableFilter, fetchMore, fetchFull, cancel, setPendingRuns, canCancel, busyLabel, cancelRun, submitEdits };
 }

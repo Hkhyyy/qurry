@@ -76,6 +76,10 @@ pub(super) fn draw_popup(f: &mut Frame, app: &mut App) {
         Popup::Message { title, text } | Popup::Note { title, text, .. } => (app.popup_scroll, app.hits.popup_page) = draw_message(f, area, title, text, app.popup_scroll),
         Popup::Scope(e) => draw_scope(f, area, app.conns.iter().find(|c| c.config.id == e.conn).map(|c| c.config.name.clone()).unwrap_or_default(), e),
         Popup::Confirm { text, sql, .. } => app.hits.confirm_unseen = !draw_confirm(f, area, " Confirm ", text, *sql, key_hints(&[("y / Enter", "yes"), ("n / Esc", "no")])),
+        Popup::Pending { text, submit, .. } => {
+            let keys: &[(&str, &str)] = if submit.is_some() { &[("s", "submit"), ("d", "discard"), ("n / Esc", "cancel")] } else { &[("d", "discard"), ("n / Esc", "cancel")] };
+            app.hits.confirm_unseen = !draw_confirm(f, area, " Pending changes ", text, None, key_hints(keys))
+        }
         Popup::ImportPick(p) => draw_import(f, area, p),
         // Like Confirm, but only y allows (no Enter): the popup opened on its own
         Popup::AllowPlaintext { text, .. } => app.hits.confirm_unseen = !draw_confirm(f, area, " Allow Unencrypted ", text, None, key_hints(&[("y", "allow"), ("n / Esc", "cancel")])),

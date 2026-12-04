@@ -42,6 +42,7 @@ export const ScreenWorkspaces = { ...by("Workspaces"), name: "Screen · Workspac
 export const ScreenConsole = { ...by("Console & result"), name: "Screen · Console & result" };
 export const ScreenConsoleRunning = { ...by("Console gutter marks"), name: "Screen · Console running: [■ Cancel] and gutter marks" };
 export const ScreenConsoleEditable ={ ...by("Console result: editable"), name: "Screen · Console result: editable" };
+export const ScreenPendingChanges = { ...by("Pending changes"), name: "Screen · Pending changes" };
 export const ScreenConsoleReadOnly = { ...by("Console result: read-only"), name: "Screen · Console result: read-only (why)" };
 // #135: a load waiting on a source that reconnects (the GUI's status bar and toast)
 export const ScreenReconnectWaiting = { ...by("Reconnect: table tab waiting"), name: "Screen · Reconnect: table tab waiting" };

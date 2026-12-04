@@ -283,23 +283,24 @@ impl App {
             if self.tabs.is_empty() { String::new() } else { format!(" and close its {} tab(s)", self.tabs.len()) },
             if dirty > 0 { format!("\n\n{dirty} console(s) have uncommitted changes — they are rolled back.") } else { String::new() }
         );
-        self.popup = Some(Popup::Confirm {
-            opened: None,
-            sql: None,
-            text,
-            on_yes: Box::new(move |a| {
-                let closing = a.take_live();
-                a.close_sessions(&closing.tabs);
-                a.workspaces.remove(i);
-                let to = i.min(a.workspaces.len() - 1);
-                let s = a.workspaces[to].saved.take().unwrap_or_default();
-                a.cur_ws = to;
-                a.put_live(s);
-                a.rebuild_roots();
-                a.show_visible();
-                a.status = format!("Workspace {} · {}", to + 1, a.workspaces[to].name);
-            }),
-        });
+        let delete = move |a: &mut App| {
+            let closing = a.take_live();
+            a.close_sessions(&closing.tabs);
+            a.workspaces.remove(i);
+            let to = i.min(a.workspaces.len() - 1);
+            let s = a.workspaces[to].saved.take().unwrap_or_default();
+            a.cur_ws = to;
+            a.put_live(s);
+            a.rebuild_roots();
+            a.show_visible();
+            a.status = format!("Workspace {} · {}", to + 1, a.workspaces[to].name);
+        };
+        // Its grids' pending edits are asked about first, in a question that also says the transactions roll back; that answer deletes it
+        let ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        if self.ask_pending(self.pending_grids(&ids), "deleting the workspace", Some(dirty), delete) {
+            return;
+        }
+        self.popup = Some(Popup::Confirm { opened: None, sql: None, text, on_yes: Box::new(delete) });
     }
 
     fn pending_count_live(&self) -> usize {

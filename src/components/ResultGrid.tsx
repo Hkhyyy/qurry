@@ -35,6 +35,7 @@ import { useGridStatus } from "../features/grid/useGridStatus";
 import { useGridWidths } from "../features/grid/useGridWidths";
 import { useSortOrder } from "../features/grid/useSortOrder";
 import { useValuePanel } from "../features/grid/useValuePanel";
+import { keep, keptOf, onForget } from "../features/grid/pending";
 import { ErrorText } from "./ErrorText";
 
 const ROW_H = 24;
@@ -57,19 +58,6 @@ export interface EditTarget {
 export const CONSOLE_READ_ONLY = "Console results are read-only. Open the table to edit its rows.";
 
 let lastExtractor: Extractor = "CSV"; // The last chosen extractor is the default for new tabs (DataGrip)
-/** What a grid holds for its result until it is run again: a grid shown again (workspace switch, pane move, a console's result tab)
- *  starts on the cell it was on, with its pending edits and the Value Editor's unapplied text */
-interface Kept {
-  sel: Selection | null;
-  changes: Record<number, Record<number, Cell>>;
-  deleted: Set<number>;
-  added: NewRow[];
-  draft: PanelDraft | null;
-}
-const kept = new WeakMap<QueryResult, Kept>();
-/** Forget what was kept for a result (its pending edits were discarded) */
-export const forgetGrid = (r: QueryResult) => void kept.delete(r);
-const keptOf = (r: QueryResult): Kept => kept.get(r) ?? { sel: null, changes: {}, deleted: new Set(), added: [], draft: null };
 
 interface Props {
   result: QueryResult;
@@ -252,12 +240,22 @@ export function ResultGrid(p: Props) {
     setDraft(k.draft);
     setPanelError(null);
   }, [cols, firstRow]);
-  // After the reset above, which reads what was kept before this writes
-  useEffect(() => {
-    const k: Kept = { sel: selState, changes, deleted, added, draft };
-    if (selState || draft || Object.keys(changes).length || deleted.size || added.length) kept.set(result, k);
-    else kept.delete(result);
-  }, [selState, changes, deleted, added, draft, result]);
+  // After the reset above, which reads what was kept before this writes. A grid shown again (workspace switch, pane move, a console's
+  // result tab) starts on the cell it was on, with its pending edits (features/grid/pending.ts)
+  useEffect(() => keep(result, { sel: selState, changes, deleted, added, draft }), [selState, changes, deleted, added, draft, result]);
+  // Submitted or discarded from a question (closing, reloading, quitting): the edits go here too
+  useEffect(
+    () =>
+      onForget((r) => {
+        if (r !== result) return;
+        setEditing(null);
+        setChanges({});
+        setDeleted(new Set());
+        setAdded([]);
+        setDraft(null);
+      }),
+    [result],
+  );
 
   // Auto refresh (Update Interval)
   const pendingCount = Object.keys(changes).length + deleted.size + added.length;
@@ -363,7 +361,7 @@ export function ResultGrid(p: Props) {
 
   const { commitEdit, setCell, startEdit, setNull, setDefault, genUuid, addRow, cloneRow, deleteRows, revertSelected, submit, fix, previewPending, doSubmitPreview } = useGridEdits({
     editing, setEditing, changes, setChanges, deleted, setDeleted, added, setAdded, preview, setPreview, submitErr, setSubmitErr,
-    result, cols, baseCount, rowCount, join, canEdit, anyEdit, pkIdx, edit, D, tcol, valueAt, cellReason, cellOk,
+    result, cols, baseCount, rowCount, join, canEdit, anyEdit, pkIdx, edit, D, valueAt, cellReason, cellOk,
     active, hasSel, selRows, forSelected, selectCell, virt, scrollRef, cut, cutAt, canFetch, cutReason, fetchCells, p,
   });
   const focusGrid = () => (scrollRef.current ?? wrapRef.current)?.focus();

@@ -33,6 +33,9 @@ pub fn run() {
             let check_updates = tauri::menu::MenuItemBuilder::with_id("check-update", "Check for Updates…").build(app)?;
             // Settings (⌘, is handled by the webview keymap — a menu accelerator would run it twice)
             let settings = tauri::menu::MenuItemBuilder::with_id("settings", "Settings…").build(app)?;
+            // Quit (⌘Q) closes the window as its close button does, so the webview asks first about pending grid edits and open
+            // transactions (onCloseRequested); the stock Quit item ends the app without asking
+            let quit = tauri::menu::MenuItemBuilder::with_id("quit", "Quit Qurry").accelerator("CmdOrCtrl+Q").build(app)?;
             let app_menu = SubmenuBuilder::new(app, "Qurry")
                 .about(None)
                 .item(&check_updates)
@@ -43,7 +46,7 @@ pub fn run() {
                 .hide_others()
                 .show_all()
                 .separator()
-                .quit()
+                .item(&quit)
                 .build()?;
             let edit_menu = SubmenuBuilder::new(app, "Edit")
                 .undo()
@@ -78,6 +81,10 @@ pub fn run() {
                     let _ = app.emit("open-settings", ());
                 } else if ev.id() == "check-update" {
                     let _ = app.emit("check-update", ());
+                } else if ev.id() == "quit"
+                    && let Some(w) = app.get_webview_window("main")
+                {
+                    let _ = w.close();
                 }
             });
 

@@ -1,0 +1,93 @@
+// Before closing a tab, reloading a table, running a console again or quitting drops a grid's pending edits (#251): one question,
+// Submit · Discard · Cancel, for every tab it concerns (the TUI asks the same in app/pending.rs)
+import type { QueryResult } from "../../lib/api";
+import { ask, notice } from "../../lib/dialogs";
+import { choose } from "../../ui";
+import type { Tab } from "../tabs/types";
+import { type EditTo, forgetEdits, pendingCount, pendingStatements } from "./pending";
+
+/** What the question needs from the app: Submit as the grid's own (Production asks first; false when that was declined), the rows
+ *  shown again after it, and the tab's dialect. Registered by useConsole */
+export interface PendingDeps {
+  submit: (tab: Tab, statements: string[]) => Promise<boolean>;
+  reload: (tab: Tab, entry?: string) => void;
+  quoting: (tab: Tab) => EditTo["quoting"];
+}
+let deps: PendingDeps | null = null;
+export const registerPendingDeps = (d: PendingDeps) => void (deps = d);
+
+/** A result with pending edits: a table tab's, or one of a console's result tabs (entry) */
+export interface PendingItem {
+  tab: Tab;
+  entry?: string;
+  result: QueryResult;
+  n: number;
+}
+
+/** The results with pending edits in these tabs */
+export function pendingItems(tabs: Tab[]): PendingItem[] {
+  const all = tabs.flatMap((tab): Omit<PendingItem, "n">[] => {
+    if (tab.kind === "table") return tab.result ? [{ tab, result: tab.result }] : [];
+    if (tab.kind === "console") return tab.results.flatMap((e) => (e.result ? [{ tab, entry: e.id, result: e.result }] : []));
+    return [];
+  });
+  return all.map((x) => ({ ...x, n: pendingCount(x.result) })).filter((x) => x.n > 0);
+}
+
+const changes = (n: number) => `${n} pending change${n === 1 ? "" : "s"}`;
+
+/** The question's words: what isn't saved, then (when `rollback` consoles close) that their transactions roll back */
+export function pendingText(items: PendingItem[], verb: string, submit: boolean, rollback: number): string {
+  const n = items.reduce((s, x) => s + x.n, 0);
+  const them = n === 1 ? "it" : "them";
+  const lead = `${changes(n)} ${n === 1 ? "is" : "are"} not saved to the database. ${submit ? `Submit or discard ${them}` : `Discard ${them}`} before ${verb}?`;
+  if (!rollback) return lead;
+  return `${lead}\n\n${rollback === 1 ? "A console has" : `${rollback} consoles have`} uncommitted changes: ${verb} rolls them back.`;
+}
+
+/** Where a result's edits go */
+const editTo = (x: PendingItem): EditTo => {
+  const quoting = deps!.quoting(x.tab);
+  if (x.tab.kind === "table") return { edit: x.tab.edit && x.tab.lastSql === x.tab.tableSql ? x.tab.edit : undefined, quoting };
+  return { edit: x.result.edit, join: x.result.editJoin, quoting };
+};
+
+/**
+ * Ask about these pending edits before `verb` ("closing", "quitting", …): "none" when there are none (the caller asks what it asked
+ * before, e.g. about an open transaction), "go" once they are submitted or discarded, "stop" on Cancel or when a Submit fails (said
+ * in a notice; the ones saved before it show their rows again). `close`: the tabs close, with these consoles' transactions rolled
+ * back; a console's edits that would run in such a transaction can only be discarded
+ */
+export async function settlePending(items: PendingItem[], verb: string, close?: { rollback: Tab[] }): Promise<"none" | "go" | "stop"> {
+  if (!items.length) return "none";
+  const submit = !!deps && !(close && items.some((x) => x.tab.kind === "console" && (x.tab.txManual || x.tab.inTx)));
+  const message = pendingText(items, verb, submit, close?.rollback.length ?? 0);
+  const several = new Set(items.map((x) => x.tab.id)).size > 1;
+  const detail = several ? items.map((x) => ({ text: x.tab.title, value: changes(x.n) })) : undefined;
+  const title = "Pending changes";
+  const answer = submit
+    ? await choose({ title, message, detail, okLabel: "Submit", altLabel: "Discard" })
+    : (await ask(message, { title, detail, okLabel: "Discard", danger: true }))
+      ? "alt"
+      : null;
+  if (!answer) return "stop";
+  if (answer === "alt") {
+    items.forEach((x) => forgetEdits(x.result));
+    return "go";
+  }
+  const saved: PendingItem[] = [];
+  const stop = () => (saved.forEach((x) => deps!.reload(x.tab, x.entry)), "stop" as const);
+  for (const x of items) {
+    try {
+      const statements = pendingStatements(x.result, editTo(x));
+      if (statements.length && !(await deps!.submit(x.tab, statements))) return stop();
+    } catch (e) {
+      stop();
+      await notice(`${x.tab.title}: ${e instanceof Error ? e.message : String(e)}`, "Submit failed");
+      return "stop";
+    }
+    forgetEdits(x.result);
+    saved.push(x);
+  }
+  return "go";
+}

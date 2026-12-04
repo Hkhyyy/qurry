@@ -631,13 +631,13 @@ export interface ConfirmOptions {
 }
 /** confirmPick: the OK label for the number of checked rows ("Import 3"); OK is disabled at 0 */
 type PickOptions = ConfirmOptions & { pickLabel: (n: number) => string };
-type ConfirmReq = ConfirmOptions & { pickLabel?: (n: number) => string; resolve: (ok: boolean, checked: boolean[]) => void };
+type ConfirmReq = ConfirmOptions & { pickLabel?: (n: number) => string; altLabel?: string; resolve: (ok: boolean | "alt", checked: boolean[]) => void };
 let showConfirm: ((r: ConfirmReq) => void) | null = null;
 
 /** Show a confirm box and wait for the answer. Without a ConfirmHost (tests), the browser confirm */
 export function confirm(o: ConfirmOptions): Promise<boolean> {
   return new Promise((resolve) => {
-    if (showConfirm) showConfirm({ ...o, resolve });
+    if (showConfirm) showConfirm({ ...o, resolve: (ok) => resolve(ok === true) });
     else resolve(window.confirm(typeof o.message === "string" ? o.message : o.title ?? "") as unknown as boolean);
   });
 }
@@ -648,6 +648,15 @@ export function confirmPick(o: PickOptions): Promise<boolean[] | null> {
     const all = (o.detail ?? []).map((d) => !!d.checkable);
     if (showConfirm) showConfirm({ ...o, resolve: (ok, checked) => resolve(ok ? checked : null) });
     else resolve(window.confirm(typeof o.message === "string" ? o.message : o.title ?? "") ? all : null);
+  });
+}
+
+/** A confirm with a third answer, destructive, between Cancel and OK (Pending changes: Cancel · Discard · Submit): "ok", "alt", or null
+ *  if cancelled. Cancel has the focus, so Enter changes nothing. Without a ConfirmHost (tests), the browser confirm answers "alt" */
+export function choose(o: ConfirmOptions & { altLabel: string }): Promise<"ok" | "alt" | null> {
+  return new Promise((resolve) => {
+    if (showConfirm) showConfirm({ ...o, resolve: (a) => resolve(a === "alt" ? "alt" : a ? "ok" : null) });
+    else resolve(window.confirm(typeof o.message === "string" ? o.message : o.title ?? "") ? "alt" : null);
   });
 }
 
@@ -666,11 +675,11 @@ export function ConfirmHost() {
   const [checked, setChecked] = useState<boolean[]>([]);
   useEffect(() => {
     setChecked((req?.detail ?? []).map((d) => !!d.checkable));
-    // Focus Cancel for dangerous confirms, OK otherwise (so it's clear what Enter presses)
-    if (req && !req.danger) okRef.current?.focus();
+    // Focus Cancel for dangerous confirms and those with a destructive third answer, OK otherwise (so it's clear what Enter presses)
+    if (req && !req.danger && !req.altLabel) okRef.current?.focus();
   }, [req]);
   if (!req) return null;
-  const done = (ok: boolean) => {
+  const done = (ok: boolean | "alt") => {
     setQueue((q) => q.slice(1));
     req.resolve(ok, checked);
   };
@@ -690,8 +699,13 @@ export function ConfirmHost() {
       footer={
         <>
           {req.cancelLabel !== null && (
-            <Button autoFocus={req.danger} onClick={() => done(false)}>
+            <Button autoFocus={req.danger || !!req.altLabel} onClick={() => done(false)}>
               {req.cancelLabel ?? "Cancel"}
+            </Button>
+          )}
+          {req.altLabel && (
+            <Button variant="danger" onClick={() => done("alt")}>
+              {req.altLabel}
             </Button>
           )}
           <Button ref={okRef} variant={req.danger ? "danger" : "primary"} disabled={picking && n === 0} onClick={() => done(true)}>

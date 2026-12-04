@@ -9,6 +9,7 @@ import type { EditTarget } from "../../components/ResultGrid";
 import { stash } from "../workspaces/store";
 import { editorApis, liveSql, setActiveIds, setFocused, setPanes, setTabs, useTabsStore } from "./store";
 import { DdlOf, Group, snapKey, Tab, TabSnapshot } from "./types";
+import { pendingItems, settlePending } from "../grid/askPending";
 
 // ───────── Tab and pane operations on the tabs store (and on the workspaces stash, for tabs in another workspace) ─────────
 const last = <T,>(a: T[]): T | undefined => a[a.length - 1];
@@ -107,9 +108,13 @@ const productionManualNote = (connId: string): OutputLine[] => {
 // ───────── Closing tabs / splits ─────────
 const closeTabs = async (ids: string[]) => {
   if (!ids.length) return;
-  // Closing rolls back → ask if there are uncommitted changes
-  const pending = useTabsStore.getState().tabs.filter((t) => ids.includes(t.id) && t.inTx);
-  if (pending.length && !(await ask(`${pending.length === 1 ? `"${pending[0].title}" has` : `${pending.length} consoles have`} uncommitted changes. Roll them back and close?`, { okLabel: "Roll Back and Close", danger: true }))) return;
+  // A grid's pending edits are asked about (Submit · Discard · Cancel), and in the same question that closing rolls back an open
+  // transaction; with no edits, only the transaction is asked about
+  const closing = useTabsStore.getState().tabs.filter((t) => ids.includes(t.id));
+  const pending = closing.filter((t) => t.inTx);
+  const edits = await settlePending(pendingItems(closing), "closing", { rollback: pending });
+  if (edits === "stop") return;
+  if (edits === "none" && pending.length && !(await ask(`${pending.length === 1 ? `"${pending[0].title}" has` : `${pending.length} consoles have`} uncommitted changes. Roll them back and close?`, { okLabel: "Roll Back and Close", danger: true }))) return;
   for (const t of useTabsStore.getState().tabs.filter((x) => ids.includes(x.id))) useTabsStore.setState({ closedStack: [snapshot(t), ...useTabsStore.getState().closedStack].slice(0, 30) });
   useTabsStore.setState({ mru: useTabsStore.getState().mru.filter((x) => !ids.includes(x)) });
   for (const id of ids) {

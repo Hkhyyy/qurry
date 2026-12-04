@@ -3,7 +3,8 @@ import { type Dispatch, type RefObject, type SetStateAction, useRef } from "reac
 import type { EditTarget } from "../../components/ResultGrid";
 import { type Cell, type Dialect, type JoinEdit, type QueryResult } from "../../lib/api";
 import { DEFAULT_TOKEN } from "../../lib/extract";
-import { type Changes, editStatements, joinStatements, type NewRow, submitFix } from "../../lib/gridEdit";
+import { type Changes, type NewRow, submitFix } from "../../lib/gridEdit";
+import { statementsOf } from "./pending";
 import type { Pos } from "../../lib/gridSelection";
 import { sharedReady } from "../../lib/shared";
 import { setStatusNote, tableColumns } from "../../lib/statusbar";
@@ -32,7 +33,7 @@ export function changeCell(ch: Changes, rows: Cell[][], r: number, c: number, ne
 /** The result grid's edits: a cell's value, NULL / DEFAULT / UUID, rows added, cloned and deleted, revert, and Submit */
 export function useGridEdits({
   editing, setEditing, changes, setChanges, deleted, setDeleted, added, setAdded, preview, setPreview, submitErr, setSubmitErr,
-  result, cols, baseCount, rowCount, join, canEdit, anyEdit, pkIdx, edit, D, tcol, valueAt, cellReason, cellOk,
+  result, cols, baseCount, rowCount, join, canEdit, anyEdit, pkIdx, edit, D, valueAt, cellReason, cellOk,
   active, hasSel, selRows, forSelected, selectCell, virt, scrollRef, cut, cutAt, canFetch, cutReason, fetchCells, p,
 }: {
   editing: { r: number; c: number; value: string; picker?: boolean } | null;
@@ -57,7 +58,6 @@ export function useGridEdits({
   pkIdx: number[];
   edit: EditTarget | undefined;
   D: Dialect;
-  tcol: (i: number) => string;
   valueAt: (r: number, c: number) => Cell;
   cellReason: (r: number, c: number) => string | undefined;
   cellOk: (r: number, c: number) => boolean;
@@ -189,9 +189,7 @@ export function useGridEdits({
   /** Submit's statements (lib/gridEdit: the TUI's rules), each ending with `;` */
   const buildStatements = (): string[] | undefined => {
     if (!sharedReady()) return void setStatusNote("Submit needs WebAssembly, which this WebView refused: update macOS (Safari) or webkit2gtk");
-    if (join) return joinStatements(D.quoting, join, result.rows, changes);
-    if (!edit) return [];
-    return editStatements(D.quoting, { ...edit, columns: cols.map((_, i) => tcol(i)) }, result.rows, changes, deleted, added);
+    return statementsOf(result, { changes, deleted, added }, { edit, join, quoting: D.quoting });
   };
   const submit = async () => {
     const sql = buildStatements();

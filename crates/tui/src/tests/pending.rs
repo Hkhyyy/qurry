@@ -1,0 +1,155 @@
+//! #251: closing a tab, reloading a table, deleting a workspace or quitting with pending grid edits asks first (app/pending.rs):
+//! s submits, d discards, n / Esc keeps everything, one question for every tab it concerns
+use crate::app::{Action, Popup, TabKind};
+use crate::testkit::Harness;
+use qurry_core::db::QueryResult;
+use std::sync::Mutex;
+
+fn one_row() -> QueryResult {
+    QueryResult { columns: vec![], rows: vec![], rows_affected: 1, truncated: false, elapsed_ms: 1, has_result_set: false, in_transaction: false, warning: None, editable: None, notices: vec![], cut: vec![], paging: Default::default() }
+}
+
+/// A data source T whose statements go to `db`, and table tabs on it
+async fn source(db: crate::app::FakeDb) -> Harness {
+    let mut h = Harness::new().await;
+    let cfg: qurry_core::store::ConnectionConfig = serde_json::from_value(serde_json::json!({
+        "id": "test", "name": "T", "kind": "postgres", "host": "127.0.0.1", "port": 1, "user": "u", "database": "d"
+    }))
+    .unwrap();
+    h.app.state.store.save(&cfg).unwrap();
+    h.app.reload_conns();
+    h.settle().await;
+    h.app.fake_db = Some(db);
+    h
+}
+
+/// A table tab with row 1's name changed to `to`
+fn edited(h: &mut Harness, table: &str, to: &str) -> u64 {
+    let id = h.table_tab(table, &["id", "name"], &[&["1", "a"], &["2", "b"]], &["id"]);
+    h.key("Right");
+    h.key("Enter");
+    h.key("Backspace");
+    h.type_str(to);
+    h.key("Enter");
+    id
+}
+
+fn question(h: &Harness) -> &str {
+    let Some(Popup::Pending { text, .. }) = &h.app.popup else { panic!("no question: {}", h.app.status) };
+    text
+}
+
+fn pending(h: &Harness) -> usize {
+    h.app.tabs.iter().map(|t| match &t.kind {
+        TabKind::Table(tt) => tt.grid.as_ref().map_or(0, |g| g.pending()),
+        _ => 0,
+    }).sum()
+}
+
+#[tokio::test]
+async fn closing_a_table_with_an_edit_asks_n_keeps_d_closes_s_submits_and_closes() {
+    static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    fn record(q: &str) -> Result<QueryResult, String> {
+        SEEN.lock().unwrap().push(q.into());
+        Ok(one_row())
+    }
+    let mut h = source(record).await;
+    edited(&mut h, "users", "x");
+    h.app.run_action(Action::CloseTab);
+    assert_eq!(question(&h), "1 pending change(s) are not saved to the database. Submit or discard them before closing?");
+    assert!(h.screen(100, 30).contains("s submit · d discard · n / Esc cancel"), "{}", h.screen(100, 30));
+    // Enter answers nothing
+    h.key("Enter");
+    assert!(matches!(h.app.popup, Some(Popup::Pending { .. })));
+    h.key("Esc");
+    assert_eq!((h.app.tabs.len(), pending(&h)), (1, 1));
+    h.app.run_action(Action::CloseTab);
+    h.key("s");
+    h.settle().await;
+    assert_eq!(*SEEN.lock().unwrap(), ["UPDATE public.users SET name = 'x' WHERE id = '1'"]);
+    assert!(h.app.tabs.is_empty());
+
+    edited(&mut h, "users", "y");
+    h.app.run_action(Action::CloseTab);
+    h.key("d");
+    assert!(h.app.tabs.is_empty());
+    assert_eq!(SEEN.lock().unwrap().len(), 1, "nothing more was saved");
+}
+
+#[tokio::test]
+async fn quitting_asks_once_for_every_tab_and_submits_each_then_quits() {
+    static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    fn record(q: &str) -> Result<QueryResult, String> {
+        SEEN.lock().unwrap().push(q.into());
+        Ok(one_row())
+    }
+    let mut h = source(record).await;
+    edited(&mut h, "users", "x");
+    edited(&mut h, "orders", "y");
+    h.app.run_action(Action::Quit);
+    assert_eq!(
+        question(&h),
+        "2 pending change(s) are not saved to the database. Submit or discard them before quitting?\n\n  users · 1 pending change(s)\n  orders · 1 pending change(s)"
+    );
+    h.key("s");
+    h.settle().await;
+    assert_eq!(*SEEN.lock().unwrap(), ["UPDATE public.users SET name = 'x' WHERE id = '1'", "UPDATE public.orders SET name = 'y' WHERE id = '1'"]);
+    assert!(h.app.quit);
+}
+
+#[tokio::test]
+async fn a_submit_that_fails_says_why_and_neither_quits_nor_drops_the_edits() {
+    fn fail(_: &str) -> Result<QueryResult, String> {
+        Err("permission denied for table users".into())
+    }
+    let mut h = source(fail).await;
+    edited(&mut h, "users", "x");
+    h.app.run_action(Action::Quit);
+    h.key("s");
+    h.settle().await;
+    let Some(Popup::Message { title, text }) = &h.app.popup else { panic!("no notice: {}", h.app.status) };
+    assert_eq!(title, "Submit failed");
+    assert!(text.starts_with("permission denied for table users"), "{text}");
+    assert!(!h.app.quit);
+    assert_eq!(pending(&h), 1);
+}
+
+#[tokio::test]
+async fn reloading_a_table_with_an_edit_asks_and_discard_reloads_without_it() {
+    let mut h = source(|_| Ok(one_row())).await;
+    edited(&mut h, "users", "x");
+    h.key("r");
+    assert_eq!(question(&h), "1 pending change(s) are not saved to the database. Submit or discard them before reloading?");
+    h.key("d");
+    assert_eq!(pending(&h), 0);
+}
+
+/// A console in a transaction closes with it: its edits can only be discarded (a Submit would roll back with it), in one question
+#[tokio::test]
+async fn closing_a_console_in_a_transaction_with_an_edit_can_only_discard() {
+    let mut h = source(|_| Ok(one_row())).await;
+    let id = edited(&mut h, "users", "x");
+    // The table tab stands in for the console's grid: the same edits, moved into a console in Manual mode with a transaction open
+    let grid = match &mut h.app.tab_mut(id).unwrap().kind {
+        TabKind::Table(tt) => tt.grid.take().unwrap(),
+        _ => unreachable!(),
+    };
+    h.app.close_tab_now(h.app.active);
+    h.console_tab();
+    if let TabKind::Console(c) = &mut h.app.tabs[h.app.active].kind {
+        c.tx_manual = true;
+        c.in_tx = true;
+        let sql = "select * from users".to_string();
+        c.results.ran(10, None, None, sql.clone(), sql, "users".into(), grid);
+    }
+    h.app.run_action(Action::CloseTab);
+    assert_eq!(
+        question(&h),
+        "1 pending change(s) are not saved to the database. Discard them before closing?\n\n1 console(s) have uncommitted changes: closing rolls them back."
+    );
+    assert!(h.screen(100, 30).contains("d discard · n / Esc cancel"));
+    h.key("s");
+    assert!(matches!(h.app.popup, Some(Popup::Pending { .. })), "s isn't an answer here");
+    h.key("d");
+    assert!(h.app.tabs.is_empty());
+}

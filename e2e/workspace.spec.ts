@@ -298,10 +298,11 @@ test.describe("grid state kept with the tab", () => {
     await expect(dialog(page).locator(".ui-modal-title")).toHaveText("Pending changes");
   });
 
-  test("Reload drops the edits, as before", async ({ page }) => {
+  test("Reload, after its question's Discard, drops the edits", async ({ page }) => {
     await asIpc(page);
     await edit(page);
     await left(page).getByRole("button", { name: /^Reload/ }).first().click();
+    await dialog(page).getByRole("button", { name: "Discard" }).click();
     await expect(info(page)).toHaveText("500+ rows");
     await go(page, "Other");
     await go(page, "Main");

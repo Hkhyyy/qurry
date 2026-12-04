@@ -32,6 +32,7 @@ import { Group, snapKey, Tab, TabSnapshot } from "../tabs/types";
 import type { useTabs } from "../tabs/useTabs";
 import { setHistoryFor, setHistoryTab } from "../dialogs/store";
 import { countable, countRows, stopCount } from "../grid/rowCount";
+import { pendingItems, settlePending } from "../grid/askPending";
 import { setWorkspaces, useWorkspacesStore } from "../workspaces/store";
 import type { useWorkspaces } from "../workspaces/useWorkspaces";
 
@@ -447,10 +448,10 @@ export function useEditorGroups({
                       onStopCount={() => stopCount(t)}
                       onFetchFull={(entryId, cells) => fetchFull(t.id, entryId, cells)}
                       readOnly={!!c?.readOnly}
-                      onSubmit={(entryId, st) => submitEdits(t, st, () => {
+                      onSubmit={async (entryId, st) => void (await submitEdits(t, st, () => {
                         const e = t.results.find((r) => r.id === entryId);
                         if (e) void executeConsole(t.id, [{ sql: e.sql, stmt: e.stmt, into: e.id }]);
-                      })}
+                      }))}
                       onExport={(sql, g) => exportCsv({ ...t, lastSql: sql }, g, conns.find((x) => x.id === t.connId)?.kind)}
                       onHistory={() => (setHistoryTab("history"), setHistoryFor(t.id))}
                       onTxMode={(manual) => setTxMode(t, manual)}
@@ -468,6 +469,7 @@ export function useEditorGroups({
                       onLoadingChange={() => setPendingRuns((n) => n + 1)}
                       valuePanel={t.valuePanel}
                       onValuePanel={(open) => patch(t.id, { valuePanel: open || undefined })}
+                      onPendingEdits={async (verb) => (await settlePending(pendingItems([t]), verb)) !== "stop"}
                     />
                   </ErrorBoundary>
                 </div>
@@ -604,7 +606,7 @@ export function useEditorGroups({
                     onCountRows={countable(t, conns.find((x) => x.id === t.connId)?.kind) ? () => countRows(t, setStatus) : undefined}
                     onStopCount={() => stopCount(t)}
                     onFetchFull={(cells) => fetchFull(t.id, undefined, cells)}
-                    onSubmit={(st) => submitEdits(t, st)}
+                    onSubmit={async (st) => void (await submitEdits(t, st))}
                     onExportCsv={(g) => exportCsv(t, g, conns.find((x) => x.id === t.connId)?.kind)}
                     onDdl={() => {
                       const c = conns.find((x) => x.id === t.connId);

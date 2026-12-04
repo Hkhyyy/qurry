@@ -10,8 +10,7 @@ import { ConsoleEditor, EditorApi, RunRequest } from "./ConsoleEditor";
 import type { MarkStmt } from "../lib/stmtMark";
 import { bare, type RunStmt } from "../lib/resultTabs";
 import { ContextMenu, MenuItem } from "./Explorer";
-import { CONSOLE_READ_ONLY, forgetGrid, ResultGrid } from "./ResultGrid";
-import { ask } from "../lib/dialogs";
+import { CONSOLE_READ_ONLY, ResultGrid } from "./ResultGrid";
 import { planText } from "../lib/planText";
 import { explainSql } from "../lib/explain";
 import { IcClock, IcGear, IcReload, IcStop } from "../ui/icons";
@@ -156,6 +155,8 @@ interface Props {
   onError: (message: string) => void;
   /** A ⌘↩ started or stopped waiting for the module (the status bar's running indicator follows it) */
   onLoadingChange: () => void;
+  /** Before its grid's pending edits are dropped (`verb`: "running", …): asks, submits or discards them; false to stay */
+  onPendingEdits?: (verb: string) => Promise<boolean>;
   /** The tab's Value Editor panel is open (one for its result tabs) · open or close it */
   valuePanel?: boolean;
   onValuePanel?: (open: boolean) => void;
@@ -186,27 +187,18 @@ export function ConsolePane(p: Props) {
   };
   // A closed console never runs what was waiting
   useEffect(() => () => void (pending.current = null), []);
-  /** Pending edits in the shown result's grid: a run, or showing another result tab, would drop them */
+  /** Pending edits in the shown result's grid, the only one that has them (showing another result tab asks first) */
   const edits = useRef(0);
-  const dropEdits = async () => {
-    const n = edits.current;
-    if (!n) return true;
-    const ok = await ask(`${n} pending change${n === 1 ? " is" : "s are"} not saved to the database. Discard ${n === 1 ? "it" : "them"}?`, { title: "Pending changes", okLabel: "Discard", danger: true });
-    if (!ok) return false;
-    edits.current = 0;
-    // Discarded: the result tab doesn't bring them back when shown again
-    const cur = p.results.find((r) => r.id === p.activeResult)?.result;
-    if (cur) forgetGrid(cur);
-    return true;
-  };
+  /** A run, or showing or closing a result tab, would drop them: Submit, Discard or Cancel (features/grid/askPending) */
+  const dropEdits = async (verb: string) => !p.onPendingEdits || (await p.onPendingEdits(verb));
   const execute = async (stmts: RunStmt[], explain?: "plan" | "analyze", mark?: MarkStmt) => {
-    if (await dropEdits()) await p.onExecute(stmts, explain, mark);
+    if (await dropEdits("running")) await p.onExecute(stmts, explain, mark);
   };
   const showResult = async (id: string) => {
-    if (id === p.activeResult || (await dropEdits())) p.onSetActiveResult(id);
+    if (id === p.activeResult || (await dropEdits("showing another result"))) p.onSetActiveResult(id);
   };
   const closeResult = async (id: string) => {
-    if (id !== p.activeResult || (await dropEdits())) p.onCloseResult(id);
+    if (id !== p.activeResult || (await dropEdits("closing the result"))) p.onCloseResult(id);
   };
 
   const setSettings = (s: ExecSettings) => {
@@ -311,7 +303,7 @@ export function ConsolePane(p: Props) {
   const resultMenu = (r: { id: string; pinned?: boolean }): MenuItem[] => [
     { label: r.pinned ? "Unpin Tab" : "Pin Tab", ...cmd("result.pin"), action: () => p.onPin(r.id, !r.pinned) },
     { label: "Close", ...cmd("result.close"), action: () => void closeResult(r.id) },
-    { label: "Close All Unpinned", ...cmd("result.closeUnpinned"), action: () => void dropEdits().then((ok) => ok && p.results.filter((x) => !x.pinned).forEach((x) => p.onCloseResult(x.id))) },
+    { label: "Close All Unpinned", ...cmd("result.closeUnpinned"), action: () => void dropEdits("closing the results").then((ok) => ok && p.results.filter((x) => !x.pinned).forEach((x) => p.onCloseResult(x.id))) },
   ];
   // If the selected result tab is gone (cleared by a rerun), show Output — instead of an empty pane
   const shown = active ? p.activeResult : "output";

@@ -10,6 +10,7 @@ mod explorer;
 mod keymap;
 mod marks;
 mod notices;
+mod pending;
 mod perf;
 mod reconnect;
 mod redis;
