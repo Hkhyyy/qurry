@@ -240,7 +240,7 @@ test.describe("grid state kept with the tab", () => {
   async function edit(page: Page) {
     await left(page).getByRole("gridcell", { name: "user_2", exact: true }).click();
     await page.keyboard.press("Enter");
-    await page.keyboard.press("Meta+A");
+    await page.keyboard.press("ControlOrMeta+A");
     await page.keyboard.type("CHANGED_X");
     await page.keyboard.press("Enter");
     await expect(info(page)).toHaveText("500+ rows · 1 pending");

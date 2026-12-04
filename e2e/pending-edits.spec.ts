@@ -11,7 +11,7 @@ const button = (page: Page, name: string) => dialog(page).getByRole("button", { 
 async function edit(page: Page, text: string) {
   await work(page).getByRole("gridcell", { name: "user_2", exact: true }).click();
   await page.keyboard.press("Enter");
-  await page.keyboard.press("Meta+A");
+  await page.keyboard.press("ControlOrMeta+A");
   await page.keyboard.type(text);
   await page.keyboard.press("Enter");
   await expect(info(page)).toContainText("1 pending");
