@@ -311,6 +311,8 @@ export const api = {
   /** Replaces them; the default layout (nothing hidden or pinned) removes the table's entry */
   setColumnLayout: (table: TableRef, layout: ColumnLayout) => invoke<void>("set_column_layout", { table, layout }),
   /** Download the new version, swap it in, and restart the app (progress via the "update-progress" event) */
+  /** Download and verify the update (progress: "update-progress"), then installUpdate replaces the app and restarts */
+  downloadUpdate: () => invoke<void>("download_update"),
   installUpdate: () => invoke<void>("install_update"),
   /** Help › Show Log: reveals the log file in Finder (its folder until the file exists) */
   showLog: () => invoke<void>("show_log"),

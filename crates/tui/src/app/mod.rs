@@ -26,6 +26,7 @@ mod console_schema;
 mod explorer;
 pub(crate) mod export;
 mod palette;
+mod pending;
 mod redis;
 mod reformat;
 mod result_tabs;
@@ -746,6 +747,9 @@ pub enum Popup {
     /// AllowPlaintext, y / Enter count only after TLS_ASK_GRACE without any key, so typing meant for the editor or a form never answers it
     /// `sql`: the statement lines (two-space indent) are SQL of this kind, drawn in the console's colors
     Confirm { text: String, sql: Option<DbKind>, on_yes: Box<dyn FnOnce(&mut App)>, opened: Option<std::time::Instant> },
+    /// Pending changes (app/pending.rs): a grid's unsaved edits before closing, reloading, running or quitting drops them. s submits
+    /// (absent when what it saves would roll back with a closing transaction), d discards, n / Esc keeps everything
+    Pending { text: String, submit: Option<pending::Then>, discard: pending::Then },
     /// The TLS opt-in (offer_tls_opt_in). It opens on its own when a background load fails, so only a y pressed after TLS_ASK_GRACE
     /// without any key (`opened` restarts at each other key) allows plaintext: never Enter, never a key that was meant for the editor or the tree
     AllowPlaintext { text: String, on_yes: Box<dyn FnOnce(&mut App)>, opened: std::time::Instant },
@@ -999,6 +1003,8 @@ pub struct App {
     pub console_pct: u16,
     /// The value panel beside result and table grids (v in the grid, as the GUI's Value Editor panel): the current cell's whole value
     pub value_panel: bool,
+    /// Grids (Grid::id) whose Submit is on its way: their edits aren't asked about again until it answers (app/pending.rs)
+    pub submitting: HashSet<u64>,
     /// Database Explorer width (None = auto, fit to screen width)
     pub explorer_w: Option<u16>,
     /// What is being dragged and the current position
@@ -1066,6 +1072,8 @@ pub struct App {
     pub stats_cache: Option<(u64, qurry_core::statusbar::Stats)>,
     /// The last frame was the 'terminal too small' message: keys and clicks would act on a screen that isn't drawn
     pub too_small: bool,
+    /// Under 'terminal too small' with unsaved work, when the quit key was pressed: a second press soon after discards it and quits
+    pub quit_again: Option<std::time::Instant>,
     /// Tests only (testkit): answers console statements and the Production row counts instead of the database
     #[cfg(test)]
     pub fake_db: Option<FakeDb>,
@@ -1153,6 +1161,7 @@ impl App {
             group_active: [None; crate::panes::MAX],
             console_pct: 42,
             value_panel: false,
+            submitting: HashSet::new(),
             explorer_w: None,
             drag: None,
             drag_pos: (0, 0),
@@ -1178,6 +1187,7 @@ impl App {
             themes,
             auto_light: false,
             too_small: false,
+            quit_again: None,
             #[cfg(test)]
             fake_db: None,
             #[cfg(test)]

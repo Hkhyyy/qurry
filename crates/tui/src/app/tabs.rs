@@ -160,20 +160,34 @@ impl App {
         self.tabs.iter().chain(saved).filter(|t| conn.is_none_or(|c| t.conn == c) && matches!(&t.kind, TabKind::Console(c) if c.in_tx)).map(|t| t.id).collect()
     }
 
-    /// What has to be answered on screen before quitting (a dialog or the designer is open, or uncommitted changes would
-    /// be asked about): under the 'terminal too small' message the quit key then waits for a larger window
+    /// What has to be answered on screen before quitting (a dialog or the designer is open, or pending grid edits or uncommitted
+    /// changes would be asked about): under the 'terminal too small' message the quit key then waits for a larger window
     pub fn quit_waits_for(&self) -> Option<String> {
         if self.popup.is_some() || self.designer.is_some() {
             return Some("A dialog is open: make the window larger to answer it".into());
         }
+        let again = format!("make the window larger to answer, or press {} twice to discard them and quit", self.keys.label(Action::Quit));
+        if !self.pending_grids(&self.all_tab_ids()).is_empty() {
+            return Some(format!("Grid edits aren't saved: {again}"));
+        }
         let n = self.pending_tabs(None).len();
-        (n > 0).then(|| format!("{n} console(s) have uncommitted changes: make the window larger to quit"))
+        (n > 0).then(|| format!("{n} console(s) have uncommitted changes: {again}"))
     }
 
-    /// Close a tab. Ask first if there are uncommitted changes (closing rolls them back)
+    /// Close a tab. Its grids' pending edits are asked about first (app/pending.rs), in the same question as an open transaction
+    /// (closing rolls it back); with no edits, only the transaction is asked about
     pub fn close_tab(&mut self, i: usize) {
         let Some(id) = self.tabs.get(i).map(|t| t.id) else { return };
-        if self.pending_tabs(None).contains(&id) {
+        let in_tx = self.pending_tabs(None).contains(&id);
+        let close = move |a: &mut App| {
+            if let Some(i) = a.tab_index(id) {
+                a.close_tab_now(i)
+            }
+        };
+        if self.ask_pending(self.pending_grids(&[id]), "closing", Some(usize::from(in_tx)), close) {
+            return;
+        }
+        if in_tx {
             self.popup = Some(Popup::Confirm {
                 opened: None,
                 sql: None,

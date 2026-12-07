@@ -8,6 +8,21 @@ pub(crate) enum EditTo {
     /// A join (#102): each cell to its table, found by that table's key; no rows added or deleted
     Join(JoinEdit),
 }
+
+/// Where grid `g` of tab `t` sends its edits: a table tab's table, or what its console result says (one table, a join, or why not)
+fn edit_to_of(t: &Tab, g: &Grid) -> Result<EditTo, String> {
+    match &t.kind {
+        TabKind::Table(tt) => Ok(EditTo::Table(EditTarget { schema: tt.schema.clone(), table: tt.table.clone(), pk: tt.pk.clone(), columns: g.result.columns.iter().map(|c| c.name.clone()).collect() })),
+        TabKind::Console(_) => match &g.result.editable {
+            Some(Editable::Table(e)) => Ok(EditTo::Table(e.clone())),
+            Some(Editable::Join(j)) => Ok(EditTo::Join(j.clone())),
+            Some(Editable::ReadOnly(why)) => Err(why.clone()),
+            None => Err(errors::CONSOLE_READ_ONLY.into()),
+        },
+        _ => Err(String::new()),
+    }
+}
+use super::pending::Then;
 use qurry_core::format::{column_width, ColumnWidths};
 use qurry_core::store::TableRef;
 use qurry_shared::errors;
@@ -39,21 +54,12 @@ impl App {
         self.reload_table(id);
     }
 
-    /// Before reloading: if there are unsaved edits, ask whether to discard them (a plain reload would silently drop them)
+    /// Before reloading: unsaved edits are asked about first (submit, discard or cancel; a plain reload would silently drop them)
     pub fn reload_table_checked(&mut self, id: u64) {
-        let n = match self.tab_mut(id).map(|t| &t.kind) {
-            Some(TabKind::Table(tt)) => tt.grid.as_ref().map_or(0, |g| g.pending()),
-            _ => 0,
-        };
-        if n == 0 {
-            return self.reload_table(id);
+        let grids = self.pending_grids(&[id]);
+        if !self.ask_pending(grids, "reloading", None, move |a| a.reload_table(id)) {
+            self.reload_table(id);
         }
-        self.popup = Some(Popup::Confirm { opened: None, sql: None, text: self.pending_text(n, "reload"), on_yes: Box::new(move |a| a.reload_table(id)) });
-    }
-
-    /// The question before a reload or a run drops a grid's pending edits
-    pub(super) fn pending_text(&self, n: usize, then: &str) -> String {
-        format!("{n} pending change(s) are not saved to the database ({} submits them). Discard them and {then}?", self.keys.label(Action::Submit))
     }
 
     pub fn reload_table(&mut self, id: u64) {
@@ -183,7 +189,8 @@ impl App {
         }
     }
 
-    /// Table tab header sort: ORDER BY on the selected column ↑ → ↓ → off (the GUI's Sort via ORDER BY)
+    /// Table tab header sort: ORDER BY on the selected column ↑ → ↓ → off (the GUI's Sort via ORDER BY). Unsaved edits are asked
+    /// about first, as the GUI does: Cancel leaves the order as it was
     pub fn sort_table(&mut self, id: u64) {
         let Some(conn) = self.tab_mut(id).map(|t| t.conn.clone()) else { return };
         let kind = self.kind_of(&conn);
@@ -192,19 +199,24 @@ impl App {
         if g.cols() == 0 {
             return;
         }
-        if g.dirty() {
-            self.status = "Save (⌃s) or revert (⌃z) pending changes before sorting".into();
-            return;
-        }
         let q = sql::quote_ident(kind, &g.result.columns[g.col].name);
-        tt.order = if tt.order == format!("{q} ASC") {
+        let order = if tt.order == format!("{q} ASC") {
             format!("{q} DESC")
         } else if tt.order == format!("{q} DESC") {
             String::new()
         } else {
             format!("{q} ASC")
         };
-        self.reload_table(id);
+        let apply = move |a: &mut App| {
+            if let Some(TabKind::Table(tt)) = a.tab_mut(id).map(|t| &mut t.kind) {
+                tt.order = order;
+            }
+            a.reload_table(id);
+        };
+        let grids = self.pending_grids(&[id]);
+        if !self.ask_pending(grids, "reloading", None, apply.clone()) {
+            apply(self);
+        }
     }
 
     pub fn open_ddl(&mut self, conn: &str, db: String, schema: String, name: String, kind: String) {
@@ -297,24 +309,13 @@ impl App {
     /// (QueryResult::editable). In Manual mode or an open transaction a console's edits run in it (AppState::submit_edits).
     /// Err: why the grid can't be edited ("" when the tab has no editable grid at all)
     pub(crate) fn edit_to(&self) -> Result<EditTo, String> {
-        let none = || String::new();
-        let t = self.tabs.get(self.active).ok_or_else(none)?;
-        match &t.kind {
-            TabKind::Table(tt) => {
-                let g = tt.grid.as_ref().ok_or_else(none)?;
-                Ok(EditTo::Table(EditTarget { schema: tt.schema.clone(), table: tt.table.clone(), pk: tt.pk.clone(), columns: g.result.columns.iter().map(|c| c.name.clone()).collect() }))
-            }
-            TabKind::Console(c) => {
-                let g = c.grid().ok_or_else(none)?;
-                match &g.result.editable {
-                    Some(Editable::Table(e)) => Ok(EditTo::Table(e.clone())),
-                    Some(Editable::Join(j)) => Ok(EditTo::Join(j.clone())),
-                    Some(Editable::ReadOnly(why)) => Err(why.clone()),
-                    None => Err(errors::CONSOLE_READ_ONLY.into()),
-                }
-            }
-            _ => Err(none()),
-        }
+        let t = self.tabs.get(self.active).ok_or_else(String::new)?;
+        let g = match &t.kind {
+            TabKind::Table(tt) => tt.grid.as_ref(),
+            TabKind::Console(c) => c.grid(),
+            _ => None,
+        };
+        edit_to_of(t, g.ok_or_else(String::new)?)
     }
 
     /// The status line says why; None
@@ -408,26 +409,44 @@ impl App {
         }
     }
 
+    /// Submit the shown grid's edits, then show the saved rows (reload the table, run the console's statement again)
     pub fn submit(&mut self) {
         let Some(t) = self.tabs.get(self.active) else { return };
+        let g = match &t.kind {
+            TabKind::Table(tt) => tt.grid.as_ref(),
+            TabKind::Console(c) => c.grid(),
+            _ => None,
+        };
+        if let Some(g) = g {
+            self.submit_grid(t.id, g.id, None);
+        }
+    }
+
+    /// Submit grid `gid` of tab `id` (shown or not, Production asks first), then `then` (pending.rs: a question's Submit going on to
+    /// close, reload, run or quit) or, without it, show the saved rows
+    pub(crate) fn submit_grid(&mut self, id: u64, gid: u64, then: Option<Then>) {
+        let Some(t) = self.tab_ref(id) else { return };
         let kind = self.kind_of(&t.conn);
         let conn = self.conn(&t.conn);
         let ro = conn.map(|c| c.config.read_only).unwrap_or(false);
         let prod = conn.filter(|c| c.config.options.confirm_changes).map(|c| c.config.name.clone());
-        let (id, target) = (t.id, t.target.clone());
+        let target = t.target.clone();
         // A console's edits run in its transaction in Manual mode or with one open, and stay pending (AppState::submit_edits)
         let (g, tab, in_tx) = match &t.kind {
-            TabKind::Table(tt) => (tt.grid.as_ref(), None, false),
-            TabKind::Console(c) => (c.grid(), Some(c.session.clone()), c.tx_manual || c.in_tx),
+            TabKind::Table(tt) => (tt.grid.as_ref().filter(|g| g.id == gid), None, false),
+            TabKind::Console(c) => (c.results.tabs.iter().map(|r| &r.grid).find(|g| g.id == gid), Some(c.session.clone()), c.tx_manual || c.in_tx),
             _ => (None, None, false),
         };
         let Some(g) = g else { return };
         if !g.dirty() {
-            self.status = "No pending changes".into();
+            match then {
+                Some(then) => then(self),
+                None => self.status = "No pending changes".into(),
+            }
             return;
         }
         // A table's new rows: the table, for the hint when their key's sequence is behind (SeqFix)
-        let (stmts, seq) = match self.edit_to() {
+        let (stmts, seq) = match edit_to_of(t, g) {
             Ok(EditTo::Table(to)) => (table_stmts(kind, &to, g), (g.added > 0).then_some(SeqFix { kind, schema: to.schema, table: to.table, pk: to.pk })),
             Ok(EditTo::Join(j)) => (join_stmts(kind, &j, g), None),
             Err(why) => (Err(why), None),
@@ -438,7 +457,6 @@ impl App {
             Err(why) => return self.status = why,
         };
         // Production asks first, listing the statements (each changes exactly one row)
-        let gid = g.id;
         match prod {
             Some(name) => {
                 let lines: Vec<String> = stmts.iter().map(|s| format!("  {}", s.chars().take(100).collect::<String>())).collect();
@@ -450,16 +468,18 @@ impl App {
                     opened: None,
                     sql: Some(kind),
                     text: format!("Production data source \"{name}\" — {what}\n\n{}", lines.join("\n")),
-                    on_yes: Box::new(move |a| a.submit_stmts(id, gid, target, tab, stmts, seq)),
+                    on_yes: Box::new(move |a| a.submit_stmts(id, gid, target, tab, stmts, seq, then)),
                 });
             }
-            None => self.submit_stmts(id, gid, target, tab, stmts, seq),
+            None => self.submit_stmts(id, gid, target, tab, stmts, seq, then),
         }
     }
 
-    /// Save the statements Submit built for grid `gid` of tab `id`, then show the saved rows (reload the table, run the console's
-    /// statement again). tab = the console's session: in Manual mode or with a transaction open they run in it and stay pending
-    fn submit_stmts(&mut self, id: u64, gid: u64, target: String, tab: Option<String>, stmts: Vec<String>, seq: Option<SeqFix>) {
+    /// Save the statements Submit built for grid `gid` of tab `id`, then `then` with the grid's edits dropped (they are saved), or
+    /// show the saved rows (reload the table, run the console's statement again). tab = the console's session: in Manual mode or
+    /// with a transaction open they run in it and stay pending
+    #[allow(clippy::too_many_arguments)] // one call per Submit path, each argument named at it
+    fn submit_stmts(&mut self, id: u64, gid: u64, target: String, tab: Option<String>, stmts: Vec<String>, seq: Option<SeqFix>, then: Option<Then>) {
         let n = stmts.len();
         let st = self.state.clone();
         let fake = self.fake_db();
@@ -468,6 +488,7 @@ impl App {
             _ => None,
         });
         self.status = format!("Submitting {n} statement(s)…");
+        self.submitting.insert(gid);
         self.spawn(
             async move {
                 let r = match fake {
@@ -487,6 +508,7 @@ impl App {
                 (r.map_err(|e| match fix { Some(f) => qurry_shared::error_text::append(&e, &format!("\n\n{}\n{}", f.text, f.sql)), None => e }), in_tx)
             },
             move |a, (r, in_tx)| {
+                a.submitting.remove(&gid);
                 if let Some(TabKind::Console(c)) = a.tab_mut(id).map(|t| &mut t.kind) {
                     c.in_tx = in_tx;
                 }
@@ -494,10 +516,17 @@ impl App {
                     Ok(r) => {
                         let pending = if in_tx { " · pending until Commit / Roll back" } else { "" };
                         a.status = format!("{n} statement(s) submitted, {} row(s) affected{pending}", r.rows);
-                        match a.tab_mut(id).map(|t| &t.kind) {
-                            Some(TabKind::Table(_)) => a.reload_table(id),
+                        let kind = a.tab_mut(id).map(|t| &t.kind);
+                        match (then, kind) {
+                            (Some(then), _) => {
+                                if let Some(g) = a.grid_by(id, gid) {
+                                    g.revert();
+                                }
+                                then(a)
+                            }
+                            (None, Some(TabKind::Table(_))) => a.reload_table(id),
                             // The console still shows that result: run its statement again, into its tab (a newer result stays as it is)
-                            Some(TabKind::Console(c)) => {
+                            (None, Some(TabKind::Console(c))) => {
                                 if let Some(t) = c.results.shown_tab().filter(|t| t.grid.id == gid) {
                                     let (at, run) = (result_tabs::RunAt { stmt: t.stmt, sql: t.sql.clone(), into: Some(t.id) }, t.ran.clone());
                                     Self::in_console(id, move |a| a.run_stmts(vec![run], vec![at], false, false))(a);

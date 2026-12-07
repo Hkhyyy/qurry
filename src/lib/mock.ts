@@ -1005,7 +1005,8 @@ const handlers: Record<string, (a: any) => unknown> = {
   diagnostics: () => "Qurry gui 0.0.0-mock · core 0.0.0-mock\nOS: macos (aarch64)\n\nData sources: 2\n  postgres: 1\n  redis: 1\n",
   // The specs read what reached the log
   log_frontend_error: (a: any) => (((window as any).__mockLogged ??= []).push(a), null),
-  install_update: () => new Promise((_, rej) => setTimeout(() => rej("Update failed: mock"), 800)),
+  download_update: () => new Promise((r) => setTimeout(r, 300)),
+  install_update: () => new Promise((_, rej) => setTimeout(() => rej("Update failed: mock"), 500)),
   update_channel: () => updateChannel,
   // Fonts that ship with macOS (the specs run as on macOS), one of them proportional
   font_families: () => [

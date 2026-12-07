@@ -5,6 +5,7 @@ import { forgetConsoleModel } from "../../lib/monaco";
 import { leaves } from "../../lib/panes";
 import type { WorkspaceInfo } from "../../components/WorkspaceBar";
 import { allTabs, settle } from "../tabs/ops";
+import { pendingItems, settlePending } from "../grid/askPending";
 import { editorApis, liveSql, setTabs, useTabsStore } from "../tabs/store";
 import { emptyLayout, Tab } from "../tabs/types";
 import { restoreWs, showLayout, wsJson } from "./layout";
@@ -40,8 +41,13 @@ export function useWorkspaces({ conns, setStatus }: { conns: ConnectionView[]; s
   const curWs = useWorkspacesStore((s) => s.curWs);
   /** Before closing the app or relaunching for an update: ask about uncommitted changes and save the open tabs */
   const readyToQuit = async () => {
-    const n = allTabs().filter((t) => t.inTx).length;
-    if (n && !(await ask(`${n} console(s) have uncommitted changes. Quit and roll them back?`, { okLabel: "Quit and Roll Back", danger: true }))) return false;
+    // Every workspace's grids with pending edits, and its open transactions, in one question; with no edits, only the transactions
+    const tabs = allTabs();
+    const inTx = tabs.filter((t) => t.inTx);
+    const edits = await settlePending(pendingItems(tabs), "quitting", { close: { rollback: inTx } });
+    if (edits === "stop") return false;
+    const n = inTx.length;
+    if (edits === "none" && n && !(await ask(`${n} console(s) have uncommitted changes. Quit and roll them back?`, { okLabel: "Quit and Roll Back", danger: true }))) return false;
     saveWs();
     return true;
   };
@@ -50,11 +56,12 @@ export function useWorkspaces({ conns, setStatus }: { conns: ConnectionView[]; s
   // ── The workspace list (name · Data Sources) is shared with the TUI: send only what changed, and pull in what the other side changed ──
   const sameWs = (a: WorkspaceInfo[], b: WorkspaceInfo[]) => JSON.stringify(a.map((w) => [w.id, w.name, w.connIds])) === JSON.stringify(b.map((w) => [w.id, w.name, w.connIds]));
   const wsTabs = (id: string) => (id === useWorkspacesStore.getState().curWs ? useTabsStore.getState().tabs : stash.get(id)?.tabs ?? []);
-  /** Apply the shared list to the UI. Close the tabs of workspaces deleted on the other side (keep them if a console has uncommitted changes — they come back on the next sync) */
+  /** Apply the shared list to the UI. Close the tabs of workspaces deleted on the other side (keep them if a console has uncommitted
+   *  changes or a grid unsaved edits — they come back on the next sync) */
   const applyShared = (list: WorkspaceInfo[]) => {
     const cur = useWorkspacesStore.getState().workspaces;
     const gone = cur.filter((w) => !list.some((x) => x.id === w.id));
-    const keep = gone.filter((w) => wsTabs(w.id).some((t) => t.inTx));
+    const keep = gone.filter((w) => wsTabs(w.id).some((t) => t.inTx) || pendingItems(wsTabs(w.id)).length > 0);
     const next = [...list.map((w) => ({ id: w.id, name: w.name, connIds: w.connIds })), ...keep];
     if (!next.length) return;
     const closing = new Map(gone.filter((x) => !keep.includes(x)).map((w) => [w.id, wsTabs(w.id)]));
@@ -69,7 +76,7 @@ export function useWorkspaces({ conns, setStatus }: { conns: ConnectionView[]; s
         api.closeSession(t.id).catch(() => {});
       }
     }
-    if (keep.length) setStatus(`Kept workspace ${keep.map((w) => `"${w.name}"`).join(", ")} — it was deleted elsewhere but has uncommitted changes`);
+    if (keep.length) setStatus(`Kept workspace ${keep.map((w) => `"${w.name}"`).join(", ")} — it was deleted elsewhere but has uncommitted changes or unsaved grid edits`);
   };
   /** At first launch: match this app's list to the shared list (the first time, pair up ones with the same name) */
   const adoptShared = async (synced: boolean) => {
@@ -154,7 +161,10 @@ export function useWorkspaces({ conns, setStatus }: { conns: ConnectionView[]; s
     if (!w || list.length < 2) return;
     const ts = id === useWorkspacesStore.getState().curWs ? useTabsStore.getState().tabs : stash.get(id)?.tabs ?? [];
     const dirty = ts.filter((t) => t.inTx).length;
-    if (!(await ask(`Delete the workspace "${w.name}"${ts.length ? ` and close its ${ts.length} tab(s)` : ""}?${dirty ? `\n\n${dirty} console(s) have uncommitted changes — they are rolled back.` : ""}`, { okLabel: "Delete", danger: true }))) return;
+    // Its grids' pending edits are asked about first, which also says the transactions roll back; that answer deletes it
+    const edits = await settlePending(pendingItems(ts), "deleting the workspace", { close: { rollback: ts.filter((t) => t.inTx) } });
+    if (edits === "stop") return;
+    if (edits === "none" && !(await ask(`Delete the workspace "${w.name}"${ts.length ? ` and close its ${ts.length} tab(s)` : ""}?${dirty ? `\n\n${dirty} console(s) have uncommitted changes — they are rolled back.` : ""}`, { okLabel: "Delete", danger: true }))) return;
     if (id === useWorkspacesStore.getState().curWs) switchWs(list.find((x) => x.id !== id)!.id, true);
     stash.delete(id);
     for (const t of ts) {

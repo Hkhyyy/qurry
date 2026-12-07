@@ -421,6 +421,10 @@ const SCOPES: { name: string; setup?: (page: Page) => Promise<void>; steps: Step
         await firstRow(page);
         const calls = await spyCalls(page);
         await page.keyboard.press(key);
+        // Edits the steps before left (the mock's Submit reloads the same result object) are asked about first (#251)
+        const discard = dialog(page).getByRole("button", { name: "Discard" });
+        await expect.poll(async () => (await calls()).includes("run_query") || (await discard.isVisible())).toBe(true);
+        if (await discard.isVisible()) await discard.click();
         await expect.poll(calls).toContain("run_query");
       }],
       ["grid.ddl", async (page, key) => {

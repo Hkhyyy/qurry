@@ -320,8 +320,8 @@ async fn edits_in_a_result_tab_not_shown_are_asked_about_before_a_run() {
     h.key("Alt+.");
     assert_eq!(tabs(&h).1.as_deref(), Some("2: orders"));
     h.key("F5");
-    assert!(matches!(h.app.popup, Some(Popup::Confirm { .. })), "the edit in tab 1 is asked about");
-    h.key("Enter");
+    assert!(matches!(h.app.popup, Some(Popup::Pending { .. })), "the edit in tab 1 is asked about");
+    h.key("d");
     h.settle().await;
     assert_eq!(console(&h).results.tabs.iter().map(|t| t.grid.pending()).sum::<usize>(), 0);
 }

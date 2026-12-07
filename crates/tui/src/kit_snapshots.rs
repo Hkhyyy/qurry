@@ -382,6 +382,10 @@ fn screens(h: &mut Harness, scenes: &mut Vec<Value>) {
     h.app.focus = crate::app::Focus::Grid;
     h.app.status = "3 row(s) retrieved in 3 ms".into();
     scenes.push(app_scene(h, "Console result: editable", "A console result from one table with its primary key edits like a table tab: ↩ edit, a add, d delete, ⌃s submit (Production asks first), ⌃z revert", 120, 22));
+    // #251: closing it with that edit asks first
+    h.app.run_action(crate::app::Action::CloseTab);
+    scenes.push(app_scene(h, "Pending changes", "Closing a tab, reloading a table, running again or quitting with unsaved grid edits asks first: s submits them, d discards them, n / Esc keeps everything; one question for every tab it concerns. A console that closes with its transaction open can only discard (a Submit would roll back with it)", 120, 22));
+    h.key("Esc");
     // A join (#102): each table's cells by its own key; the outer side where no row matched says why
     {
         use qurry_core::editable::{ColumnEdit, Editable, JoinEdit, JoinTable};

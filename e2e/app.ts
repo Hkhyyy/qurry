@@ -120,6 +120,16 @@ export async function spyRuns(page: Page) {
   return () => page.evaluate(() => (window as any).__runs as number);
 }
 
+/** From now on each result is a new object, as through IPC (the mock hands out the same ones): a grid keeps its pending edits per
+ *  result, so a run again or another statement's result must be a new one to it, as in the app */
+export async function asIpc(page: Page) {
+  await page.evaluate(() => {
+    const w = window as any;
+    const orig = w.__TAURI_INTERNALS__.invoke;
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: unknown) => (cmd === "run_query" ? structuredClone(await orig(cmd, args)) : orig(cmd, args));
+  });
+}
+
 /** Counts cancel_query calls from now on (the status bar shows a run instead of its text, so a cancel is seen reaching the backend) */
 export async function spyCancels(page: Page) {
   await page.evaluate(() => {

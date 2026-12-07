@@ -8,6 +8,7 @@ import {
   ColorPicker,
   ComboBox,
   ConfirmHost,
+  choose,
   confirm,
   ConfirmOptions,
   DetailList,
@@ -359,6 +360,55 @@ export const ConfirmTerminate: S = {
 export const ConfirmChoice: S = {
   parameters: { layout: "fullscreen" },
   render: () => <OpenConfirm title="Switch to Auto" message="This console has uncommitted changes." okLabel="Commit and Switch" cancelLabel="Stay in Manual" />,
+};
+/** Pending changes (#251, features/grid/askPending): before closing, reloading, running or quitting drops a grid's edits. Cancel ·
+ *  Discard (red) · Submit, focus on Cancel; one question for every tab it concerns */
+function OpenChoose(o: ConfirmOptions & { altLabel: string }) {
+  useEffect(() => {
+    choose(o);
+  }, []);
+  return <ConfirmHost />;
+}
+export const PendingChanges: S = {
+  parameters: { layout: "fullscreen" },
+  render: () => <OpenChoose title="Pending changes" message="1 pending change is not saved to the database. Submit or discard it before closing?" okLabel="Submit" altLabel="Discard" />,
+};
+export const PendingChangesSeveralTabs: S = {
+  parameters: { layout: "fullscreen" },
+  render: () => (
+    <OpenChoose
+      title="Pending changes"
+      message="5 pending changes are not saved to the database. Submit or discard them before quitting?"
+      detail={[{ text: "users", value: "3 pending changes" }, { text: "console [DEV] shop_app", value: "2 pending changes" }]}
+      okLabel="Submit"
+      altLabel="Discard"
+    />
+  ),
+};
+/** Quitting with a console in a transaction among them: Submit saves the others, that console's edits roll back with it (marked) */
+export const PendingChangesOneRollsBack: S = {
+  parameters: { layout: "fullscreen" },
+  render: () => (
+    <OpenChoose
+      title="Pending changes"
+      message={"4 pending changes are not saved to the database. Submit or discard them before quitting?\n\nA console has uncommitted changes: quitting rolls them back."}
+      detail={[{ text: "users", value: "3 pending changes" }, { text: "console [PROD] shop", value: "1 pending change · rolled back", tone: "warn" }]}
+      okLabel="Submit"
+      altLabel="Discard"
+    />
+  ),
+};
+/** A console in a transaction closes with it: its edits can only be discarded (a Submit would roll back with the transaction) */
+export const PendingChangesInTransaction: S = {
+  parameters: { layout: "fullscreen" },
+  render: () => (
+    <OpenConfirm
+      title="Pending changes"
+      message={"1 pending change is not saved to the database. Discard it before closing?\n\nA console has uncommitted changes: closing rolls them back."}
+      okLabel="Discard"
+      danger
+    />
+  ),
 };
 /** Run a statement with user parameters (#173, askParams): a field per name in order, the last values offered again, the first one
  *  focused; the statement below with the names marked (':notaparam' in a string, the -- :c comment and ::int casts are not asked).

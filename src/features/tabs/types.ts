@@ -60,6 +60,8 @@ interface Tab {
   params?: Record<string, string>;
   /** Pin Tab */
   pinned?: boolean;
+  /** Table / console: its grid's Value Editor panel (⇧↩) is open */
+  valuePanel?: boolean;
   /** Table / DDL tab: tree kind of the object it shows (view, routine, …) for the tab icon */
   objKind?: string;
   /** DDL tab: the object it shows (Reload fetches its DDL again) */

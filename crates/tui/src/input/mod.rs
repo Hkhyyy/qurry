@@ -30,14 +30,19 @@ use tree::tree_key;
 
 pub fn on_event(app: &mut App, ev: Event) {
     // Under the 'terminal too small' message only the quit key acts (an unseen confirm could be answered, an unseen grid scrolled),
-    // and only when nothing needs an answer first (the message says what waits for a larger window)
+    // and only when nothing needs an answer first (the message says what waits for a larger window). Unsaved edits or an open
+    // transaction: pressed twice within 2 s it discards them and quits (a dialog open still waits)
     if app.too_small {
         if let Event::Key(k) = ev
             && k.kind != KeyEventKind::Release
             && app.keys.lookup(&k) == Some(Action::Quit)
-            && app.quit_waits_for().is_none()
         {
-            app.run_action(Action::Quit);
+            match app.quit_waits_for() {
+                None => app.run_action(Action::Quit),
+                Some(_) if app.popup.is_some() || app.designer.is_some() => {}
+                Some(_) if app.quit_again.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2)) => app.discard_and_quit(),
+                Some(_) => app.quit_again = Some(std::time::Instant::now()),
+            }
         }
         return;
     }
