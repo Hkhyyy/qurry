@@ -106,22 +106,34 @@ export function useGridClipboard({
     if ((sel?.ranges.length ?? 0) > 1) return setStatusNote("Paste needs one selected range: click a cell to select just it (⌘-click adds cells to the selection)");
     if (!sharedReady()) return setStatusNote("Paste needs WebAssembly, which this WebView refused: update macOS (Safari) or webkit2gtk");
     const grid = pasteCells(await navigator.clipboard.readText());
+    // One value onto a selected range fills every cell of it (DataGrip); otherwise it goes in from the range's top-left cell, wherever
+    // the cursor ended (a drag up or left leaves it at the bottom or right)
+    const range = sel?.ranges[0];
+    if (range && grid.length === 1 && grid[0].length === 1 && (range.r1 > range.r0 || range.c1 > range.c0)) {
+      const spots: [number, number][] = [];
+      for (let d = range.r0; d <= Math.min(range.r1, rowCount - 1); d++) for (let c = range.c0; c <= Math.min(range.c1, view.length - 1); c++) spots.push([d, c]);
+      const bad = spots.find(([d, c]) => !cellOk(dataIndex(d), view[c]));
+      if (bad) return setStatusNote(cellReason(dataIndex(bad[0]), view[bad[1]]) || "Paste reaches a cell that can't be edited");
+      spots.forEach(([d, c]) => setCell(dataIndex(d), view[c], grid[0][0], true));
+      return;
+    }
+    const at = range ? { r: range.r0, c: range.c0 } : cur;
     // A join: only into cells that can be edited, and no rows added
     if (join) {
-      const spots = grid.flatMap((cells, i) => cells.map((_, j) => [cur.r + i, cur.c + j]).filter(([, c]) => c < view.length));
+      const spots = grid.flatMap((cells, i) => cells.map((_, j) => [at.r + i, at.c + j]).filter(([, c]) => c < view.length));
       const bad = spots.find(([d, c]) => d >= rowCount || !cellOk(dataIndex(d), view[c]));
       if (bad) return setStatusNote(bad[0] >= rowCount ? joinRows : cellReason(dataIndex(bad[0]), view[bad[1]]) || "Paste reaches a cell that can't be edited");
     }
     grid.forEach((cells, i) => {
-      const d = cur.r + i;
+      const d = at.r + i;
       const r = d < rowCount ? dataIndex(d) : -1;
       if (r < 0) {
         const row: NewRow = cols.map(() => undefined);
         cells.forEach((v, j) => {
-          if (cur.c + j < view.length) row[view[cur.c + j]] = v;
+          if (at.c + j < view.length) row[view[at.c + j]] = v;
         });
         setAdded((a) => [...a, row]);
-      } else cells.forEach((v, j) => cur.c + j < view.length && setCell(r, view[cur.c + j], v, true));
+      } else cells.forEach((v, j) => at.c + j < view.length && setCell(r, view[at.c + j], v, true));
     });
   };
   return { copySelection, copyInList, paste };
