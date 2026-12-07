@@ -662,27 +662,53 @@ impl Grid {
         }
     }
 
-    /// The cells a paste of `text` writes from the current cell (rows past the last one would be added)
-    pub fn paste_spots(&self, text: &str) -> Vec<(usize, usize)> {
-        let rows = extract::paste_cells(text, extract::PasteFormat::Auto);
-        let cols = self.paste_cols(&rows);
-        rows.iter().enumerate().flat_map(|(i, cells)| cols.iter().take(cells.len()).map(move |&c| (self.row + i, c))).collect()
+    /// One pasted value onto a selected range of more than one cell: that range's rows and columns, every cell of which it fills
+    /// (as the GUI and DataGrip do). None otherwise
+    fn fill_box(&self, rows: &[Vec<Option<String>>]) -> Option<(Vec<usize>, Vec<usize>)> {
+        let (r0, p0, r1, p1) = self.sel_box().filter(|(r0, p0, r1, p1)| self.marked.is_empty() && (r1 > r0 || p1 > p0))?;
+        (rows.len() == 1 && rows[0].len() == 1).then(|| ((r0..=r1.min(self.rows().saturating_sub(1))).collect(), self.cols_at(p0, p1)))
     }
 
-    /// The columns a paste of `rows` fills: from the cursor's to the right in display order, hidden ones skipped
+    /// Where a paste starts: a selected range's top-left cell (wherever the cursor ended), else the current cell (row, display column)
+    fn paste_from(&self) -> (usize, usize) {
+        self.sel_box().filter(|_| self.marked.is_empty()).map_or((self.row, self.cur_pos()), |(r0, p0, _, _)| (r0, p0))
+    }
+
+    /// The cells a paste of `text` writes (rows past the last one would be added)
+    pub fn paste_spots(&self, text: &str) -> Vec<(usize, usize)> {
+        let rows = extract::paste_cells(text, extract::PasteFormat::Auto);
+        if let Some((rs, cs)) = self.fill_box(&rows) {
+            return rs.iter().flat_map(|&r| cs.iter().map(move |&c| (r, c))).collect();
+        }
+        let cols = self.paste_cols(&rows);
+        let row = self.paste_from().0;
+        rows.iter().enumerate().flat_map(|(i, cells)| cols.iter().take(cells.len()).map(move |&c| (row + i, c))).collect()
+    }
+
+    /// The columns a paste of `rows` fills: from where it starts (paste_from) to the right in display order, hidden ones skipped
     fn paste_cols<T>(&self, rows: &[Vec<T>]) -> Vec<usize> {
-        let p = self.cur_pos();
+        let p = self.paste_from().1;
         self.cols_at(p, p + rows.iter().map(Vec::len).max().unwrap_or(0).saturating_sub(1))
     }
 
-    /// Paste: fill from the current cell (paste_cols), `text` read as TSV or CSV (extract::paste_cells, as the GUI reads it; an empty
-    /// field is NULL). Missing rows are added, overflowing columns dropped
+    /// Paste `text` read as TSV or CSV (extract::paste_cells, as the GUI reads it; an empty field is NULL): one value onto a selected
+    /// range fills every cell of it; otherwise it fills from the range's top-left cell or the current cell (paste_cols). Missing rows
+    /// are added, overflowing columns dropped
     pub fn paste(&mut self, text: &str) {
         let (row, col) = (self.row, self.col);
         let rows = extract::paste_cells(text, extract::PasteFormat::Auto);
+        if let Some((rs, cs)) = self.fill_box(&rows) {
+            for &r in &rs {
+                for &c in &cs {
+                    self.set_cell(r, c, rows[0][0].clone());
+                }
+            }
+            return;
+        }
         let cols = self.paste_cols(&rows);
+        let start = self.paste_from().0;
         for (i, cells) in rows.into_iter().enumerate() {
-            let r = row + i;
+            let r = start + i;
             while r >= self.rows() {
                 self.add_row();
             }
@@ -1302,6 +1328,26 @@ mod tests {
         g.move_by(1, 0);
         assert_eq!(g.sel_box(), None);
         assert_eq!(g.in_list(DbKind::Postgres), ("(1, 2, 3)".to_string(), 3));
+    }
+
+    /// One value pasted onto a selected range fills every cell of it, wherever the cursor ended (the GUI and DataGrip); several values
+    /// start at the range's top-left cell
+    #[test]
+    fn one_value_fills_a_selected_range() {
+        let ty = |n: &str| qurry_core::db::ColumnInfo { name: n.into(), type_name: "TEXT".into() };
+        let rows = (0..5).map(|i| vec![json!(i), json!(format!("0105555666{i}"))]).collect();
+        let mut g = Grid::new(QueryResult { columns: vec![ty("n"), ty("phone")], rows, rows_affected: 0, truncated: false, elapsed_ms: 0, has_result_set: true, in_transaction: false, warning: None, editable: None, notices: vec![], cut: vec![], paging: Default::default() });
+        // Rows 1..3 of phone, selected upwards: the cursor ends on row 1
+        g.move_by(3, 1);
+        g.extend(-2, 0);
+        assert_eq!(g.sel_box(), Some((1, 1, 3, 1)));
+        assert_eq!(g.paste_spots("01000000000"), [(1, 1), (2, 1), (3, 1)]);
+        g.paste("01000000000");
+        assert_eq!((0..5).map(|r| g.edits.get(&(r, 1)).cloned()).collect::<Vec<_>>(), [None, Some(Some("01000000000".into())), Some(Some("01000000000".into())), Some(Some("01000000000".into())), None]);
+        // Two values: from the top-left cell down
+        g.edits.clear();
+        g.paste("a\nb");
+        assert_eq!((g.edits.get(&(1, 1)).cloned(), g.edits.get(&(2, 1)).cloned(), g.edits.get(&(3, 1)).cloned()), (Some(Some("a".into())), Some(Some("b".into())), None));
     }
 
     /// One row copied (y: TSV) pastes back as its cells on a new row, its NULL as NULL and a value with quotes as it was (#160)

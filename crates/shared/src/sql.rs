@@ -561,6 +561,9 @@ fn script_cuts(text: &str, s: usize, e: usize, kind: DbKind, opts: SplitOptions)
                 let with_body = head == "WITH" && !with_main && matches!(w.as_str(), "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "MERGE");
                 if with_body {
                     with_main = true;
+                    // From here on the statement is that body: `WITH … INSERT INTO t (…)` goes on at a SELECT on the next line, as an
+                    // INSERT does
+                    head = w.clone();
                 } else if starter && first_on_line && !SQL_HEADS.contains(&head.as_str()) {
                     // Preceding lines are a title·note, not SQL: the statement starts here (the note is stripped when running)
                     head = w.clone();
@@ -770,6 +773,8 @@ mod tests {
             "select 1\nunion\nselect 2",
             "insert into t (a)\nselect a from u",
             "insert into t (a)\nwith x as (select 1) select * from x",
+            "with x as (select 1) insert into t (a)\nselect * from x",
+            "with x as (\n  insert into u (a) select 1 returning *\n) insert into t (a, b)\n  select a, 1 from x\n  on conflict (a) do update\n     set b = t.b + excluded.b",
             "update t\nset a = 1\nwhere id in (\nselect id from u\n)",
             "create view v as\nselect 1",
             "create table t as\nselect 1",

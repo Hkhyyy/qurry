@@ -803,3 +803,16 @@ test("a key with ⌃, ⌘ or ⌥ on a cell is a shortcut, not typing: ⌃` opens
   await page.keyboard.press("q");
   await expect(input).toHaveValue("q");
 });
+
+test("one value pasted onto a selected range fills every cell of it, wherever the drag ended (DataGrip)", async ({ page }) => {
+  await page.evaluate(() => (navigator.clipboard.readText = async () => "01000000000"));
+  // Dragged up: the cursor ends on the top cell, the range is user_2 … user_4
+  await work(page).getByRole("gridcell", { name: "user_4", exact: true }).click();
+  await work(page).getByRole("gridcell", { name: "user_2", exact: true }).click({ modifiers: ["Shift"] });
+  await page.keyboard.press("Meta+V");
+  await expect(work(page).locator(".tb-info").first()).toContainText("3 pending");
+  await work(page).getByRole("button", { name: /^Preview Pending Changes/ }).click();
+  await expect(dialog(page).locator(".sql-preview")).toHaveText(
+    [2, 3, 4].map((id) => `UPDATE public.users SET user_name = '01000000000' WHERE id = '${id}';`).join("\n"),
+  );
+});
