@@ -1472,8 +1472,8 @@ async fn mysql_reads_stop_at_the_limit() {
     let n = read().await - before;
     assert_eq!((r.rows.len(), r.truncated), (10, true));
     assert!(n < 5_000, "pool: InnoDB read {n} rows for 10");
-    // No LIMIT can be added (an optimizer hint acts on the statement it is in): run as it is, and not read to its end
-    for hinted in ["select /*+ MAX_EXECUTION_TIME(50000) */ * from qm_bound.t", "select * from qm_bound.t lock in share mode"] {
+    // No LIMIT is added (RAND() may give other rows in a derived table; a locking read): run as it is, and not read to its end
+    for hinted in ["select * from qm_bound.t where rand() >= 0", "select * from qm_bound.t lock in share mode"] {
         let before = read().await;
         let r = if hinted.contains("lock") { st.run_query(ID.into(), hinted.into(), Some(10), None).await } else { st.run_read_only(ID.into(), hinted.into(), 10).await }.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
