@@ -642,8 +642,9 @@ impl AppState {
         crate::redisdb::key_names(&redis_pool(self, &id).await?, &prefix, max.min(200)).await
     }
 
-    pub async fn redis_key(&self, id: String, key: String, limit: Option<usize>) -> AppResult<crate::redisdb::KeyDetail> {
-        crate::redisdb::key_detail(&redis_pool(self, &id).await?, &key, limit.unwrap_or(1000)).await
+    /// The Redis browser's read of a key (redisdb::key_detail): `whole` reads a long string all of it, not its preview
+    pub async fn redis_key(&self, id: String, key: String, limit: Option<usize>, whole: bool) -> AppResult<crate::redisdb::KeyDetail> {
+        crate::redisdb::key_detail(&redis_pool(self, &id).await?, &key, limit.unwrap_or(1000), whole).await
     }
 
     /// Terminal: one line as is, like redis-cli

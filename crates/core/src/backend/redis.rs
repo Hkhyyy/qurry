@@ -42,7 +42,7 @@ impl Backend for Redis<'_> {
     }
 
     async fn object_ddl(&self, _schema: &str, name: &str, _kind: &str) -> AppResult<String> {
-        crate::redisdb::key_ddl(self.conn, name).await
+        crate::redis_paged::key_ddl(self.conn, name).await
     }
 
     async fn completion_meta(&self) -> AppResult<Vec<CompletionTable>> {
