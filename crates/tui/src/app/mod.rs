@@ -44,6 +44,9 @@ pub use actions::{OPENER_FAILS, REPO_URL};
 pub use tables::Resize;
 pub use columns::COLUMNS;
 pub(crate) use tables::cut_note;
+pub(crate) use redis::{redis_part, REDIS_PREVIEW_READ_ONLY};
+#[cfg(test)]
+pub(crate) use redis::redis_grid;
 pub(crate) use palette::{is_search, scope_name};
 #[cfg(test)]
 pub(crate) use palette::sort_objects;
