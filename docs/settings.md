@@ -130,7 +130,9 @@ A page of rows with large JSON or text documents can be megabytes, and through a
 
 The whole value is read when you need it, by the result's primary key: the **Value Editor** (`⇧↩`) shows it, copy copies it, and an edit starts from it (a cut value is never written back). That works when the result comes from one table and includes its whole primary key, as for [editing a result](getting-started.md#gui). Without a key (a join's columns, computed columns, `GROUP BY`, a table without a primary key) a cut value stays cut and read-only: copy copies the cut text and the status bar says so. To see such a value whole, raise the limit (or set 0) and run again.
 
-**Export** and the MCP server's `query` don't use the grid: they always read whole values.
+**Export** doesn't use the grid: it always reads whole values. The MCP server's `query` has a bound of its own ([MCP](mcp.md)).
+
+PostgreSQL types Qurry has no format of its own for (arrays, `interval`, ranges, composites, extension types …) show as the server writes them, as `psql` does. The server writes them inside the query, so reading a value never sends it back to the server. A result that isn't one query (a change's `RETURNING`, several statements run as one) can't be read that way: PostgreSQL's built-in types still show as text there, and a value of a type made later (an enum array, a composite, an extension's type) shows as its type's name, `<my_type>`, with a warning in Output. Select it in a query of its own, or cast it to text.
 
 The setting is saved in `settings.json` as `"gridCutChars"`, shared with the TUI (**⌃k › Grid Long Values…**). It is read on each run and each page of rows, so a change in either app applies from the next one.
 
