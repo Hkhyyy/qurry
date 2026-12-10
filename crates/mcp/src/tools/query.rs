@@ -147,7 +147,7 @@ mod tests {
         (c.host, c.port, c.user, c.database) = (pg[0].into(), pg[1].parse().unwrap(), pg[2].into(), pg[3].into());
         c.ssm = Some(qurry_core::store::SsmConfig { enabled: true, profile: "dev".into(), region: "ap-northeast-2".into(), target: "i-0123456789abcdef0".into() });
         state.store.save(&c).unwrap();
-        let server = Server { state: Arc::new(state), allow_write: false };
+        let server = Server { state: Arc::new(state), allow_write: false, turns: Default::default() };
         let q = json!({ "data_source": "Behind SSM", "sql": "select 1 as one" });
         let starts = || std::fs::read_to_string(bin.join("starts")).unwrap().lines().count();
         assert_eq!(server.call("query", &q).await.expect("connects")["rows"][0][0], json!(1));

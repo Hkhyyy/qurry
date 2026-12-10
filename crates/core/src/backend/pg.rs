@@ -1,5 +1,6 @@
 //! PostgreSQL: pg_catalog queries, connecting (TLS rules), MCP reads in a READ ONLY transaction, batches, and the jobs (schema compare,
 //! migrations, import, undo columns). The console session is crate::session::PgSession
+use super::read_limit::{self, ReadConn};
 use super::{Backend, Snapshots, pg_text};
 use crate::audit;
 use crate::db::QueryResult;
@@ -720,43 +721,52 @@ impl Backend for PgPool {
     /// such a column): a wrap that doesn't parse ends the transaction, and the statement runs as it is in a new one
     async fn run_read_only(&self, sql: &str, limit: usize) -> AppResult<QueryResult> {
         let (mut again, mut wrap) = (true, true);
-        // One connection for every try: its statement cache is the one emptied
-        let mut conn = self.acquire().await?;
-        loop {
-            let mut tx = begin_read_only(&mut conn).await?;
-            let r = async {
-                let wrapped = if wrap { pg_text::wrap(&mut tx, sql, false).await? } else { pg_text::Wrap::No };
-                if matches!(wrapped, pg_text::Wrap::Unparsed) {
-                    return Ok(None);
+        // One connection for every try: its statement cache is the one emptied, and read_limit stops the statement by its pid
+        let mut conn = begin_read_only(self).await?;
+        let read = async {
+            loop {
+                let r = async {
+                    let wrapped = if wrap { pg_text::wrap(&mut conn, sql, false).await? } else { pg_text::Wrap::No };
+                    if matches!(wrapped, pg_text::Wrap::Unparsed) {
+                        return Ok(None);
+                    }
+                    let r = crate::db::run_on(&mut conn, wrapped.sql(sql), limit).await?;
+                    Ok(Some(wrapped.result(r)))
                 }
-                let r = crate::db::run_on(&mut tx, wrapped.sql(sql), limit).await?;
-                Ok(Some(wrapped.result(r)))
+                .await;
+                let stale = again && r.as_ref().is_err_and(pg_text::stale_app) && end_stale(&mut conn).await;
+                match r {
+                    Ok(None) => wrap = false,
+                    Err(_) if stale => again = false,
+                    Ok(Some(r)) => return Ok(r),
+                    Err(e) => return Err(e),
+                }
+                reopen_read_only(&mut conn).await?;
             }
-            .await;
-            let stale = again && r.as_ref().is_err_and(pg_text::stale_app) && end_stale(&mut tx).await;
-            let _ = tx.rollback().await;
-            match r {
-                Ok(None) => wrap = false,
-                Err(_) if stale => again = false,
-                Ok(Some(r)) => return Ok(r),
-                Err(e) => return Err(e),
-            }
-        }
+        };
+        // Every try within the one limit; end_read_only once, after the last
+        let Some(r) = read_limit::within(read).await else { return Err(read_limit::over_limit()) };
+        end_read_only(conn).await;
+        r
     }
 
     async fn export_read_only(&self, sql: &str, out: &mut Exporter) -> AppResult<()> {
         let mut again = true;
-        let mut conn = self.acquire().await?;
-        loop {
-            let mut tx = begin_read_only(&mut conn).await?;
-            let r = crate::db::export_pg_on(&mut tx, self, sql, out, true).await;
-            let stale = again && r.as_ref().is_err_and(pg_text::stale_app) && end_stale(&mut tx).await;
-            let _ = tx.rollback().await;
-            if !stale {
-                return r;
+        let mut conn = begin_read_only(self).await?;
+        let read = async {
+            loop {
+                let r = crate::db::export_pg_on(&mut conn, self, sql, out, true).await;
+                let stale = again && r.as_ref().is_err_and(pg_text::stale_app) && end_stale(&mut conn).await;
+                if !stale {
+                    return r;
+                }
+                again = false;
+                reopen_read_only(&mut conn).await?;
             }
-            again = false;
-        }
+        };
+        let Some(r) = read_limit::within(read).await else { return Err(read_limit::over_limit()) };
+        end_read_only(conn).await;
+        r
     }
 
     async fn open_session(&self) -> AppResult<Session> {
@@ -885,19 +895,39 @@ async fn run_wrapped(conn: &mut sqlx::PgConnection, pool: &PgPool, sql: &str, li
 }
 
 /// The statement cache of a read-only transaction's connection, emptied after pg_text::stale (its Close messages are taken in
-/// the failed transaction): the read runs again in a new transaction
-async fn end_stale(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> bool {
-    sqlx::Connection::clear_cached_statements(&mut **tx).await.is_ok()
+/// the failed transaction): the read runs again in a new transaction (reopen_read_only)
+async fn end_stale(conn: &mut sqlx::PgConnection) -> bool {
+    sqlx::Connection::clear_cached_statements(conn).await.is_ok()
 }
 
-/// The transaction MCP reads and MCP CSV exports run in (the caller rolls it back): READ ONLY, 60 seconds (so queries sent by others
-/// do not hold the server for long), string parsing that matches guard (even if the server or role sets standard_conforming_strings = off)
-async fn begin_read_only(conn: &mut sqlx::PgConnection) -> AppResult<sqlx::Transaction<'_, sqlx::Postgres>> {
-    let mut tx = sqlx::Connection::begin(conn).await?;
-    tx.execute("SET TRANSACTION READ ONLY").await?;
-    tx.execute("SET LOCAL statement_timeout = '60s'").await?;
-    tx.execute("SET LOCAL standard_conforming_strings = on").await?;
-    Ok(tx)
+/// The transaction MCP reads and MCP CSV exports run in: READ ONLY, 60 seconds (so queries sent by others do not hold the server
+/// for long), string parsing that matches guard (even if the server or role sets standard_conforming_strings = off). One round
+/// trip, which also tells the backend's pid: read_limit stops the statement by it
+const BEGIN_READ_ONLY: &str = "BEGIN READ ONLY; SET LOCAL statement_timeout = '60s'; SET LOCAL standard_conforming_strings = on; SELECT pg_catalog.pg_backend_pid()";
+
+/// A pooled connection with that transaction open (end_read_only rolls it back and gives the connection back)
+pub(super) async fn begin_read_only(pool: &PgPool) -> AppResult<ReadConn<sqlx::Postgres>> {
+    use sqlx::Row;
+    let mut conn = ReadConn::new(pool.acquire().await?, crate::db::Pool::Pg(pool.clone()));
+    conn.id = conn.fetch_one(sqlx::raw_sql(BEGIN_READ_ONLY)).await?.try_get::<i32, _>(0)? as i64;
+    Ok(conn)
+}
+
+/// The transaction failed (a wrap that doesn't parse, a stale cached statement): roll it back and open a new one on the same
+/// connection, so the pid read_limit holds stays right. The locks are released once, by end_read_only
+async fn reopen_read_only(conn: &mut sqlx::PgConnection) -> AppResult<()> {
+    conn.execute("ROLLBACK").await?;
+    conn.execute(BEGIN_READ_ONLY).await?;
+    Ok(())
+}
+
+/// Roll back, and release what a rollback leaves on the session: advisory locks a function took (#265; the guard refuses the
+/// pg_advisory_* calls themselves). Settings, temporary tables and LISTEN go with the rollback. One round trip; the connection
+/// goes back to the pool only when it worked
+async fn end_read_only(mut conn: ReadConn<sqlx::Postgres>) {
+    if conn.execute("ROLLBACK; SELECT pg_catalog.pg_advisory_unlock_all()").await.is_ok() {
+        conn.keep().await;
+    }
 }
 
 /// Connect to `host`:`port`: the server, or the SSH tunnel's local port (db::connect_via)
