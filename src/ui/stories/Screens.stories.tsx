@@ -1397,7 +1397,7 @@ export const RedisTerminalKeys: S = {
 };
 /** #220 #222: the Redis tab as in the window, in the editor area (its Background image host), with the reconnect toasts and the status
  *  bar its loads write to; user:1 (a hash) picked */
-function RedisScreen() {
+function RedisScreen({ pick = "user:1" }: { pick?: string }) {
   const reconnect = waitingToast(useReconnect((s) => s.toasts));
   const [status, setStatus] = useState("");
   return (
@@ -1408,7 +1408,7 @@ function RedisScreen() {
       <div style={{ flex: 1, minHeight: 0 }}>
         <ThemeEditorArea>
           <div className="work-area" style={{ height: "100%" }}>
-            <RedisBrowser target="rd" connId="rd" connName="[Redis] cache" database="db0" readOnly={false} production={false} initialKey="user:1" onSwitchDb={noop} onStatus={setStatus} />
+            <RedisBrowser target="rd" connId="rd" connName="[Redis] cache" database="db0" readOnly={false} production={false} initialKey={pick} onSwitchDb={noop} onStatus={setStatus} />
           </div>
         </ThemeEditorArea>
       </div>
@@ -1448,6 +1448,40 @@ export const RedisReconnecting = redisStory("reconnecting", RECONNECTING);
 export const RedisReconnectingLight = redisStory("reconnecting", RECONNECTING, true);
 /** …and it couldn't: the toast keeps the reason with Retry, the key list and the value say it too */
 export const RedisReconnectFailed = redisStory("reconnect failed", { __mockReconnect: { id: "rd", after: 1500, fail: "SSH connect timeout: bastion.example.com:22 didn't answer within 10s. Check the SSH server, then run it again." } });
+
+/** #269 Keys too big to read whole (window.__mockRedisBig). A long string: its beginning, read-only, with its full size, why (ⓘ) and
+ *  Load whole value; a big collection: its first 1,000 elements, read in pages, with Load more */
+const redisBig = (name: string, pick: string, light = false): S => ({
+  name: `Redis Browser — ${name} (${light ? "light" : "dark"})`,
+  globals: { theme: light ? "light" : "dark" },
+  beforeEach: () => {
+    (globalThis as any).__mockRedisBig = true;
+    return () => delete (globalThis as any).__mockRedisBig;
+  },
+  render: () => <RedisScreen pick={pick} />,
+});
+export const RedisLongString = redisBig("long string preview", "big_report");
+export const RedisLongStringLight = redisBig("long string preview", "big_report", true);
+export const RedisBigCollection = redisBig("big collection, paged", "big_visits");
+export const RedisBigCollectionLight = redisBig("big collection, paged", "big_visits", true);
+/** #269 Go to DDL of a key too big to read whole: the commands for its first 10,000 elements (500 per command), the first lines
+ *  saying so. The text as the DDL tab shows it (the mock's object_ddl) */
+const BIG_KEY_DDL = `# Only the first 10000 of 200000 fields: this recreates a part of the key.\n# Go to DDL reads at most 10000 elements and 4.0 MB of a key.\n# Copy the whole key with DUMP / RESTORE.\n${["000001 0 user:000002 37 user:000003 74", "000501 0 user:000502 37 user:000503 74", "001001 0 user:001002 37 user:001003 74"].map((x) => `HSET big_visits user:${x} …`).join("\n")}\n…`;
+const redisDdl = (light = false): S => ({
+  name: `Redis key DDL — big key, note (${light ? "light" : "dark"})`,
+  globals: { theme: light ? "light" : "dark" },
+  render: () => (
+    <div style={{ height: "100vh", display: "flex", flexDirection: "column", background: "var(--bg)" }}>
+      <TabStrip className="tabs" activeKey="d">
+        <TabItem label="big_visits [DDL]" active onClose={noop} />
+      </TabStrip>
+      <div className="tb-info" style={{ padding: "6px 10px" }}>DDL · read-only</div>
+      <SqlBlock sql={BIG_KEY_DDL} kind="redis" />
+    </div>
+  ),
+});
+export const RedisKeyDdlNote = redisDdl();
+export const RedisKeyDdlNoteLight = redisDdl(true);
 
 /** #222 The theme's Background image in a Redis tab, as in a table tab: the key list, the value grids and the terminal let it through,
  *  the selection is a tint (70%, as the grid's); the grid's header, the key list's head and foot, the key bar and the tab strip stay

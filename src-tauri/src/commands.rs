@@ -237,8 +237,8 @@ pub async fn redis_key_names(state: State<'_, AppState>, id: String, prefix: Str
 }
 
 #[tauri::command]
-pub async fn redis_key(state: State<'_, AppState>, id: String, key: String, limit: Option<usize>, call_id: Option<String>) -> AppResult<crate::redisdb::KeyDetail> {
-    cancellable(call_id, LOAD_CANCELLED, state.redis_key(id, key, limit)).await
+pub async fn redis_key(state: State<'_, AppState>, id: String, key: String, limit: Option<usize>, whole: Option<bool>, call_id: Option<String>) -> AppResult<crate::redisdb::KeyDetail> {
+    cancellable(call_id, LOAD_CANCELLED, state.redis_key(id, key, limit, whole.unwrap_or(false))).await
 }
 
 /// Terminal: one line as is, like redis-cli
