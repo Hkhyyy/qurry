@@ -95,13 +95,16 @@ pub(crate) fn cut_projection(query: &str, columns: &[ColumnInfo], cut: usize) ->
             let n = format!("c{}", i + 1);
             let (e, how) = match c.type_name.to_uppercase().as_str() {
                 "TEXT" | "VARCHAR" | "NAME" | "CITEXT" | "XML" => (format!("pg_catalog.left({n}::text, {k})"), CutAs::Text),
-                // char(n), which sqlx names CHAR (the one-byte "char" is "CHAR" in quotes, read as it is): its cast to text drops the
+                // char(n), which sqlx names CHAR (the one-byte "char" is "CHAR" in quotes, read as any other type below): its cast to text drops the
                 // padding db::pg_value shows, its output function keeps it
                 "CHAR" | "BPCHAR" => (format!("pg_catalog.left(pg_catalog.textin(pg_catalog.bpcharout({n})), {k})"), CutAs::Text),
                 "JSON" | "JSONB" => (format!("pg_catalog.left({n}::text, {k})"), CutAs::Json),
                 "BYTEA" => (format!("pg_catalog.substring({n}, 1, 65)"), CutAs::Bytes),
-                // Arrays too: db::pg_value doesn't show them as PostgreSQL's text form, which the cut would read
-                _ => (n, CutAs::Whole),
+                // What db::pg_value decodes itself, and shows in its own form (numbers, dates, their arrays)
+                _ if crate::db::decodes(&c.type_name) => (n, CutAs::Whole),
+                // Any other type (arrays, interval, ranges, composites, …) as the server prints it: format's %s is the type's
+                // output function (a cast to text is not, for inet), and says '' for NULL
+                _ => (format!("CASE WHEN {n} IS DISTINCT FROM NULL THEN pg_catalog.left(pg_catalog.format('%s', {n}), {k}) END"), CutAs::Text),
             };
             let named = match c.name.is_empty() {
                 true => e,
@@ -658,7 +661,8 @@ impl PgSession {
         if self.zone.is_none() && zone_change(sql) == (false, false) {
             self.zone = crate::db::pg_zone(&mut self.conn).await;
         }
-        run_direct_on(&mut self.conn, sql, limit, start, &mut self.zone).await
+        let tx = self.in_tx;
+        run_direct_on(&mut self.conn, sql, limit, start, &mut self.zone, tx).await
     }
 
     /// A change with its undo snapshot right before it, in one transaction (Session::run_with_snapshot)
@@ -798,7 +802,8 @@ impl PgSession {
             };
         }
         self.fetched += rows.len();
-        Ok(pg_values(&mut self.conn, &self.columns, &rows, &mut self.zone).await)
+        // The cursor's transaction, or the user's, is open
+        Ok(pg_values(&mut self.conn, &self.columns, &rows, &mut self.zone, true).await)
     }
 
     /// A read of whole values (AppState::fetch_values): under a savepoint while a transaction is open in the session (the user's, or
@@ -808,7 +813,7 @@ impl PgSession {
         if tx {
             self.conn.execute(VALUES_SAVEPOINT[0]).await?;
         }
-        let r = run_direct_on(&mut self.conn, sql, usize::MAX, Instant::now(), &mut self.zone).await;
+        let r = run_direct_on(&mut self.conn, sql, usize::MAX, Instant::now(), &mut self.zone, tx).await;
         if tx {
             end_savepoint(&mut self.conn, &VALUES_SAVEPOINT[1..], r.is_ok()).await?;
         }
@@ -816,8 +821,9 @@ impl PgSession {
     }
 }
 
-/// Run a statement on the connection (no cursor). `zone`: the session's time zone, read here when unknown (db::pg_values)
-async fn run_direct_on(conn: &mut PgConnection, sql: &str, limit: usize, start: Instant, zone: &mut Option<crate::zone::Zone>) -> AppResult<QueryResult> {
+/// Run a statement on the connection (no cursor). `zone`: the session's time zone, read here when unknown; `tx`: a transaction
+/// is open on it (db::pg_values)
+async fn run_direct_on(conn: &mut PgConnection, sql: &str, limit: usize, start: Instant, zone: &mut Option<crate::zone::Zone>, tx: bool) -> AppResult<QueryResult> {
     let mut columns = Vec::new();
     let mut rows: Vec<PgRow> = Vec::new();
     let mut affected = 0u64;
@@ -846,21 +852,21 @@ async fn run_direct_on(conn: &mut PgConnection, sql: &str, limit: usize, start: 
             }
         }
     }
-    let rows = pg_values(conn, &columns, &rows, zone).await;
+    let rows = pg_values(conn, &columns, &rows, zone, tx).await;
     Ok(query_result(columns, rows, affected, truncated, start, has_rs))
 }
 
 /// Undo snapshot inside the open transaction, under a savepoint: if it fails, the transaction carries on as it was (PostgreSQL would abort it)
 pub(crate) async fn pg_snapshot(conn: &mut PgConnection, sql: &str) -> AppResult<QueryResult> {
     conn.execute("SAVEPOINT qurry_snap").await?;
-    let mut r = run_direct_on(conn, sql, crate::audit::UNDO_MAX_ROWS + 1, Instant::now(), &mut None).await;
+    let mut r = run_direct_on(conn, sql, crate::audit::UNDO_MAX_ROWS + 1, Instant::now(), &mut None, true).await;
     // A row lock needs the UPDATE privilege: a role with only SELECT and DELETE gets the snapshot without the lock (as before rows were locked)
     if let Err(AppError::Db(sqlx::Error::Database(e))) = &r
         && e.code().as_deref() == Some("42501")
         && let Some(plain) = crate::audit::pg_unlocked(sql)
     {
         conn.execute(SNAP_SAVEPOINT[0]).await?;
-        r = run_direct_on(conn, &plain, crate::audit::UNDO_MAX_ROWS + 1, Instant::now(), &mut None).await;
+        r = run_direct_on(conn, &plain, crate::audit::UNDO_MAX_ROWS + 1, Instant::now(), &mut None, true).await;
     }
     end_savepoint(conn, &SNAP_SAVEPOINT, r.is_ok()).await?;
     r
@@ -1308,24 +1314,28 @@ mod tests {
     }
 
     /// The wrap per described type (#183): text types and JSON / XML read their first cut + 1 characters, bytea its first 65 bytes,
-    /// arrays and every other type as they are; each column named as in the query again
+    /// what db::pg_value decodes itself as it is, and any other type (arrays, interval, …) the first cut + 1 characters of the
+    /// server's text (#242), a NULL kept; each column named as in the query again
     #[test]
     fn cut_projection_per_type() {
         let c = cols(&[
             ("t", "TEXT"), ("v", "VARCHAR"), ("b", "BPCHAR"), ("j", "JSON"), ("jb", "JSONB"), ("x", "XML"), ("by", "BYTEA"),
             ("arr", "TEXT[]"), ("i", "INT4"), ("ts", "TIMESTAMPTZ"), ("u", "UUID"), ("ci", "citext"), ("c", "CHAR"), ("q", "\"CHAR\""),
+            ("da", "DATE[]"), ("iv", "INTERVAL"), ("vec", "vector"),
         ]);
         let (sql, how) = cut_projection("select * from t -- tail", &c, 64).unwrap();
         assert_eq!(
             sql,
             "SELECT pg_catalog.left(c1::text, 65) AS t, pg_catalog.left(c2::text, 65) AS v, \
              pg_catalog.left(pg_catalog.textin(pg_catalog.bpcharout(c3)), 65) AS b, pg_catalog.left(c4::text, 65) AS j, \
-             pg_catalog.left(c5::text, 65) AS jb, pg_catalog.left(c6::text, 65) AS x, pg_catalog.substring(c7, 1, 65) AS \"by\", c8 AS arr, \
-             c9 AS i, c10 AS ts, c11 AS u, pg_catalog.left(c12::text, 65) AS ci, pg_catalog.left(pg_catalog.textin(pg_catalog.bpcharout(c13)), 65) AS c, \
-             c14 AS q FROM (\nselect * from t -- tail\n) AS qurry_page(c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14)"
+             pg_catalog.left(c5::text, 65) AS jb, pg_catalog.left(c6::text, 65) AS x, pg_catalog.substring(c7, 1, 65) AS \"by\", \
+             CASE WHEN c8 IS DISTINCT FROM NULL THEN pg_catalog.left(pg_catalog.format('%s', c8), 65) END AS arr, c9 AS i, c10 AS ts, c11 AS u, pg_catalog.left(c12::text, 65) AS ci, pg_catalog.left(pg_catalog.textin(pg_catalog.bpcharout(c13)), 65) AS c, \
+             CASE WHEN c14 IS DISTINCT FROM NULL THEN pg_catalog.left(pg_catalog.format('%s', c14), 65) END AS q, c15 AS da, \
+             CASE WHEN c16 IS DISTINCT FROM NULL THEN pg_catalog.left(pg_catalog.format('%s', c16), 65) END AS iv, c17 AS vec \
+             FROM (\nselect * from t -- tail\n) AS qurry_page(c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15, c16, c17)"
         );
         use CutAs::*;
-        assert_eq!(how, [Text, Text, Text, Json, Json, Text, Bytes, Whole, Whole, Whole, Whole, Text, Text, Whole]);
+        assert_eq!(how, [Text, Text, Text, Json, Json, Text, Bytes, Text, Whole, Whole, Whole, Text, Text, Text, Whole, Text, Whole]);
         // Nothing to cut: no wrap. Cut 0: nothing built
         assert_eq!(cut_projection("select 1", &cols(&[("i", "INT4"), ("u", "UUID")]), 64), None);
         assert_eq!(cut_projection("select * from t", &c, 0), None);
@@ -1556,7 +1566,7 @@ mod tests {
         }
     }
 
-    /// Cut at 64: the long text / JSON / XML cells come back cut to 64 characters and flagged; every other cell, every type, and the
+    /// Cut at 64: the long text / JSON / XML / array cells come back cut to 64 characters and flagged; every other cell, every type, and the
     /// columns, origins and editability are what the cursor reads without the cut. QURRY_TEST_PG=… cargo test -p qurry-core pg_cut_ -- --ignored
     #[tokio::test]
     #[ignore]
@@ -1577,8 +1587,8 @@ mod tests {
         assert_eq!((o64, &e64), (o0, &e0));
         assert!(matches!(e64, Some(crate::editable::Editable::Table(_))), "{e64:?}");
         assert!(whole.cut.is_empty());
-        // Row 2: t, v, j, jb, x (bytea shows its 64 bytes and … either way; arrays are read whole)
-        assert_eq!(cut.cut, [[1, 1], [1, 2], [1, 4], [1, 5], [1, 6]]);
+        // Row 2: t, v, j, jb, x and the two arrays, cut in the server's text (bytea shows its 64 bytes and … either way)
+        assert_eq!(cut.cut, [[1, 1], [1, 2], [1, 4], [1, 5], [1, 6], [1, 8], [1, 16]]);
         for (r, row) in whole.rows.iter().enumerate() {
             for (c, v) in row.iter().enumerate() {
                 if cut.cut.contains(&[r, c]) {

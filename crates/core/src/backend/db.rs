@@ -1,7 +1,7 @@
 //! The connection pool of every kind (`Pool`: PostgreSQL, MySQL, Redis, driver plugins) and connecting it, the result types they
 //! share (`QueryResult`, `ColumnInfo`), the TLS and local-host rules, and PostgreSQL's own query running and value decoding.
 //! MySQL and Redis keep theirs in `mysql_db.rs` and `redisdb.rs`
-use crate::backend::{Backend, dispatch};
+use crate::backend::{Backend, dispatch, pg_text};
 use crate::error::AppResult;
 use crate::store::{ConnectionConfig, DbKind};
 use futures::TryStreamExt;
@@ -360,7 +360,7 @@ impl Pool {
 /// Run one statement on an already acquired connection (transaction). With 0 rows the columns come from describe
 /// `pool`: where to read the session's time zone for timestamptz when the result is cut off at `limit` (a connection of the same
 /// pool has the same zone, and reading it on `conn` would first wait for the rest of the result); None reads it on `conn` (a
-/// transaction that ends right after reads the rest anyway)
+/// transaction that ends right after reads the rest anyway), and a transaction is open on `conn` (pg_values)
 pub(crate) async fn run_pg_on(conn: &mut sqlx::PgConnection, sql: &str, limit: usize, pool: Option<&PgPool>) -> AppResult<QueryResult> {
     let start = Instant::now();
     let mut columns = Vec::new();
@@ -395,7 +395,7 @@ pub(crate) async fn run_pg_on(conn: &mut sqlx::PgConnection, sql: &str, limit: u
     if let Some(p) = pool.filter(|_| truncated && columns.iter().any(|c| zoned(&c.type_name))) {
         zone = pool_zone(p).await;
     }
-    let rows = pg_values(conn, &columns, &rows, &mut zone).await;
+    let rows = pg_values(conn, &columns, &rows, &mut zone, pool.is_none()).await;
     // With 0 rows the column info is unknown, so fill it in with describe.
     if !has_result_set
         && let Ok(desc) = conn.describe(sql).await
@@ -425,7 +425,7 @@ pub(crate) async fn run_pg_on(conn: &mut sqlx::PgConnection, sql: &str, limit: u
     })
 }
 
-/// Run a SELECT on an already acquired connection (transaction) into a QueryResult (for Full-text Search)
+/// Run a SELECT on an already acquired connection, in its open transaction, into a QueryResult (for Full-text Search)
 pub async fn run_on(conn: &mut sqlx::PgConnection, sql: &str, limit: usize) -> AppResult<QueryResult> {
     let start = Instant::now();
     let mut columns = Vec::new();
@@ -444,14 +444,16 @@ pub async fn run_on(conn: &mut sqlx::PgConnection, sql: &str, limit: usize) -> A
             rows.push(row);
         }
     }
-    let rows = pg_values(conn, &columns, &rows, &mut None).await;
+    let rows = pg_values(conn, &columns, &rows, &mut None, true).await;
     Ok(QueryResult { columns, rows, rows_affected: 0, truncated, elapsed_ms: start.elapsed().as_millis() as u64, has_result_set: true, in_transaction: false, warning: None, editable: None, notices: vec![], cut: vec![], paging: Default::default() })
 }
 
 /// Export on an already acquired connection of `pool` (possibly a read-only transaction). The time zone for timestamptz is read
-/// on another connection of the pool (same after_connect settings), when the first row has such a column: `conn` is busy streaming
+/// on another connection of the pool (same after_connect settings), when the first row has such a column: `conn` is busy streaming.
+/// So are the values read as the server's text (pg_text), EXPORT_ROWS rows at a time; one that can't be read so stops the export
 pub async fn export_pg_on(conn: &mut sqlx::PgConnection, pool: &PgPool, sql: &str, out: &mut crate::transfer::Exporter) -> AppResult<()> {
     let mut zone = Zone::UTC;
+    let mut batch: Vec<PgRow> = Vec::new();
     let mut stream = sqlx::query(sql).persistent(false).fetch(&mut *conn);
     while let Some(row) = stream.try_next().await? {
         if !out.has_header() {
@@ -461,10 +463,14 @@ pub async fn export_pg_on(conn: &mut sqlx::PgConnection, pool: &PgPool, sql: &st
                 zone = pool_zone(pool).await.unwrap_or(Zone::UTC);
             }
         }
-        let vals: Vec<Value> = (0..row.len()).map(|i| export_value(&row, i, &zone)).collect();
-        out.row(&vals).await?;
+        batch.push(row);
+        if batch.len() == EXPORT_ROWS {
+            export_rows(pool, &batch, &zone, out).await?;
+            batch.clear();
+        }
     }
     drop(stream);
+    export_rows(pool, &batch, &zone, out).await?;
     if !out.has_header()
         && let Ok(desc) = (&mut *conn).describe(sql).await
     {
@@ -474,10 +480,25 @@ pub async fn export_pg_on(conn: &mut sqlx::PgConnection, pool: &PgPool, sql: &st
     Ok(())
 }
 
+/// Rows an export decodes at a time (export_rows)
+const EXPORT_ROWS: usize = 500;
+
+/// Write the rows to the export, the values pg_value has no decoder for read as text on a connection of `pool`
+async fn export_rows(pool: &PgPool, rows: &[PgRow], zone: &Zone, out: &mut crate::transfer::Exporter) -> AppResult<()> {
+    let (mut vals, asks) = pg_text::decode(rows, |r, i| export_value(r, i, zone));
+    if !asks.is_empty() {
+        pg_text::fill(&mut *pool.acquire().await?, &mut vals, &asks, false).await?;
+    }
+    for v in &vals {
+        out.row(v).await?;
+    }
+    Ok(())
+}
+
 /// A value as an export writes it: pg_value, but a bytea whole (the grid shows its first 64 bytes), so SQL INSERT writes it back
-fn export_value(row: &PgRow, i: usize, zone: &Zone) -> Value {
+fn export_value(row: &PgRow, i: usize, zone: &Zone) -> Option<Value> {
     if row.columns()[i].type_info().name() == "BYTEA" {
-        return row.try_get::<Option<Vec<u8>>, _>(i).ok().flatten().map_or(Value::Null, |b| Value::from(hex_value(&b)));
+        return Some(row.try_get::<Option<Vec<u8>>, _>(i).ok().flatten().map_or(Value::Null, |b| Value::from(hex_value(&b))));
     }
     pg_value(row, i, zone)
 }
@@ -541,26 +562,53 @@ async fn pool_zone(pool: &PgPool) -> Option<Zone> {
 }
 
 /// Rows read on `conn` → values. The session's time zone is read (once, into `zone`) only when a column is timestamptz, after
-/// the rows: the connection is free then
-pub(crate) async fn pg_values(conn: &mut sqlx::PgConnection, columns: &[ColumnInfo], rows: &[PgRow], zone: &mut Option<Zone>) -> Vec<Vec<Value>> {
+/// the rows: the connection is free then. So are the values pg_value has no decoder for, as the server's text (pg_text), in one
+/// more statement; `tx`: a transaction is open on `conn`, which that statement must not abort. One that fails leaves what
+/// `fallback` shows
+pub(crate) async fn pg_values(conn: &mut sqlx::PgConnection, columns: &[ColumnInfo], rows: &[PgRow], zone: &mut Option<Zone>, tx: bool) -> Vec<Vec<Value>> {
     if zone.is_none() && !rows.is_empty() && columns.iter().any(|c| zoned(&c.type_name)) {
         *zone = pg_zone(conn).await;
     }
     let z = zone.as_ref().unwrap_or(&Zone::UTC);
-    rows.iter().map(|r| (0..r.len()).map(|i| pg_value(r, i, z)).collect()).collect()
+    let (mut out, asks) = pg_text::decode(rows, |r, i| pg_value(r, i, z));
+    if let Err(e) = pg_text::fill(conn, &mut out, &asks, tx).await {
+        crate::log!("[qurry] PostgreSQL values couldn't be read as text: {e}");
+    }
+    out
 }
 
-pub(crate) fn pg_value(row: &PgRow, i: usize, zone: &Zone) -> Value {
+/// Whether pg_value decodes a column of this type (as sqlx names it) itself. Any other type is read as the server's text
+/// (pg_text; session::cut_projection has the server write it)
+pub(crate) fn decodes(ty: &str) -> bool {
+    const HERE: [&str; 26] = [
+        "BOOL", "INT2", "INT4", "INT8", "OID", "FLOAT4", "FLOAT8", "NUMERIC", "UUID", "JSON", "JSONB", "TIMESTAMP", "TIMESTAMPTZ", "DATE", "TIMESTAMP[]",
+        "TIMESTAMPTZ[]", "DATE[]", "TIME", "BYTEA", "TEXT", "VARCHAR", "BPCHAR", "NAME", "CHAR", "CITEXT", "XML",
+    ];
+    HERE.contains(&ty) || matches!(ty.to_lowercase().as_str(), "vector" | "halfvec" | "sparsevec")
+}
+
+/// A float as PostgreSQL prints it: NaN, Infinity and -Infinity as those words (JSON has no number for them)
+fn float_value(f: f64) -> Value {
+    match f {
+        f if f.is_nan() => Value::from("NaN"),
+        f if f.is_infinite() => Value::from(if f > 0.0 { "Infinity" } else { "-Infinity" }),
+        f => Value::from(f),
+    }
+}
+
+/// The value of column `i`, decoded here. None: a type with no decoder here (`decodes`), or bytes its decoder couldn't read
+/// (a date past the years shown): the server's text is asked for (pg_text)
+pub(crate) fn pg_value(row: &PgRow, i: usize, zone: &Zone) -> Option<Value> {
     let raw = match row.try_get_raw(i) {
         Ok(r) => r,
-        Err(_) => return Value::Null,
+        Err(_) => return Some(Value::Null),
     };
     if raw.is_null() {
-        return Value::Null;
+        return Some(Value::Null);
     }
     let ty = raw.type_info().name().to_string();
     if matches!(raw.format(), sqlx::postgres::PgValueFormat::Text) {
-        return text_value(&ty, raw.as_str().unwrap_or_default());
+        return Some(text_value(&ty, raw.as_str().unwrap_or_default()));
     }
     macro_rules! get {
         ($t:ty) => {
@@ -573,8 +621,9 @@ pub(crate) fn pg_value(row: &PgRow, i: usize, zone: &Zone) -> Value {
         "INT4" => get!(i32).map(Value::from),
         "INT8" => get!(i64).map(int_value),
         "OID" => get!(sqlx::postgres::types::Oid).map(|o| Value::from(o.0)),
-        "FLOAT4" => get!(f32).map(|f| Value::from(f as f64)),
-        "FLOAT8" => get!(f64).map(Value::from),
+        // By its shortest digits, as the server prints it: widened as it is, 0.1 would read 0.10000000149011612
+        "FLOAT4" => get!(f32).map(|f| float_value(f.to_string().parse().unwrap_or(f as f64))),
+        "FLOAT8" => get!(f64).map(float_value),
         "NUMERIC" => raw
             .as_bytes()
             .ok()
@@ -597,15 +646,12 @@ pub(crate) fn pg_value(row: &PgRow, i: usize, zone: &Zone) -> Value {
         }
         _ => None,
     };
-    v.unwrap_or_else(|| {
-        let bytes = raw.as_bytes().ok();
-        bytes.and_then(|b| decode_pgvector(&ty, b)).map(Value::from).unwrap_or_else(|| fallback(bytes, &ty))
-    })
+    v.or_else(|| raw.as_bytes().ok().and_then(|b| decode_pgvector(&ty, b)).map(Value::from))
 }
 
 /// PostgreSQL timestamp / timestamptz / date (binary) → text. Decoded here, not with sqlx's date types, which panicked on
 /// infinity (i64::MAX / i64::MIN microseconds, i32::MAX / i32::MIN days) and past their range. Shows infinity / -infinity
-/// as psql does; None outside the years shown (crate::timefmt). timestamptz shows in the session's time zone (`zone`) with its offset, as psql
+/// as psql does; None outside the years shown (crate::timefmt: the server's text is asked for, pg_text). timestamptz shows in the session's time zone (`zone`) with its offset, as psql
 fn pg_datetime(ty: &str, b: &[u8], zone: &Zone) -> Option<String> {
     use time::{Date, Duration, Month, Time};
     let epoch = Date::from_calendar_date(2000, Month::January, 1).ok()?;
@@ -765,8 +811,8 @@ fn decode_pg_numeric(b: &[u8]) -> Option<String> {
     Some(out)
 }
 
-/// Unknown types: shown as is if UTF-8 bytes, otherwise only the type name.
-fn fallback(bytes: Option<&[u8]>, ty: &str) -> Value {
+/// A value neither decoded here nor read as the server's text (pg_text): shown as is if UTF-8 bytes, otherwise only the type name.
+pub(crate) fn fallback(bytes: Option<&[u8]>, ty: &str) -> Value {
     match bytes.and_then(|b| std::str::from_utf8(b).ok()) {
         Some(s) if !s.chars().any(|c| c.is_control() && c != '\n' && c != '\t') => {
             Value::from(s.to_string())
@@ -1108,7 +1154,8 @@ mod tests {
     }
 
     /// Dates and times as they have always been shown (#199), the same in the grid, MCP's read-only path and CSV export: fractions,
-    /// BC years, years past 9999, the session's zone (Seoul's local mean time before 1908), values past what can be shown, time
+    /// BC years, years past 9999, the session's zone (Seoul's local mean time before 1908), values past the years decoded here
+    /// (the server's text, #242), time
     #[tokio::test]
     #[ignore]
     async fn pg_date_time_text_pinned() {
@@ -1144,8 +1191,8 @@ mod tests {
         "1900-01-01 08:27:52 +08:27:52",
         "-4712-11-24",
         "-0043-03-15 20:27:52 +08:27:52",
-        "<TIMESTAMP>",
-        "<DATE>",
+        "294276-12-31 23:59:59.999999",
+        "5874897-12-31",
         "13:14:15",
         "13:14:15.500",
         "00:00:00.000001",

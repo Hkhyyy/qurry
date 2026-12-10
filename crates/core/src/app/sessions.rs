@@ -601,6 +601,187 @@ mod tests {
         page_budget_and_whole_values(crate::store::DbKind::Mysql).await;
     }
 
+    /// PostgreSQL values with no decoder in db::pg_value read as the server prints them (#242): arrays (a NULL and quoted elements,
+    /// empty, two dimensions, lower bounds, of numbers, texts, uuids, byteas, enums and composites), interval, ranges, composite,
+    /// enum, a domain over an array, tsvector, bit, money, network and geometric types, timetz, and NaN / ±Infinity of float4,
+    /// float8 and numeric. Against the text the simple protocol gives (what psql shows): a console result and a table tab
+    /// (cut and whole), a RETURNING, the pool, MCP's query. A long one is cut and read whole on demand; a grid edit's UPDATE is
+    /// taken; an SQL INSERT export runs back into an equal table, and CSV, JSON and Excel exports write the text. An anonymous
+    /// record, a record[] and pg_stats' anyarray too; a value the server can't take back leaves the open transaction as it was.
+    /// QURRY_TEST_PG=… cargo test -p qurry-core pg_text_values -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn pg_text_values() {
+        use crate::transfer::{Dest, ExportSpec, Format};
+        use sqlx::Row;
+        let Some(crate::testenv::Server { cfg, password }) = crate::testenv::pg() else { return };
+        let opts = sqlx::postgres::PgConnectOptions::new().host(&cfg.host).port(cfg.port).username(&cfg.user).database(&cfg.database);
+        let raw = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect_with(match &password {
+            Some(p) => opts.password(p),
+            None => opts,
+        });
+        let raw = raw.await.unwrap();
+        // What psql shows: every value in the text format
+        let shown = |sql: &'static str| {
+            let raw = raw.clone();
+            async move {
+                let rows = sqlx::raw_sql(sql).fetch_all(&raw).await.unwrap();
+                rows.iter().map(|r| (0..r.len()).map(|i| r.try_get_raw(i).unwrap().as_str().ok().map(String::from)).collect()).collect::<Vec<Vec<Option<String>>>>()
+            }
+        };
+        let text = |r: &QueryResult| -> Vec<Vec<Option<String>>> {
+            let cell = |v: &Value| match v {
+                Value::Null => None,
+                Value::String(s) => Some(s.clone()),
+                v => Some(v.to_string()),
+            };
+            r.rows.iter().map(|row| row.iter().map(cell).collect()).collect()
+        };
+        sqlx::raw_sql(
+            r#"drop table if exists qurry_pt, qurry_pt_back;
+            drop domain if exists qurry_pt_tags;
+            drop type if exists qurry_pt_mood, qurry_pt_pair;
+            create type qurry_pt_mood as enum ('sad', 'ok');
+            create type qurry_pt_pair as (a int, b text);
+            create domain qurry_pt_tags as text[];
+            create table qurry_pt (
+                id int primary key, ia int[], ta text[], na numeric[], md int[], ea int[], lb int[], ua uuid[], ba bytea[], boa bool[], fa float8[],
+                iv interval, iva interval[], f4 real, f8 double precision, nu numeric, r int4range, tsr tsrange, comp qurry_pt_pair,
+                compa qurry_pt_pair[], mood qurry_pt_mood, moods qurry_pt_mood[], tags qurry_pt_tags, tsv tsvector, tq tsquery, b bit(4),
+                vb varbit, m money, ip inet, net cidr, mac macaddr, x xml, pt point, bx box, pth path, poly polygon, cir circle, ln line,
+                ls lseg, ttz timetz, jp jsonpath, rc regclass, lsn pg_lsn, long int[]
+            );
+            insert into qurry_pt values (
+                1, '{1,2,3}', array['a b', null, 'q"x', '', 'NULL', 'c,d', 'back\slash', 'plain'], '{1.50,NaN,-0.001}', '{{1,2},{3,4}}', '{}', '[2:3]={7,8}',
+                '{6f1e0f7e-2f0b-4d6e-9d0a-0e5d3f1c2b3a}', array['\x00ff'::bytea, null], '{t,f,NULL}', '{0.5,NaN,-Infinity}',
+                '1 day 02:00:00', '{"1 year 2 mons","-00:00:01.5"}', 'NaN', 'NaN', 'NaN', '[1,5)', '[2024-01-02 03:04:05,)', '(1,"a b")',
+                array['(1,"a b")'::qurry_pt_pair, null, '(,)'], 'ok', '{sad,ok}', '{"x y",z}', 'a fat cat', 'fat & cat', B'1010',
+                B'101', 12.5, '10.1.2.3', '10.0.0.0/8', '08:00:2b:01:02:03', '<a>1</a>', '(1,2)', '((0,0),(1,1))', '[(0,0),(1,1)]', '((0,0),(1,0),(1,1))',
+                '<(0,0),2>', '{1,-1,0}', '[(0,0),(1,1)]', '01:02:03+09', '$.a[*]', 'pg_class', '16/B374D848', array(select generate_series(1, 400))
+            );
+            insert into qurry_pt (id) values (2);
+            insert into qurry_pt (id, f4, f8, ia) values (3, 'Infinity', '-Infinity', '{NULL}'), (4, '-Infinity', 0.25, '{{{1},{2}}}');
+            create index qurry_pt_expr on qurry_pt ((id + 1));
+            analyze qurry_pt"#,
+        )
+        .execute(&raw)
+        .await
+        .unwrap();
+        let all = "select * from qurry_pt order by id";
+        let want = shown(all).await;
+        // The oracle says what the issue expects
+        let col = |name: &str| ["id", "ia", "ta", "na", "md", "ea", "lb"].iter().position(|c| *c == name).unwrap();
+        assert_eq!(want[0][col("ia")].as_deref(), Some("{1,2,3}"));
+        assert_eq!(want[0][col("ta")].as_deref(), Some(r#"{"a b",NULL,"q\"x","","NULL","c,d","back\\slash",plain}"#));
+        assert_eq!((want[0][col("md")].as_deref(), want[0][col("ea")].as_deref(), want[0][col("lb")].as_deref()), (Some("{{1,2},{3,4}}"), Some("{}"), Some("[2:3]={7,8}")));
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = crate::open_state(Some(dir.path().to_path_buf())).unwrap();
+        st.save_connection(ConnectionConfig { id: "d".into(), name: "dev".into(), ..cfg }, password, None).await.unwrap();
+        st.cut_grids = true;
+        // A console result and a table tab (the same read): cut at 4096 the server writes the text, uncut it is asked for after the rows
+        for (cut, tab) in [(4096, "cut"), (0, "whole")] {
+            st.store.set_grid_cut_chars(cut).unwrap();
+            let r = st.run_query("d".into(), all.into(), None, Some(tab.into())).await.unwrap();
+            assert_eq!(text(&r), want, "{tab}");
+            assert!(r.cut.is_empty(), "{tab}");
+            let names: Vec<&str> = r.columns.iter().map(|c| c.type_name.as_str()).collect();
+            assert_eq!(names[1..3], ["INT4[]", "TEXT[]"], "the column types are the statement's");
+            // NaN and ±Infinity are those words, never NULL; a finite float stays a number, float4 as the server rounds it
+            let at = |name: &str| r.columns.iter().position(|c| c.name == name).unwrap();
+            assert_eq!((&r.rows[0][at("f4")], &r.rows[0][at("f8")], &r.rows[0][at("nu")]), (&Value::from("NaN"), &Value::from("NaN"), &Value::from("NaN")), "{tab}");
+            assert_eq!((&r.rows[2][at("f4")], &r.rows[2][at("f8")]), (&Value::from("Infinity"), &Value::from("-Infinity")), "{tab}");
+            assert_eq!((&r.rows[3][at("f4")], &r.rows[3][at("f8")]), (&Value::from("-Infinity"), &Value::from(0.25)), "{tab}");
+            // A change's RETURNING (no cursor)
+            let back = st.run_query("d".into(), "update qurry_pt set id = id where id = 1 returning *".into(), None, Some(tab.into())).await.unwrap();
+            assert_eq!(text(&back), want[..1], "{tab}: RETURNING");
+            st.close_session(tab.into()).await.unwrap();
+        }
+        // The pool and MCP's query (a read-only transaction)
+        assert_eq!(text(&st.run_query("d".into(), all.into(), None, None).await.unwrap()), want, "pool");
+        let mcp = st.run_read_only("d".into(), all.into(), 500).await.unwrap();
+        assert_eq!(text(&mcp), want, "MCP");
+        assert!(serde_json::from_str::<Value>(&serde_json::to_string(&mcp.rows).unwrap()).is_ok());
+
+        // An anonymous record, a record[] and an anyarray, which the server takes back only by their parts
+        let odd = "select row(1, 'a b', null::int, 'lit'), array[row(1, 'x'), null, row(2, null)], histogram_bounds, row(array[row(1, 2)], '{}'::int[]) \
+                   from pg_stats where tablename = 'qurry_pt' and attname = 'id'";
+        let want_odd = shown(odd).await;
+        assert_eq!(want_odd[0][2].as_deref(), Some("{1,2,3,4}"));
+        for (cut, tab) in [(4096, Some("cut")), (0, Some("whole")), (0, None)] {
+            st.store.set_grid_cut_chars(cut).unwrap();
+            assert_eq!(text(&st.run_query("d".into(), odd.into(), None, tab.map(String::from)).await.unwrap()), want_odd, "{tab:?}");
+        }
+        assert_eq!(text(&st.run_read_only("d".into(), odd.into(), 500).await.unwrap()), want_odd, "MCP");
+        // PostgreSQL 14: multiranges, numeric's infinities
+        if sqlx::query_scalar::<_, i32>("select current_setting('server_version_num')::int").fetch_one(&raw).await.unwrap() >= 140000 {
+            let newer = "select '{[1,3),[5,8)}'::int4multirange, array['{[1,3)}'::int4multirange], 'Infinity'::numeric, '-Infinity'::numeric, '{Infinity,NaN}'::numeric[]";
+            assert_eq!(shown(newer).await[0][0].as_deref(), Some("{[1,3),[5,8)}"));
+            assert_eq!(text(&st.run_query("d".into(), newer.into(), None, Some("cut".into())).await.unwrap()), shown(newer).await, "cut");
+            assert_eq!(text(&st.run_query("d".into(), newer.into(), None, None).await.unwrap()), shown(newer).await, "pool");
+        }
+        let rounded = st.run_query("d".into(), "select 0.1::real, 1e20::real, 'NaN'::real, array[3.14::real]".into(), None, None).await.unwrap();
+        assert_eq!(rounded.rows[0], [Value::from(0.1), Value::from(1e20), Value::from("NaN"), Value::from("{3.14}")]);
+        for t in ["cut", "whole"] {
+            st.close_session(t.into()).await.unwrap();
+        }
+
+        // Cut at 16: the long values are flagged and read whole on demand, the short ones are whole
+        st.store.set_grid_cut_chars(16).unwrap();
+        let r = st.run_query("d".into(), "select id, ia, long, ta, iv from qurry_pt order by id".into(), None, Some("c".into())).await.unwrap();
+        assert_eq!(r.cut, [[0, 2], [0, 3]]);
+        assert_eq!(r.rows[0], [Value::from(1), Value::from("{1,2,3}"), Value::from("{1,2,3,4,5,6,7,8"), Value::from(r#"{"a b",NULL,"q\""#), Value::from("1 day 02:00:00")]);
+        assert_eq!(r.rows[1][1..], [Value::Null, Value::Null, Value::Null, Value::Null]);
+        let whole = st.fetch_values("d".into(), "c".into(), values_req("qurry_pt", &["id"], &["long", "ta"], vec![vec![Some("1")]])).await.unwrap();
+        let (long, ta) = (r.columns.len() + 38, 2);
+        assert_eq!(whole, [Some(vec![Value::from(want[0][long].clone().unwrap()), Value::from(want[0][ta].clone().unwrap())])]);
+
+        // A grid edit writes the text back as a literal (result_edit): the server takes it for each type
+        let lit = |v: &str| crate::sql::literal(crate::store::DbKind::Postgres, Some(v));
+        let names: Vec<String> = sqlx::query_scalar("select attname::text from pg_attribute where attrelid = 'qurry_pt'::regclass and attnum > 1 order by attnum").fetch_all(&raw).await.unwrap();
+        let sets: Vec<String> = names.iter().zip(&want[0][1..]).map(|(n, v)| format!("{n} = {}", lit(v.as_deref().unwrap()))).collect();
+        let update = format!("UPDATE public.qurry_pt SET {} WHERE id = 2", sets.join(", "));
+        assert_eq!(st.submit_edits("d".into(), Some("c".into()), vec![update]).await.unwrap().rows, 1);
+        let edited = shown("select * from qurry_pt where id = 2").await;
+        assert_eq!(edited[0][1..], want[0][1..]);
+        st.close_session("c".into()).await.unwrap();
+
+        // SQL INSERT export, run back: the same rows. CSV, JSON and Excel write the text
+        let rows_text = "select t::text from qurry_pt t order by id";
+        let before = shown(rows_text).await;
+        let file = |name: &str| dir.path().join(name);
+        let export = |f: Format, name: &'static str, to: Option<(String, String)>| st.export("d".into(), all.into(), ExportSpec::new(f, Dest::File(file(name)), to), name.into());
+        assert_eq!(export(Format::Sql, "pt.sql", Some(("public".into(), "qurry_pt_back".into()))).await.unwrap().rows, 4);
+        sqlx::raw_sql("create table qurry_pt_back (like qurry_pt)").execute(&raw).await.unwrap();
+        sqlx::raw_sql(&std::fs::read_to_string(file("pt.sql")).unwrap()).execute(&raw).await.unwrap();
+        let back: Vec<Vec<Option<String>>> = sqlx::raw_sql("select t::text from qurry_pt_back t order by id").fetch_all(&raw).await.unwrap().iter().map(|r| vec![r.try_get_raw(0).unwrap().as_str().ok().map(String::from)]).collect();
+        assert_eq!(back, before);
+        export(Format::Csv, "pt.csv", None).await.unwrap();
+        let csv = std::fs::read_to_string(file("pt.csv")).unwrap();
+        assert!(csv.contains(r#""{1,2,3}","{""a b"",NULL,"#) && csv.contains(",1 day 02:00:00,") && csv.contains(",NaN,NaN,NaN,") && !csv.contains("<INT"), "{csv}");
+        export(Format::Json, "pt.json", None).await.unwrap();
+        let json: Value = serde_json::from_str(&std::fs::read_to_string(file("pt.json")).unwrap()).unwrap();
+        assert_eq!((&json[0]["ia"], &json[0]["iv"], &json[0]["f4"], &json[2]["f8"], &json[3]["iv"]), (&Value::from("{1,2,3}"), &Value::from("1 day 02:00:00"), &Value::from("NaN"), &Value::from("-Infinity"), &Value::Null));
+        export(Format::Xlsx, "pt.xlsx", None).await.unwrap();
+        let (_, _, mut sheet) = crate::transfer::read_file(&file("pt.xlsx")).unwrap();
+        let first = sheet.next().unwrap().unwrap().0;
+        assert_eq!(first[1..3], want[0][1..3]);
+
+        // A value the server can't take back (a pg_index row: its pg_node_tree refuses input) stays a placeholder, the other
+        // types of the page are read, and the open transaction with its change goes on
+        st.store.set_grid_cut_chars(0).unwrap();
+        st.set_tx_mode("d".into(), "m".into(), true).await.unwrap();
+        let q = |sql: &str| st.run_query("d".into(), sql.into(), None, Some("m".into()));
+        q("update qurry_pt set iv = '3 days' where id = 4").await.unwrap();
+        let refused = q("select i, '1 day'::interval from pg_index i where indexrelid = 'qurry_pt_expr'::regclass").await.unwrap();
+        assert_eq!(refused.rows[0], [Value::from("<pg_index>"), Value::from("1 day")]);
+        let mine = q("select iv from qurry_pt where id = 4").await.unwrap();
+        assert_eq!((mine.in_transaction, &mine.rows[0][0]), (true, &Value::from("3 days")));
+        st.rollback_tx("m".into()).await.unwrap();
+        st.close_session("m".into()).await.unwrap();
+        sqlx::raw_sql("drop table qurry_pt, qurry_pt_back; drop domain qurry_pt_tags; drop type qurry_pt_mood, qurry_pt_pair").execute(&raw).await.unwrap();
+    }
+
     /// Auto-disconnect: close pools and sessions after the idle time. keep-alive keeps the session alive.
     #[tokio::test]
     #[ignore]
