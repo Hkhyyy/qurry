@@ -37,7 +37,7 @@ MCP 설정은 `qurry-mcp` 0.2.13 이상만 읽습니다. 그보다 옛 `qurry-mc
 
 `query`, `explain`, `export_csv` 는 클라이언트가 준 SQL 이나 명령을 받습니다. 이 도구들은 보내기 전에 같은 엔진 검사 (`qurry_core::guard`) 를 거치고, 데이터베이스가 할 수 있는 것은 그 위에서 데이터베이스가 지킵니다.
 
-- **PostgreSQL / MySQL**: 읽는 문장 정확히 하나를, 60초 제한이 걸린 READ ONLY 트랜잭션에서 실행하고 항상 롤백합니다. 쓰기 CTE, 변경문의 `EXPLAIN ANALYZE`, `SELECT … INTO OUTFILE`, 읽기 전용 끄기, 부작용이 있는 알려진 함수 (`pg_terminate_backend`, `pg_read_file`, `dblink`, `load_file`, `sleep` …) 는 실행 전에 거부합니다.
+- **PostgreSQL / MySQL**: 읽는 문장 정확히 하나를, 60초 제한이 걸린 READ ONLY 트랜잭션에서 실행하고 항상 롤백합니다. 쓰기 CTE, 변경문의 `EXPLAIN ANALYZE`, `SELECT … INTO OUTFILE`, 읽기 전용 끄기, 부작용이 있는 알려진 함수 (`pg_terminate_backend`, `pg_read_file`, `dblink`, `load_file`, `sleep` …) 는 실행 전에 거부합니다. 이런 함수의 계열은 이름의 앞부분으로 거부하고 (모든 `pg_advisory_*` · `pg_try_advisory_*` 잠금, `pg_stat_reset*` 과 `pg_stat_statements_reset`, 복제 · WAL · 서버 파일 함수, `dblink*`), 행을 잠그는 읽기 (`FOR UPDATE`, `FOR SHARE`, `LOCK IN SHARE MODE` …: MySQL 은 READ ONLY 트랜잭션에서 `FOR SHARE` 를 허용합니다), MySQL 사용자 변수, MySQL 힌트 `MAX_EXECUTION_TIME` / `SET_VAR` 도 거부합니다. 60초는 서버 설정에만 기대지 않습니다: 60초가 지나도 실행 중인 문장은 Qurry 가 취소합니다 (`pg_cancel_backend`, `KILL QUERY`). 롤백하는 왕복에서는 함수가 잡았을 수 있는 advisory lock 과 이름 있는 잠금도 풉니다 (`pg_advisory_unlock_all()`, `RELEASE_ALL_LOCKS()`).
 - **Redis**: 읽기 명령만, `CONFIG` 와 `KEYS` 는 빼고, 명령 하나에 원소 1,000개, 인자 1,000개, 4 MB 까지. 크기는 실행 전에 서버에서 잽니다 (`STRLEN`, `HSTRLEN`, `MEMORY USAGE`. 원소가 10,000개 넘는 키는 표본으로 재므로, 표본이 놓친 큰 원소 몇 개가 있으면 더 올 수 있습니다). 64 KB 가 넘는 값은 잘려서 옵니다.
 - **드라이버 Data Source** (SQL Server, DuckDB, ClickHouse, MongoDB, 벡터 DB) 는 READ ONLY 트랜잭션이 없어서 문장 검사가 더 엄격하고, DuckDB 는 외부 접근을 끈 채 열며 ClickHouse 읽기는 `readonly=2` 로 실행합니다.
 
@@ -68,7 +68,7 @@ Qurry 는 데이터를 있는 그대로 클라이언트에 넘깁니다. 그 안
 - **프롬프트 인젝션.** 위를 보세요. 대신 에이전트가 닿는 범위를 줄이세요.
 - **셸이나 파일에 접근하는 에이전트.** MCP 설정은 `qurry-mcp` 로 오는 요청만 다스립니다. 내 계정으로 명령을 실행할 수 있는 에이전트는 `qurry-mcp --allow-write` 를 직접 띄우거나, `qurry-tui` 를 실행하거나, 설정 폴더를 고칠 수 있습니다 — 내가 실행하는 다른 프로그램과 같습니다.
 - **DB 권한.** 테이블을 지우거나, 서버 파일을 읽거나, 다른 서버를 부를 수 있는 DB 사용자라면, 검사가 모르는 방법으로 그 일을 할 수 있습니다. 그래서 MCP 에는 최소 권한의 전용 사용자를 주어야 합니다.
-- **부하.** 읽기도 비쌀 수 있습니다. PostgreSQL · MySQL 에서 `query`, `explain`, `export_csv` 는 60초에, `full_text_search` 는 테이블마다 15초 · 호출마다 60초에 멈춥니다. `query` 는 `SELECT` 에 대해 서버가 행 제한 + 1행까지만 만들게 하고, 크기 한도에서 끝난 `export_csv` 는 문장도 끝냅니다. 답하려면 테이블 전체를 읽어야 하는 문장 (정렬, 인덱스 없는 필터) 은 여전히 전체를 읽습니다. 에이전트가 몇 번 보내는지는 제한하지 않습니다.
+- **부하.** 읽기도 비쌀 수 있습니다. PostgreSQL · MySQL 에서 `query`, `explain`, `export_csv` 는 60초에, `full_text_search` 는 테이블마다 15초 · 호출마다 60초에 멈춥니다. `query` 는 `SELECT` 에 대해 서버가 행 제한 + 1행까지만 만들게 하고, 크기 한도에서 끝난 `export_csv` 는 문장도 끝냅니다. 답하려면 테이블 전체를 읽어야 하는 문장 (정렬, 인덱스 없는 필터) 은 여전히 전체를 읽습니다. 클라이언트가 취소했거나 종료하면서 남긴 호출은 약 2초 안에 서버에서 취소하고 (`query`, `explain`, `export_csv`. 다른 도구의 실행 중인 문장은 자기 제한에서 끝납니다), Data Source 하나에서 동시에 실행하는 호출은 4개까지입니다. 이 수는 `qurry-mcp` 프로세스마다 셉니다: AI 클라이언트마다 자기 프로세스를 띄우고, 에이전트가 이어서 몇 번 보내는지는 제한하지 않습니다. `qurry-mcp` 자체가 강제 종료되면 (SIGKILL, 크래시) 실행 중이던 문장은 서버의 제한에서만 끝납니다.
 - **내 컴퓨터의 다른 프로그램.** 내 계정으로 실행되는 무엇이든 `qurry-mcp` 를 띄워 같은 접근을 얻을 수 있습니다.
 
 ## 권장 사항

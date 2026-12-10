@@ -108,7 +108,7 @@ mod tests {
         let idx = |id: &str, name: &str, src: &str| json!({ "id": id, "name": name, "source": src, "schema": "public", "table": "t", "idColumn": "id",
             "textColumns": ["body"], "provider": "ollama", "model": "m", "dest": src, "collection": "c" });
         std::fs::write(dir.join("rag.json"), json!([idx("i1", "Docs", "shown"), idx("i2", "docs", "hidden")]).to_string()).unwrap();
-        let server = Server { state: Arc::new(state), allow_write: false };
+        let server = Server { state: Arc::new(state), allow_write: false, turns: Default::default() };
         let search = |index: &str| json!({ "index": index, "query": "q" });
         // The visible one gets past the check (and stops at "not built yet"); the hidden one is not found, by name or id
         let e = server.call("semantic_search", &search("Docs")).await.unwrap_err();

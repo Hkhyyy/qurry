@@ -18,6 +18,11 @@ use query::result_json;
 use search::{FTS_BUDGET_SECS, FTS_MAX_ROWS, FTS_MAX_TABLES};
 
 pub(crate) const MAX_ROWS: usize = 1000;
+/// Calls that run at once on one data source; the others wait their turn. Each holds a connection and runs statements there, so
+/// this is also how many connections a client's calls open on it (#263: 40 calls at once used to open 32 and fail the rest)
+pub(crate) const SOURCE_CALLS: usize = 4;
+/// How long a call waits for its turn before it says the data source is busy
+const TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn tool(name: &str, desc: &str, props: Value, required: &[&str], read_only: bool) -> Value {
     json!({
@@ -274,8 +279,23 @@ impl Server {
         }
     }
 
+    /// The call's turn on the data source it names (SOURCE_CALLS at once), held until the call ends. None: it names none, or one
+    /// it can't use (the tool says so itself)
+    async fn turn(&self, a: &Value) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, String> {
+        let Ok((id, ..)) = self.resolve(a).await else { return Ok(None) };
+        let turns = self.turns.lock().unwrap().entry(id).or_insert_with(|| std::sync::Arc::new(tokio::sync::Semaphore::new(SOURCE_CALLS))).clone();
+        match tokio::time::timeout(TURN_WAIT, turns.acquire_owned()).await {
+            Ok(turn) => Ok(turn.ok()),
+            Err(_) => Err(format!(
+                "This data source is busy: {SOURCE_CALLS} of this server's calls are running on it, and this one waited {} s for its turn. Wait for them to end or cancel them, then call again.",
+                TURN_WAIT.as_secs()
+            )),
+        }
+    }
+
     /// A tool's answer as MCP content items: one for every tool, except explain on PostgreSQL (the plan, then its analysis)
     pub(crate) async fn contents(&self, name: &str, a: &Value) -> Result<Vec<Value>, String> {
+        let _turn = self.turn(a).await?;
         match name {
             "explain" => self.explain(a).await,
             _ => Ok(vec![self.call(name, a).await?]),
@@ -339,7 +359,7 @@ pub(crate) mod tests {
         for s in sources {
             state.store.save(&s.config).unwrap();
         }
-        (Server { state: Arc::new(state), allow_write: false }, dir)
+        (Server { state: Arc::new(state), allow_write: false, turns: Default::default() }, dir)
     }
 
     #[test]
