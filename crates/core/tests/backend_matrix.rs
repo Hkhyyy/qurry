@@ -1624,6 +1624,16 @@ async fn full_text_search_limits(st: &AppState, schema: &str, mysql: bool) {
     assert_eq!(r.failed.iter().map(|f| f.0.clone()).collect::<Vec<_>>(), [format!("{schema}.broken")], "{:?}", r.failed);
     assert!(!r.failed[0].1.is_empty());
     assert_eq!((r.timed_out.clone(), r.not_searched.len(), r.searched), (vec![format!("{schema}.slow")], 0, 31), "{:?}", r.failed);
+    // A search dropped while a table's statement runs (an MCP call cancelled) stops it on the server, not at its 15 s
+    let t = std::time::Instant::now();
+    assert!(tokio::time::timeout(secs(3), search(vec![], FtsLimits::default())).await.is_err());
+    st.reads_stopped().await;
+    let running = match mysql {
+        true => "select count(*) from information_schema.processlist where info like '%slow% where %' and id <> connection_id()",
+        false => "select count(*) from pg_stat_activity where state = 'active' and query like '%slow% where %' and pid <> pg_backend_pid()",
+    };
+    assert_eq!(q(st, running).await.rows[0][0].as_i64(), Some(0), "the dropped search's statement still runs");
+    assert!(t.elapsed() < secs(8), "{:?}", t.elapsed());
     // The pool's connections are as they were: no time limit, no transaction, writes allowed
     for _ in 0..3 {
         q(st, &format!("insert into {schema}.t1 values (9, 'after')")).await;

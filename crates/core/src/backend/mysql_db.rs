@@ -1359,8 +1359,10 @@ pub async fn full_text_search(p: &MySqlPool, r: &FtsRequest, limits: &crate::met
     if tables.is_empty() {
         return Ok(report);
     }
-    // Closed when the search is dropped half-way (Cancel): its transaction and time limit never go back to the pool
-    let mut conn = crate::backend::pg::Unfinished(p.acquire().await?, true);
+    // Dropped half-way (an MCP call cancelled, an error): closed, its statement killed on the server by the connection's id; its
+    // transaction and time limit never go back to the pool
+    let mut conn = crate::backend::read_limit::ReadConn::new(p.acquire().await?, crate::db::Pool::My(p.clone()));
+    conn.id = sqlx::query_scalar::<_, u64>("select connection_id()").fetch_one(&mut *conn).await? as i64;
     let started = Instant::now();
     // The session's time limit (MariaDB has no max_execution_time: the SET fails and nothing limits a table there, as before)
     let mut limit_ms = 0u128;
@@ -1373,7 +1375,7 @@ pub async fn full_text_search(p: &MySqlPool, r: &FtsRequest, limits: &crate::met
             break;
         };
         if time != limit_ms {
-            let _ = conn.0.execute(format!("SET SESSION max_execution_time = {time}").as_str()).await;
+            let _ = conn.execute(format!("SET SESSION max_execution_time = {time}").as_str()).await;
             limit_ms = time;
         }
         // READ ONLY and rolled back: a view or function with side effects (an INSERT in a stored function) is refused, not committed
@@ -1381,15 +1383,15 @@ pub async fn full_text_search(p: &MySqlPool, r: &FtsRequest, limits: &crate::met
             Some((n, at)) if n < FTS_TX_TABLES && at.elapsed() < FTS_TX_TIME => tx = Some((n + 1, at)),
             _ => {
                 if tx.is_some() {
-                    conn.0.execute("ROLLBACK").await?;
+                    conn.execute("ROLLBACK").await?;
                 }
-                conn.0.execute("START TRANSACTION READ ONLY").await?;
+                conn.execute("START TRANSACTION READ ONLY").await?;
                 tx = Some((1, Instant::now()));
             }
         }
         let where_clause = t.conds.join(" OR ");
         let sql = format!("select * from {}.{} where {where_clause} limit {}", ident(&t.schema), ident(&t.table), r.limit.max(1));
-        match run_on(&mut conn.0, &sql, r.limit.max(1)).await {
+        match run_on(&mut conn, &sql, r.limit.max(1)).await {
             Ok(result) => {
                 report.searched += 1;
                 if !result.rows.is_empty() {
@@ -1408,9 +1410,9 @@ pub async fn full_text_search(p: &MySqlPool, r: &FtsRequest, limits: &crate::met
         }
     }
     report.not_searched.extend(left.map(FtsTable::name));
-    conn.0.execute("ROLLBACK").await?;
-    let _ = conn.0.execute("SET SESSION max_execution_time = 0").await;
-    conn.1 = false;
+    conn.execute("ROLLBACK").await?;
+    let _ = conn.execute("SET SESSION max_execution_time = 0").await;
+    conn.keep().await;
     Ok(report)
 }
 

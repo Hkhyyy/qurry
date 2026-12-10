@@ -49,7 +49,7 @@ claude mcp add qurry-rw -- qurry-mcp --allow-write  # execute 도구 추가
 - **Production** Data Source 에서는 사람이 Qurry 에서 그 Data Source 에 허용해 준 경우에만 답합니다. 처음에는 꺼져 있습니다. 리포트에는 누가 어디서 접속해 무엇을 실행하는지, 서버 설정, 역할과 권한이 나옵니다. MCP 에 보이는 다른 Data Source 는 따로 허용하지 않아도 답합니다. 예전 Qurry 가 그 Data Source 를 저장하면 이 허용이 빠져서, 사람이 다시 허용할 때까지 꺼집니다.
 
 **취소한 호출과 동시에 실행하는 호출**
-- 클라이언트가 호출을 취소하거나 (`notifications/cancelled`) 클라이언트가 사라지면 (stdin 을 닫거나, SIGTERM · SIGINT 로 서버를 멈추면) 호출이 멈춥니다. PostgreSQL · MySQL 에서 실행 중이던 `query`, `explain`, `export_csv` 문장은 약 2초 안에 서버에서 취소하고 그 연결을 닫습니다. 다른 도구는 문장을 더 보내지 않고, 이미 실행 중인 문장은 자기 제한에서 끝납니다 (`full_text_search` 15초, `dba_report` 30초). 취소한 요청에는 답하지 않습니다.
+- 클라이언트가 호출을 취소하거나 (`notifications/cancelled`) 클라이언트가 사라지면 (stdin 을 닫거나, SIGTERM · SIGINT 로 서버를 멈추면) 호출이 멈춥니다. PostgreSQL · MySQL 에서 실행 중이던 `query`, `explain`, `export_csv`, `full_text_search` 문장은 약 2초 안에 서버에서 취소하고 그 연결을 닫습니다. 다른 도구는 문장을 더 보내지 않고, 이미 실행 중인 문장은 자기 제한에서 끝납니다 (`dba_report` 30초). 취소한 요청에는 답하지 않습니다.
 - stdin 이 닫히면 실행 중인 호출은 2초 동안 답할 수 있고, 그 뒤에 취소하고 서버가 끝납니다. 요청을 파이프로 넣는 스크립트는 답을 다 읽을 때까지 stdin 을 열어 두어야 합니다.
 - Data Source 하나에서 동시에 실행하는 호출은 4개까지이고 나머지는 차례를 기다립니다. 그래서 호출이 한꺼번에 몰려도 연결은 호출마다가 아니라 4개만 엽니다. 60초를 기다린 호출은 Data Source 가 바쁘다고 답합니다: 다른 호출이 끝난 뒤 다시 호출하세요. AI 클라이언트마다 자기 `qurry-mcp` 를 띄우고, 이 수는 프로세스마다 따로 셉니다.
 

@@ -456,8 +456,9 @@ impl Backend for PgPool {
         // It doesn't stop what a function does on another connection (dblink): that needs a role without it (docs/mcp-security.md).
         // The statement timeout so one slow table doesn't stall everything
         let begin = |ms: u128| format!("BEGIN READ ONLY; SET LOCAL statement_timeout = '{ms}ms'");
-        // Closed when the search is dropped half-way (Cancel): its open transaction never goes back to the pool
-        let mut conn = Unfinished(self.acquire().await?, true);
+        // Dropped half-way (an MCP call cancelled, an error): closed, its statement cancelled on the server by the pid
+        let mut conn = ReadConn::new(self.acquire().await?, crate::db::Pool::Pg(self.clone()));
+        conn.id = sqlx::query_scalar::<_, i32>("select pg_catalog.pg_backend_pid()").fetch_one(&mut *conn).await? as i64;
         let started = Instant::now();
         // The open transaction: its statement timeout, its tables so far, when it began
         let mut tx: Option<(u128, usize, Instant)> = None;
@@ -470,17 +471,17 @@ impl Backend for PgPool {
             match tx {
                 Some((ms, n, at)) if ms == time && n < FTS_TX_TABLES && at.elapsed() < FTS_TX_TIME => tx = Some((ms, n + 1, at)),
                 Some(_) => {
-                    conn.0.execute(format!("ROLLBACK; {}", begin(time)).as_str()).await?;
+                    conn.execute(format!("ROLLBACK; {}", begin(time)).as_str()).await?;
                     tx = Some((time, 1, Instant::now()));
                 }
                 None => {
-                    conn.0.execute(begin(time).as_str()).await?;
+                    conn.execute(begin(time).as_str()).await?;
                     tx = Some((time, 1, Instant::now()));
                 }
             }
             let where_clause = t.conds.join(" OR ");
             let sql = format!("select * from {}.{} where {where_clause} limit {}", ident(&t.schema), ident(&t.table), r.limit.max(1));
-            match crate::db::run_on(&mut conn.0, &sql, r.limit.max(1)).await {
+            match crate::db::run_on(&mut conn, &sql, r.limit.max(1)).await {
                 Ok(result) => {
                     report.searched += 1;
                     if !result.rows.is_empty() {
@@ -496,16 +497,16 @@ impl Backend for PgPool {
                         _ => report.failed.push((t.name(), e.to_string())),
                     }
                     // The error ended the transaction
-                    conn.0.execute("ROLLBACK").await?;
+                    conn.execute("ROLLBACK").await?;
                     tx = None;
                 }
             }
         }
         report.not_searched.extend(left.map(FtsTable::name));
         if tx.is_some() {
-            conn.0.execute("ROLLBACK").await?;
+            conn.execute("ROLLBACK").await?;
         }
-        conn.1 = false;
+        conn.keep().await;
         Ok(report)
     }
 
@@ -948,18 +949,6 @@ impl Backend for PgPool {
         .fetch_all(self)
         .await?;
         Ok(rows.into_iter().map(|(name, pk, generated)| audit::Col { name, pk, generated, binary: false }).collect())
-    }
-}
-
-/// A pooled connection used with a transaction or session settings of its own, closed in place of going back to the pool
-/// when it is dropped while they are on (`.1`): the work was cancelled half-way
-pub(crate) struct Unfinished<DB: sqlx::Database>(pub sqlx::pool::PoolConnection<DB>, pub bool);
-
-impl<DB: sqlx::Database> Drop for Unfinished<DB> {
-    fn drop(&mut self) {
-        if self.1 {
-            self.0.close_on_drop();
-        }
     }
 }
 
