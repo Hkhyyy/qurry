@@ -1,6 +1,6 @@
 //! PostgreSQL: pg_catalog queries, connecting (TLS rules), MCP reads in a READ ONLY transaction, batches, and the jobs (schema compare,
 //! migrations, import, undo columns). The console session is crate::session::PgSession
-use super::{Backend, Snapshots};
+use super::{Backend, Snapshots, pg_text};
 use crate::audit;
 use crate::db::QueryResult;
 use crate::ddl::{ColumnDef, ForeignKeyDef, IndexDef, TableDef, action};
@@ -694,25 +694,37 @@ impl Backend for PgPool {
 
     // ───── Running: db.rs · session.rs · app.rs ─────
 
+    /// A query's values with no decoder here come as the server's text (pg_text::wrap), under the statement's own columns
     async fn run_query(&self, sql: &str, limit: usize) -> AppResult<QueryResult> {
-        crate::db::run_pg_on(&mut *self.acquire().await?, sql, limit, Some(self)).await
+        let mut conn = self.acquire().await?;
+        let wrapped = pg_text::wrap(&mut conn, sql, false).await;
+        let r = crate::db::run_pg_on(&mut conn, wrapped.as_ref().map_or(sql, |w| &w.sql), limit, Some(self)).await?;
+        Ok(match wrapped {
+            Some(w) => QueryResult { columns: w.columns, ..r },
+            None => r,
+        })
     }
 
     async fn export(&self, sql: &str, out: &mut Exporter) -> AppResult<()> {
         let mut conn = self.acquire().await?;
-        crate::db::export_pg_on(&mut conn, self, sql, out).await
+        crate::db::export_pg_on(&mut conn, self, sql, out, false).await
     }
 
+    /// As run_query, the wrap inside the read-only transaction too
     async fn run_read_only(&self, sql: &str, limit: usize) -> AppResult<QueryResult> {
         let mut tx = begin_read_only(self).await?;
-        let r = crate::db::run_on(&mut tx, sql, limit).await;
+        let wrapped = pg_text::wrap(&mut tx, sql, true).await;
+        let r = crate::db::run_on(&mut tx, wrapped.as_ref().map_or(sql, |w| &w.sql), limit).await;
         let _ = tx.rollback().await;
-        r
+        Ok(match wrapped {
+            Some(w) => QueryResult { columns: w.columns, ..r? },
+            None => r?,
+        })
     }
 
     async fn export_read_only(&self, sql: &str, out: &mut Exporter) -> AppResult<()> {
         let mut tx = begin_read_only(self).await?;
-        let r = crate::db::export_pg_on(&mut tx, self, sql, out).await;
+        let r = crate::db::export_pg_on(&mut tx, self, sql, out, true).await;
         let _ = tx.rollback().await;
         r
     }

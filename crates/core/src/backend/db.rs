@@ -395,7 +395,7 @@ pub(crate) async fn run_pg_on(conn: &mut sqlx::PgConnection, sql: &str, limit: u
     if let Some(p) = pool.filter(|_| truncated && columns.iter().any(|c| zoned(&c.type_name))) {
         zone = pool_zone(p).await;
     }
-    let rows = pg_values(conn, &columns, &rows, &mut zone, pool.is_none()).await;
+    let (rows, warning) = pg_values(conn, &columns, &rows, &mut zone, pool.is_none()).await;
     // With 0 rows the column info is unknown, so fill it in with describe.
     if !has_result_set
         && let Ok(desc) = conn.describe(sql).await
@@ -419,7 +419,7 @@ pub(crate) async fn run_pg_on(conn: &mut sqlx::PgConnection, sql: &str, limit: u
         elapsed_ms: start.elapsed().as_millis() as u64,
         has_result_set,
         in_transaction: false,
-        warning: None,
+        warning,
         editable: None,
         notices: vec![], cut: vec![], paging: Default::default(),
     })
@@ -444,53 +444,49 @@ pub async fn run_on(conn: &mut sqlx::PgConnection, sql: &str, limit: usize) -> A
             rows.push(row);
         }
     }
-    let rows = pg_values(conn, &columns, &rows, &mut None, true).await;
-    Ok(QueryResult { columns, rows, rows_affected: 0, truncated, elapsed_ms: start.elapsed().as_millis() as u64, has_result_set: true, in_transaction: false, warning: None, editable: None, notices: vec![], cut: vec![], paging: Default::default() })
+    let (rows, warning) = pg_values(conn, &columns, &rows, &mut None, true).await;
+    Ok(QueryResult { columns, rows, rows_affected: 0, truncated, elapsed_ms: start.elapsed().as_millis() as u64, has_result_set: true, in_transaction: false, warning, editable: None, notices: vec![], cut: vec![], paging: Default::default() })
 }
 
-/// Export on an already acquired connection of `pool` (possibly a read-only transaction). The time zone for timestamptz is read
-/// on another connection of the pool (same after_connect settings), when the first row has such a column: `conn` is busy streaming.
-/// So are the values read as the server's text (pg_text), EXPORT_ROWS rows at a time; one that can't be read so stops the export
-pub async fn export_pg_on(conn: &mut sqlx::PgConnection, pool: &PgPool, sql: &str, out: &mut crate::transfer::Exporter) -> AppResult<()> {
+/// Export on an already acquired connection of `pool`; `tx`: in a transaction open on it (MCP's read-only one). A query is read
+/// through pg_text::wrap, so the server writes the values pg_value has no decoder for, and each row is written as it arrives.
+/// The time zone for timestamptz is read on another connection of the pool (same after_connect settings), when there is such a
+/// column: `conn` is busy streaming. A value still without text (a date past the years decoded here) is asked for on another
+/// connection too, that row's values alone, when its type is PostgreSQL's own (pg_text::fill) and the export isn't held to its
+/// transaction; any other stops the export (it would write the type's name)
+pub async fn export_pg_on(conn: &mut sqlx::PgConnection, pool: &PgPool, sql: &str, out: &mut crate::transfer::Exporter, tx: bool) -> AppResult<()> {
+    let wrapped = pg_text::wrap(conn, sql, tx).await;
     let mut zone = Zone::UTC;
-    let mut batch: Vec<PgRow> = Vec::new();
-    let mut stream = sqlx::query(sql).persistent(false).fetch(&mut *conn);
+    let mut stream = sqlx::query(wrapped.as_ref().map_or(sql, |w| &w.sql)).persistent(false).fetch(&mut *conn);
     while let Some(row) = stream.try_next().await? {
         if !out.has_header() {
-            let cols: Vec<ColumnInfo> = row.columns().iter().map(|c| ColumnInfo { name: c.name().to_string(), type_name: c.type_info().name().to_string() }).collect();
+            let cols = wrapped.as_ref().map_or_else(|| pg_columns(&row), |w| w.columns.clone());
             out.header(&cols).await?;
-            if row.columns().iter().any(|c| zoned(c.type_info().name())) {
+            if cols.iter().any(|c| zoned(&c.type_name)) {
                 zone = pool_zone(pool).await.unwrap_or(Zone::UTC);
             }
         }
-        batch.push(row);
-        if batch.len() == EXPORT_ROWS {
-            export_rows(pool, &batch, &zone, out).await?;
-            batch.clear();
+        let (mut vals, left) = pg_text::decode(std::slice::from_ref(&row), |r, i| export_value(r, i, &zone));
+        if let Some(types) = left.types()
+            && (tx || !left.all_asked() || pg_text::fill(&mut *pool.acquire().await?, &mut vals, &left.asks, false).await.is_err())
+        {
+            return Err(crate::error::AppError::Msg(format!(
+                "The export stopped at a value of type {types}, which Qurry can't write as text here. It has PostgreSQL write such values, with pg_catalog.format in a query around the statement; that needs a single SELECT and EXECUTE on pg_catalog.format (everyone has it unless it was revoked). Cast the column to text in the statement, or have the privilege granted"
+            )));
         }
+        out.row(&vals[0]).await?;
     }
     drop(stream);
-    export_rows(pool, &batch, &zone, out).await?;
-    if !out.has_header()
-        && let Ok(desc) = (&mut *conn).describe(sql).await
-    {
-        let cols: Vec<ColumnInfo> = desc.columns().iter().map(|c| ColumnInfo { name: c.name().to_string(), type_name: c.type_info().name().to_string() }).collect();
-        out.header(&cols).await?;
-    }
-    Ok(())
-}
-
-/// Rows an export decodes at a time (export_rows)
-const EXPORT_ROWS: usize = 500;
-
-/// Write the rows to the export, the values pg_value has no decoder for read as text on a connection of `pool`
-async fn export_rows(pool: &PgPool, rows: &[PgRow], zone: &Zone, out: &mut crate::transfer::Exporter) -> AppResult<()> {
-    let (mut vals, asks) = pg_text::decode(rows, |r, i| export_value(r, i, zone));
-    if !asks.is_empty() {
-        pg_text::fill(&mut *pool.acquire().await?, &mut vals, &asks, false).await?;
-    }
-    for v in &vals {
-        out.row(v).await?;
+    if !out.has_header() {
+        match wrapped {
+            Some(w) => out.header(&w.columns).await?,
+            None => {
+                if let Ok(desc) = (&mut *conn).describe(sql).await {
+                    let cols: Vec<ColumnInfo> = desc.columns().iter().map(|c| ColumnInfo { name: c.name().to_string(), type_name: c.type_info().name().to_string() }).collect();
+                    out.header(&cols).await?;
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -562,29 +558,35 @@ async fn pool_zone(pool: &PgPool) -> Option<Zone> {
 }
 
 /// Rows read on `conn` → values. The session's time zone is read (once, into `zone`) only when a column is timestamptz, after
-/// the rows: the connection is free then. So are the values pg_value has no decoder for, as the server's text (pg_text), in one
-/// more statement; `tx`: a transaction is open on `conn`, which that statement must not abort. One that fails leaves what
-/// `fallback` shows
-pub(crate) async fn pg_values(conn: &mut sqlx::PgConnection, columns: &[ColumnInfo], rows: &[PgRow], zone: &mut Option<Zone>, tx: bool) -> Vec<Vec<Value>> {
+/// the rows: the connection is free then. So are the values pg_value has no decoder for that the statement's wrap didn't have
+/// the server write (pg_text::wrap), when their type is PostgreSQL's own (pg_text::fill), in one more statement; `tx`: a
+/// transaction is open on `conn`, which that statement must not abort. With the values: what the result says (its warning)
+/// when some show as `fallback` leaves them, because that statement failed or their type is never asked for
+pub(crate) async fn pg_values(conn: &mut sqlx::PgConnection, columns: &[ColumnInfo], rows: &[PgRow], zone: &mut Option<Zone>, tx: bool) -> (Vec<Vec<Value>>, Option<String>) {
     if zone.is_none() && !rows.is_empty() && columns.iter().any(|c| zoned(&c.type_name)) {
         *zone = pg_zone(conn).await;
     }
     let z = zone.as_ref().unwrap_or(&Zone::UTC);
-    let (mut out, asks) = pg_text::decode(rows, |r, i| pg_value(r, i, z));
-    if let Err(e) = pg_text::fill(conn, &mut out, &asks, tx).await {
-        crate::log!("[qurry] PostgreSQL values couldn't be read as text: {e}");
-    }
-    out
+    let (mut out, left) = pg_text::decode(rows, |r, i| pg_value(r, i, z));
+    let note = match pg_text::fill(conn, &mut out, &left.asks, tx).await {
+        Ok(()) => left.note(),
+        Err(e) => {
+            crate::log!("[qurry] PostgreSQL values couldn't be read as text: {e}");
+            let e = crate::error::AppError::from(e);
+            Some(format!("Some values couldn't be read as text and show as their type's name: {e}"))
+        }
+    };
+    (out, note)
 }
 
-/// Whether pg_value decodes a column of this type (as sqlx names it) itself. Any other type is read as the server's text
-/// (pg_text; session::cut_projection has the server write it)
+/// Whether pg_value decodes a column of this type (as sqlx names it; an extension's citext comes in lower case) itself. Any
+/// other type is read as the server's text (pg_text; session::cut_projection has the server write it)
 pub(crate) fn decodes(ty: &str) -> bool {
     const HERE: [&str; 26] = [
         "BOOL", "INT2", "INT4", "INT8", "OID", "FLOAT4", "FLOAT8", "NUMERIC", "UUID", "JSON", "JSONB", "TIMESTAMP", "TIMESTAMPTZ", "DATE", "TIMESTAMP[]",
         "TIMESTAMPTZ[]", "DATE[]", "TIME", "BYTEA", "TEXT", "VARCHAR", "BPCHAR", "NAME", "CHAR", "CITEXT", "XML",
     ];
-    HERE.contains(&ty) || matches!(ty.to_lowercase().as_str(), "vector" | "halfvec" | "sparsevec")
+    HERE.contains(&ty.to_uppercase().as_str()) || matches!(ty.to_lowercase().as_str(), "vector" | "halfvec" | "sparsevec")
 }
 
 /// A float as PostgreSQL prints it: NaN, Infinity and -Infinity as those words (JSON has no number for them)
@@ -615,7 +617,8 @@ pub(crate) fn pg_value(row: &PgRow, i: usize, zone: &Zone) -> Option<Value> {
             row.try_get::<$t, _>(i).ok()
         };
     }
-    let v: Option<Value> = match ty.as_str() {
+    // In upper case: sqlx names the types it doesn't know (xml, an extension's citext) as the server does
+    let v: Option<Value> = match ty.to_uppercase().as_str() {
         "BOOL" => get!(bool).map(Value::from),
         "INT2" => get!(i16).map(Value::from),
         "INT4" => get!(i32).map(Value::from),
@@ -641,9 +644,7 @@ pub(crate) fn pg_value(row: &PgRow, i: usize, zone: &Zone) -> Option<Value> {
             let hex: String = b.iter().take(64).map(|x| format!("{x:02X}")).collect();
             Value::from(format!("0x{hex}{}", if b.len() > 64 { "…" } else { "" }))
         }),
-        "TEXT" | "VARCHAR" | "BPCHAR" | "NAME" | "CHAR" | "CITEXT" | "XML" => {
-            get!(String).map(Value::from)
-        }
+        "TEXT" | "VARCHAR" | "BPCHAR" | "NAME" | "CHAR" | "CITEXT" | "XML" => raw.as_str().ok().map(Value::from),
         _ => None,
     };
     v.or_else(|| raw.as_bytes().ok().and_then(|b| decode_pgvector(&ty, b)).map(Value::from))
@@ -817,8 +818,13 @@ pub(crate) fn fallback(bytes: Option<&[u8]>, ty: &str) -> Value {
         Some(s) if !s.chars().any(|c| c.is_control() && c != '\n' && c != '\t') => {
             Value::from(s.to_string())
         }
-        _ => Value::from(format!("<{ty}>")),
+        _ => placeholder(ty),
     }
+}
+
+/// What a value shows as when it can't be had as text: its type's name
+pub(crate) fn placeholder(ty: &str) -> Value {
+    Value::from(format!("<{ty}>"))
 }
 
 #[cfg(test)]
@@ -1151,6 +1157,27 @@ mod tests {
         let csv = std::fs::read_to_string(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(csv.lines().nth(1), Some(format!("{summer},{winter},\"{{\"\"{summer}\"\",NULL,\"\"{winter}\"\",infinity,-infinity}}\",infinity").as_str()), "{csv}");
+    }
+
+    /// An export writes each row as it arrives, whatever its size (#242 review: 500 rows were held before the first was written,
+    /// 2 GB for rows of 4 MB): a statement that fails at its 300th row of 100 KB has written the rows before it, also when the
+    /// statement is read through the wrap for an array column. QURRY_TEST_PG=… cargo test -p qurry-core pg_export_writes_rows_as_they_arrive -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn pg_export_writes_rows_as_they_arrive() {
+        let Some(s) = crate::testenv::pg() else { return };
+        let pool = connect(&s.cfg, s.password.as_deref()).await.expect("connect");
+        for (name, extra) in [("plain", ""), ("wrapped", ", array[g]")] {
+            let path = std::env::temp_dir().join(format!("qurry_stream_{}_{name}.csv", std::process::id()));
+            let sql = format!("select g, repeat('x', 100000), 1 / (300 - g){extra} from generate_series(1, 400) g");
+            let e = pool.export_csv(&sql, &path).await.unwrap_err().to_string();
+            // The file being written (it takes the export's name when it ends)
+            let part = crate::export::partial(&path);
+            let written = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+            let _ = std::fs::remove_file(&part);
+            assert!(e.contains("division by zero"), "{name}: {e}");
+            assert!(written > 290 * 100_000, "{name}: {written} bytes written before the error");
+        }
     }
 
     /// Dates and times as they have always been shown (#199), the same in the grid, MCP's read-only path and CSV export: fractions,

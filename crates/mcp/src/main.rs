@@ -246,6 +246,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// `query` on PostgreSQL (#242 review): values with no decoder come as the server's text, read inside the READ ONLY
+    /// transaction without running a domain's CHECK (it would take an advisory lock); a value over 64 KB is cut and listed, and
+    /// an answer over 4 MB of values is refused with what to do. QURRY_TEST_PG=host:port:user:db cargo test -p qurry-mcp pg_query_text_is_bounded -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn pg_query_text_is_bounded_and_runs_no_user_code() {
+        let Some(pg) = qurry_core::testenv::var("QURRY_TEST_PG") else { return };
+        let pg: Vec<&str> = pg.split(':').collect();
+        let mut c = source("pg", "Demo PG", Some("read"), false).config;
+        (c.host, c.port, c.user, c.database) = (pg[0].into(), pg[1].parse().unwrap(), pg[2].into(), pg[3].into());
+        let (server, dir) = server_with(&[]);
+        server.state.save_connection(c, None, None).await.unwrap();
+        let server = Arc::new(server);
+        let st = server.state.clone();
+        let run = |q: &str| st.run_query("pg".into(), q.into(), None, None);
+        for q in [
+            "drop schema if exists qurry_mcpev cascade",
+            "create schema qurry_mcpev",
+            "create function qurry_mcpev.chk(int) returns bool language plpgsql as $$ begin perform pg_catalog.pg_advisory_lock_shared(4243, $1); return true; end $$",
+            "create domain qurry_mcpev.d as int check (qurry_mcpev.chk(value))",
+            "create table qurry_mcpev.t (id int primary key, ds qurry_mcpev.d[], iv interval)",
+            "insert into qurry_mcpev.t values (1, '{1,2,3}', '1 day 02:00:00')",
+        ] {
+            run(q).await.unwrap();
+        }
+        // The insert's own CHECK locked on its connection: a new pool
+        st.disconnect("pg".into()).await.unwrap();
+        let call = |name: &'static str, a: Value| {
+            let s = server.clone();
+            async move { handle(s, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": a } })).await.unwrap()["result"].clone() }
+        };
+        let query = |sql: &'static str| call("query", json!({ "data_source": "Demo PG", "sql": sql, "limit": 1000 }));
+        let answer = |r: &Value| serde_json::from_str::<Value>(r["content"][0]["text"].as_str().unwrap_or_default()).unwrap_or_default();
+
+        let r = query("select * from qurry_mcpev.t").await;
+        assert_eq!(r["isError"], json!(false), "{r}");
+        assert_eq!(answer(&r)["rows"], json!([[1, "{1,2,3}", "1 day 02:00:00"]]));
+        let locks = run("select count(*) from pg_locks where locktype = 'advisory' and classid = 4243").await.unwrap();
+        assert_eq!(locks.rows[0][0], json!(0), "the domain's CHECK ran");
+
+        let long = answer(&query("select 1, array(select generate_series(1, 30000))").await);
+        assert_eq!((long["cut"].clone(), long["rows"][0][1].as_str().map(str::len)), (json!([[0, 1]]), Some(64 << 10)));
+        let big = query("select repeat('x', 60000) from generate_series(1, 100)").await;
+        assert_eq!(big["isError"], json!(true), "{big}");
+        let said = big["content"][0]["text"].as_str().unwrap();
+        assert!(said.starts_with("The result's values are about 5.7 MB — at most 4.0 MB per MCP query; ask for fewer rows"), "{said}");
+
+        run("drop schema qurry_mcpev cascade").await.unwrap();
+        server.state.disconnect("pg".into()).await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// QURRY_TEST_MY=host:port:user:password:db, cargo test -p qurry-mcp mysql_dba_and_explain -- --ignored
     #[tokio::test]
     #[ignore]
