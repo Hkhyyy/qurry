@@ -400,9 +400,9 @@ async fn an_earlier_result_loads_its_own_rows_or_says_why_it_cant() {
     let g = grid(&mut h, 0);
     assert_eq!(g.result.rows.last().unwrap()[0].as_i64(), Some(100), "asked for result 1");
     // The second: the COMMIT said it can't load more: why, at once, with the run key; no count key, and no load-more asked
-    let why = format!("Couldn't load more rows (F5 in the grid runs it again): {WHY}");
+    let why = format!("Couldn't load more rows: {WHY}");
     let g = grid(&mut h, 1);
-    assert_eq!(g.more_error.as_deref(), Some(why.as_str()));
+    assert_eq!((g.more_error.as_deref(), g.more_key.as_str()), (Some(why.as_str()), "F5"));
     g.row = g.rows() - 1;
     assert!(!g.wants_more());
     let screen = h.screen(100, 30);

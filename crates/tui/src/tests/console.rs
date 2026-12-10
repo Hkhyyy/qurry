@@ -1198,10 +1198,12 @@ async fn run_key_in_the_grid_after_a_failed_load_runs_the_results_statement() {
     fail_a_load(&mut h);
     h.settle().await;
     let why = console(&h).results.grid().and_then(|g| g.more_error.clone()).expect("the load failed");
-    assert_eq!(why, "Couldn't load more rows (F5 in the grid runs it again): Session closed");
-    // In a narrow grid the reason is one line on the grid's last row, cut with … (#240)
-    let s = h.screen(60, 30);
-    assert!(s.lines().any(|l| l.contains("✗ Couldn't load more rows") && l.contains("…")), "{s}");
+    assert_eq!(why, "Couldn't load more rows: Session closed");
+    // The run key is a hint after the reason (#244); in a grid too narrow for both, the hint gives way and the reason stays
+    let s = h.screen(120, 30);
+    assert!(s.contains("✗ Couldn't load more rows: Session closed  F5 run again"), "{s}");
+    let s = h.screen(80, 30);
+    assert!(s.contains("✗ Couldn't load more rows: Session closed") && !s.contains("run again"), "{s}");
     h.app.focus = crate::app::Focus::Grid;
     SEEN.lock().unwrap().clear();
     h.key("F5");
@@ -1225,8 +1227,8 @@ async fn run_key_in_the_grid_after_a_failed_load_runs_the_results_statement() {
     h.settle().await;
     fail_a_load(&mut h);
     h.settle().await;
-    let why = console(&h).results.grid().and_then(|g| g.more_error.clone()).unwrap_or_default();
-    assert!(why.starts_with("Couldn't load more rows (F9 in the grid runs it again)"), "{why}");
+    let s = h.screen(120, 30);
+    assert!(s.contains("✗ Couldn't load more rows: Session closed  F9 run again"), "{s}");
     h.app.focus = crate::app::Focus::Grid;
     SEEN.lock().unwrap().clear();
     h.key("F9");

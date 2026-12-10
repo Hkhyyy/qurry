@@ -1,4 +1,5 @@
 use super::*;
+use qurry_shared::errors::more_rows_failed;
 use std::collections::BTreeMap;
 
 /// Where each planned statement is in the editor: `text` is what was planned, starting at editor position `origin` (row, char column)
@@ -491,7 +492,7 @@ impl App {
                             if let Some(e) = res.paging.ended.take()
                                 && let Some(g) = c.results.tabs.iter_mut().map(|t| &mut t.grid).find(|g| g.result.paging.result_id == Some(e.id))
                             {
-                                g.more_error = Some(more_failed(&e.why, &again));
+                                (g.more_error, g.more_key) = (Some(more_rows_failed(&e.why)), again.clone());
                             }
                             // PG execution plan: indented operations · share (%) · warnings table
                             let mut res = match (explain && kind == DbKind::Postgres, res.rows.first().and_then(|r| r.first())) {
@@ -522,7 +523,7 @@ impl App {
                                 let no_more = res.paging.no_more.take();
                                 let mut g = Grid::new(res);
                                 g.more_session = Some(c.session.clone());
-                                g.more_error = no_more.map(|why| more_failed(&why, &again));
+                                (g.more_error, g.more_key) = (no_more.map(|why| more_rows_failed(&why)), again.clone());
                                 let title = result_tabs::title(&s, i + 1);
                                 let at = places.get(i);
                                 let follow = at.map_or_else(|| s.clone(), |x| x.sql.clone());
@@ -620,11 +621,12 @@ impl App {
         true
     }
 
-    /// How a grid that can't load more says to go on: the console's run key in the grid (App::rerun_result), a table tab's r
+    /// The key a grid that can't load more names to go on (Grid::more_key): the console's run key in the grid (App::rerun_result),
+    /// a table tab's r
     pub(crate) fn more_again(&self, console: bool) -> String {
         match console {
-            true => format!("{} in the grid runs it again", self.keys.keys(Action::Execute).first().map_or_else(|| "—".into(), |k| crate::keys::disp(k))),
-            false => "r runs it again".into(),
+            true => self.keys.keys(Action::Execute).first().map_or_else(|| "—".into(), |k| crate::keys::disp(k)),
+            false => "r".into(),
         }
     }
 
@@ -672,8 +674,8 @@ impl App {
                 }
                 Err(e) => {
                     // The result isn't complete: keep its "+" and say why no more rows came (status line, and the grid's bottom edge)
-                    let why = more_failed(&e, &again);
-                    g.more_error = Some(why.clone());
+                    let why = more_rows_failed(&e);
+                    (g.more_error, g.more_key) = (Some(why.clone()), again);
                     a.status = why;
                 }
             }
@@ -778,10 +780,4 @@ impl App {
             self.notice("Ran, with a warning".into(), w);
         }
     }
-}
-
-/// The line a grid keeps when it can't load more rows (a failed load-more, or a result that can't: #239): why, with how to go on
-/// (App::more_again)
-pub(crate) fn more_failed(why: &str, again: &str) -> String {
-    qurry_shared::errors::more_rows_failed(why).replacen(':', &format!(" ({again}):"), 1)
 }
