@@ -1294,7 +1294,11 @@ pub async fn object_index(p: &MySqlPool) -> AppResult<Vec<IndexEntry>> {
     Ok(rows.into_iter().map(|(schema, name, kind)| IndexEntry { schema, name, kind }).collect())
 }
 
-pub async fn full_text_search(p: &MySqlPool, r: &FtsRequest) -> AppResult<Vec<FtsHit>> {
+/// One statement per table in read-only transactions that span many tables (#264: START TRANSACTION, the SELECT and a
+/// ROLLBACK per table before), each begun again after FTS_TX_TABLES tables or FTS_TX_TIME. Held to `limits`; what became of
+/// every table is in the report
+pub async fn full_text_search(p: &MySqlPool, r: &FtsRequest, limits: &crate::meta::FtsLimits) -> AppResult<crate::meta::FtsReport> {
+    use crate::meta::{FTS_TX_TABLES, FTS_TX_TIME, FtsTable, fts_plan, fts_time_left};
     let schemas = if r.schemas.is_empty() && r.tables.is_empty() { vec![] } else { r.schemas.clone() };
     let mut cond_rel = Vec::new();
     if !schemas.is_empty() {
@@ -1304,10 +1308,12 @@ pub async fn full_text_search(p: &MySqlPool, r: &FtsRequest) -> AppResult<Vec<Ft
         cond_rel.push(format!("(c.table_schema = {} and c.table_name = {})", lit(s), lit(t)));
     }
     if cond_rel.is_empty() {
-        return Ok(vec![]);
+        return Ok(Default::default());
     }
-    let rows: Vec<(String, String, String, String)> = sqlx::query_as(&format!(
-        "select cast(c.table_schema as char), cast(c.table_name as char), cast(c.column_name as char), cast(c.data_type as char) \
+    // With the rows the engine estimates (a view has none)
+    let rows: Vec<(String, String, String, String, Option<i64>)> = sqlx::query_as(&format!(
+        "select cast(c.table_schema as char), cast(c.table_name as char), cast(c.column_name as char), cast(c.data_type as char), \
+                cast(case when t.table_type = 'BASE TABLE' then t.table_rows end as signed) \
          from information_schema.columns c join information_schema.tables t on t.table_schema = c.table_schema and t.table_name = c.table_name \
          where ({}) order by c.table_schema, c.table_name, c.ordinal_position",
         cond_rel.join(" or ")
@@ -1334,8 +1340,8 @@ pub async fn full_text_search(p: &MySqlPool, r: &FtsRequest) -> AppResult<Vec<Ft
             _ => format!("{lhs} like {}", rhs_wrap(lit(&format!("%{}%", esc(t))))),
         }
     };
-    let mut tables: Vec<(String, String, Vec<String>)> = Vec::new();
-    for (schema, table, col, ty) in rows {
+    let mut tables: Vec<FtsTable> = Vec::new();
+    for (schema, table, col, ty, estimate) in rows {
         let ty = ty.to_lowercase();
         let numeric = NUM.contains(&ty.as_str());
         let take = match r.columns.as_str() {
@@ -1345,30 +1351,67 @@ pub async fn full_text_search(p: &MySqlPool, r: &FtsRequest) -> AppResult<Vec<Ft
         };
         let c = if take { Some(cond(&col, numeric)) } else { None };
         match tables.last_mut() {
-            Some((s, t, cs)) if *s == schema && *t == table => cs.extend(c),
-            _ => tables.push((schema, table, c.into_iter().collect())),
+            Some(t) if t.schema == schema && t.table == table => t.conds.extend(c),
+            _ => tables.push(FtsTable { schema, table, conds: c.into_iter().collect(), rows: estimate.and_then(|n| u64::try_from(n).ok()) }),
         }
     }
-    let mut conn = p.acquire().await?;
-    let _ = conn.execute("SET SESSION max_execution_time = 15000").await;
-    let mut hits = Vec::new();
-    for (schema, table, conds) in tables.into_iter().filter(|t| !t.2.is_empty()) {
-        let where_clause = conds.join(" OR ");
-        let sql = format!("select * from {}.{} where {where_clause} limit {}", ident(&schema), ident(&table), r.limit.max(1));
-        // READ ONLY and rolled back: a view or function with side effects (an INSERT in a stored function) is refused, not committed
-        let res = match conn.execute("START TRANSACTION READ ONLY").await {
-            Ok(_) => run_on(&mut conn, &sql, r.limit.max(1)).await,
-            Err(e) => Err(e.into()),
+    let (tables, mut report) = fts_plan(r, limits, tables);
+    if tables.is_empty() {
+        return Ok(report);
+    }
+    // Closed when the search is dropped half-way (Cancel): its transaction and time limit never go back to the pool
+    let mut conn = crate::backend::pg::Unfinished(p.acquire().await?, true);
+    let started = Instant::now();
+    // The session's time limit (MariaDB has no max_execution_time: the SET fails and nothing limits a table there, as before)
+    let mut limit_ms = 0u128;
+    // The open transaction: its tables so far, when it began
+    let mut tx: Option<(usize, Instant)> = None;
+    let mut left = tables.iter();
+    for t in left.by_ref() {
+        let Some(time) = fts_time_left(limits, started).map(|d| d.as_millis()) else {
+            report.not_searched.push(t.name());
+            break;
         };
-        let _ = conn.execute("ROLLBACK").await;
-        match res {
-            Ok(result) if !result.rows.is_empty() => hits.push(FtsHit { schema, table, where_clause, result }),
-            Ok(_) => {}
-            Err(e) => crate::log!("[qurry] fts {schema}.{table}: {}", crate::logfile::error_kind(&e)),
+        if time != limit_ms {
+            let _ = conn.0.execute(format!("SET SESSION max_execution_time = {time}").as_str()).await;
+            limit_ms = time;
+        }
+        // READ ONLY and rolled back: a view or function with side effects (an INSERT in a stored function) is refused, not committed
+        match tx {
+            Some((n, at)) if n < FTS_TX_TABLES && at.elapsed() < FTS_TX_TIME => tx = Some((n + 1, at)),
+            _ => {
+                if tx.is_some() {
+                    conn.0.execute("ROLLBACK").await?;
+                }
+                conn.0.execute("START TRANSACTION READ ONLY").await?;
+                tx = Some((1, Instant::now()));
+            }
+        }
+        let where_clause = t.conds.join(" OR ");
+        let sql = format!("select * from {}.{} where {where_clause} limit {}", ident(&t.schema), ident(&t.table), r.limit.max(1));
+        match run_on(&mut conn.0, &sql, r.limit.max(1)).await {
+            Ok(result) => {
+                report.searched += 1;
+                if !result.rows.is_empty() {
+                    report.hits.push(FtsHit { schema: t.schema.clone(), table: t.table.clone(), where_clause, result });
+                }
+            }
+            Err(e) => {
+                crate::log!("[qurry] fts {}: {}", t.name(), crate::logfile::error_kind(&e));
+                // 3024: max_execution_time · 1969: MariaDB's max_statement_time · 1317: interrupted
+                match error_number(&e) {
+                    Some(3024 | 1969 | 1317) => report.timed_out.push(t.name()),
+                    _ if crate::app::is_conn_lost(&e) => return Err(e),
+                    _ => report.failed.push((t.name(), e.to_string())),
+                }
+            }
         }
     }
-    let _ = conn.execute("SET SESSION max_execution_time = 0").await;
-    Ok(hits)
+    report.not_searched.extend(left.map(FtsTable::name));
+    conn.0.execute("ROLLBACK").await?;
+    let _ = conn.0.execute("SET SESSION max_execution_time = 0").await;
+    conn.1 = false;
+    Ok(report)
 }
 
 #[cfg(test)]

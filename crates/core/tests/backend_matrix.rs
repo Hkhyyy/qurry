@@ -1518,3 +1518,134 @@ async fn mysql_reads_stop_at_the_limit() {
     assert_eq!(q(&st, "select count(*) from qm_bound.t where id <= 3").await.rows[0][0], json!(3));
     q(&st, "drop database qm_bound").await;
 }
+
+// ───────── Full-text search: one statement per table, held to limits (#264) ─────────
+
+/// 30 tables of ten rows, one with the needle
+fn fts_tables(schema: &str) -> Vec<String> {
+    let mut v: Vec<String> = (1..=30).flat_map(|i| [format!("create table {schema}.t{i} (id int, body varchar(40))"), format!("insert into {schema}.t{i} values (1, 'hay'), (2, '{}')", if i == 7 { "the needle" } else { "straw" })]).collect();
+    v.push(format!("create table {schema}.big (id int, body varchar(40))"));
+    v
+}
+
+fn fts_schema(schema: &str) -> qurry_core::meta::FtsRequest {
+    serde_json::from_value(json!({ "text": "needle", "mode": "contains", "matchCase": false, "columns": "text", "schemas": [schema], "limit": 10 })).unwrap()
+}
+
+/// A search sends one statement per table, in read-only transactions that span tables (#264: five per table before)
+#[tokio::test]
+#[ignore]
+async fn pg_full_text_search_is_one_statement_per_table() {
+    let Some(c) = pg_env() else { return };
+    let st = state(&c, None).await;
+    for s in ["drop schema if exists qm_fts_n cascade", "create schema qm_fts_n", "create extension if not exists pg_stat_statements"] {
+        q(&st, s).await;
+    }
+    for s in fts_tables("qm_fts_n") {
+        q(&st, &s).await;
+    }
+    q(&st, "select pg_stat_statements_reset()").await;
+    let hits = st.full_text_search(ID.into(), fts_schema("qm_fts_n")).await.unwrap();
+    assert_eq!(hits.iter().map(|h| h.table.as_str()).collect::<Vec<_>>(), ["t7"]);
+    let sent = q(&st, "select sum(calls)::int8 from pg_stat_statements where query not like '%pg_stat_statements%'").await.rows[0][0].as_i64().unwrap();
+    assert!((31..=45).contains(&sent), "{sent} statements for 31 tables");
+    q(&st, "drop schema qm_fts_n cascade").await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn mysql_full_text_search_is_one_statement_per_table() {
+    let Some(st) = my_state("qm_fts_n").await else { return };
+    for s in fts_tables("qm_fts_n") {
+        q(&st, &s).await;
+    }
+    let questions = || async { q(&st, "show global status like 'Questions'").await.rows[0][1].as_str().unwrap().parse::<i64>().unwrap() };
+    let before = questions().await;
+    let hits = st.full_text_search(ID.into(), fts_schema("qm_fts_n")).await.unwrap();
+    let sent = questions().await - before;
+    assert_eq!(hits.iter().map(|h| h.table.as_str()).collect::<Vec<_>>(), ["t7"]);
+    assert!((31..=50).contains(&sent), "{sent} statements for 31 tables");
+    q(&st, "drop database qm_fts_n").await;
+}
+
+/// A search held to limits (MCP) says what became of every table: one over the row estimate is skipped unless named, the
+/// tables past the cap and those the time didn't reach are listed, a table whose statement ran out of time is timed_out and
+/// one that fails is failed with the reason, and the tables after it are still searched. Never read as "no match"
+async fn full_text_search_limits(st: &AppState, schema: &str, mysql: bool) {
+    use qurry_core::meta::FtsLimits;
+    let secs = std::time::Duration::from_secs;
+    for s in fts_tables(schema) {
+        q(st, &s).await;
+    }
+    let digits = "(select 0 n union all select 1 union all select 2 union all select 3 union all select 4 union all select 5 union all select 6 union all select 7 union all select 8 union all select 9)";
+    q(st, &format!("insert into {schema}.big select a.n + b.n * 10 + c.n * 100, case when a.n + b.n + c.n = 0 then 'big needle' else 'hay' end from {digits} a, {digits} b, {digits} c")).await;
+    q(st, &if mysql { format!("analyze table {schema}.big, {schema}.t1, {schema}.t7") } else { format!("analyze {schema}.big") }).await;
+    if !mysql {
+        for i in 1..=30 {
+            q(st, &format!("analyze {schema}.t{i}")).await;
+        }
+    }
+    let search = |tables: Vec<(&str, &str)>, limits: FtsLimits| {
+        let mut r = fts_schema(schema);
+        r.tables = tables.into_iter().map(|(s, t)| (s.to_string(), t.to_string())).collect();
+        st.full_text_search_within(ID.into(), r, limits)
+    };
+    let hit = |r: &qurry_core::meta::FtsReport| r.hits.iter().map(|h| h.table.clone()).collect::<Vec<_>>();
+    let big = format!("{schema}.big");
+
+    // No limits (the apps): every table
+    let r = search(vec![], FtsLimits::default()).await.unwrap();
+    assert_eq!((hit(&r), r.searched, r.skipped.len() + r.not_searched.len() + r.timed_out.len() + r.failed.len()), (vec!["big".to_string(), "t7".into()], 31, 0));
+    // Over the row estimate: skipped with it, searched when named
+    let r = search(vec![], FtsLimits { max_rows: Some(100), ..Default::default() }).await.unwrap();
+    assert_eq!((hit(&r), r.searched, r.skipped.clone()), (vec!["t7".to_string()], 30, vec![(big.clone(), 1000)]));
+    let r = search(vec![(schema, "big")], FtsLimits { max_rows: Some(100), ..Default::default() }).await.unwrap();
+    assert_eq!((r.searched, r.skipped.len(), hit(&r).contains(&"big".to_string())), (31, 0, true));
+    // A table cap: the smallest first, the rest listed
+    let r = search(vec![], FtsLimits { max_tables: Some(30), ..Default::default() }).await.unwrap();
+    assert_eq!((r.searched, r.not_searched.clone(), hit(&r)), (30, vec![big.clone()], vec!["t7".to_string()]));
+    // No time: nothing searched, every table listed
+    let r = search(vec![], FtsLimits { budget: Some(secs(0)), ..Default::default() }).await.unwrap();
+    assert_eq!((r.searched, r.not_searched.len(), r.hits.len()), (0, 31, 0));
+
+    // A view that takes minutes and one that fails, after the tables (a view's size isn't known: last)
+    let failing = match mysql {
+        true => format!("create view {schema}.broken as select cast(json_extract(concat('{{', body), '$.a') as char) as body from {schema}.t1"),
+        false => format!("create view {schema}.broken as select (1 / (id - id))::text as body from {schema}.t1"),
+    };
+    let text = if mysql { "char" } else { "text" };
+    for s in [failing, format!("create view {schema}.slow as select cast(count(*) as {text}) as body from {schema}.big a, {schema}.big b, {schema}.big c, {schema}.big d")] {
+        q(st, &s).await;
+    }
+    let t = std::time::Instant::now();
+    let r = search(vec![], FtsLimits { budget: Some(secs(4)), ..Default::default() }).await.unwrap();
+    assert!(t.elapsed() < secs(12), "{:?}", t.elapsed());
+    assert_eq!(hit(&r), ["t7", "big"], "the smallest first");
+    assert_eq!(r.failed.iter().map(|f| f.0.clone()).collect::<Vec<_>>(), [format!("{schema}.broken")], "{:?}", r.failed);
+    assert!(!r.failed[0].1.is_empty());
+    assert_eq!((r.timed_out.clone(), r.not_searched.len(), r.searched), (vec![format!("{schema}.slow")], 0, 31), "{:?}", r.failed);
+    // The pool's connections are as they were: no time limit, no transaction, writes allowed
+    for _ in 0..3 {
+        q(st, &format!("insert into {schema}.t1 values (9, 'after')")).await;
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn pg_full_text_search_limits() {
+    let Some(c) = pg_env() else { return };
+    let st = state(&c, None).await;
+    for s in ["drop schema if exists qm_fts_l cascade", "create schema qm_fts_l"] {
+        q(&st, s).await;
+    }
+    full_text_search_limits(&st, "qm_fts_l", false).await;
+    q(&st, "drop schema qm_fts_l cascade").await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn mysql_full_text_search_limits() {
+    let Some(st) = my_state("qm_fts_l").await else { return };
+    full_text_search_limits(&st, "qm_fts_l", true).await;
+    q(&st, "drop database qm_fts_l").await;
+}

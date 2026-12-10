@@ -8,7 +8,7 @@ use crate::erd::{Columns, Erd, ErdColumn, ErdRelation, ErdTable};
 use crate::error::{AppError, AppResult};
 use crate::fake::{Col, Fk, TableShape, qualified, quoted_literals, type_args};
 use crate::hints::{Hint, HintReq};
-use crate::meta::{CompletionTable, FtsHit, FtsRequest, IndexEntry, SchemaInfo, SchemaObjects, TableDetail, TableStructure};
+use crate::meta::{CompletionTable, FtsRequest, IndexEntry, SchemaInfo, SchemaObjects, TableDetail, TableStructure};
 use crate::migrate::{self, Model, norm, qualify_refs};
 use crate::session::Session;
 use crate::store::{ConnectionConfig, DbKind};
@@ -58,8 +58,8 @@ impl Backend for MySqlPool {
         crate::mysql::object_index(self).await
     }
 
-    async fn full_text_search(&self, r: &FtsRequest) -> AppResult<Vec<FtsHit>> {
-        crate::mysql::full_text_search(self, r).await
+    async fn full_text_search(&self, r: &FtsRequest, limits: &crate::meta::FtsLimits) -> AppResult<crate::meta::FtsReport> {
+        crate::mysql::full_text_search(self, r, limits).await
     }
 
     async fn column_hints(&self, req: &HintReq) -> AppResult<Vec<Hint>> {

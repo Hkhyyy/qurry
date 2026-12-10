@@ -15,7 +15,7 @@ use crate::store::{ConnectionConfig, DbKind};
 use crate::transfer::{Exporter, Tx};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::{Executor, PgPool};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const REL_OID: &str = "(select c.oid from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = $1 and c.relname = $2)";
 
@@ -412,10 +412,16 @@ impl Backend for PgPool {
         Ok(rows.into_iter().map(|(schema, name, kind)| IndexEntry { schema, name, kind }).collect())
     }
 
-    async fn full_text_search(&self, r: &FtsRequest) -> AppResult<Vec<FtsHit>> {
-        // Target tables · columns and type class (S=string, N=number)
-        let rows: Vec<(String, String, String, String)> = sqlx::query_as(
-            "select n.nspname::text, c.relname::text, a.attname::text, t.typcategory::text \
+    /// One statement per table in read-only transactions that span many tables (#264: BEGIN, two SETs, the SELECT and a ROLLBACK
+    /// per table were 10,021 statements for 2,003 tables), each begun again after FTS_TX_TABLES tables or FTS_TX_TIME, and after
+    /// a table that fails. Held to `limits`; what became of every table is in the report
+    async fn full_text_search(&self, r: &FtsRequest, limits: &crate::meta::FtsLimits) -> AppResult<crate::meta::FtsReport> {
+        use crate::meta::{FTS_TX_TABLES, FTS_TX_TIME, FtsTable, fts_plan, fts_time_left};
+        use sqlx::Executor;
+        // Target tables · columns and type class (S=string, N=number), with the rows the last ANALYZE counted (a view has none)
+        let rows: Vec<(String, String, String, String, f64)> = sqlx::query_as(
+            "select n.nspname::text, c.relname::text, a.attname::text, t.typcategory::text, \
+                    case when c.relkind in ('r','m') then c.reltuples::float8 else -1 end \
              from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace \
              join pg_type t on t.oid = a.atttypid \
              where c.relkind in ('r','p','v','m') and not c.relispartition and a.attnum > 0 and not a.attisdropped \
@@ -427,8 +433,8 @@ impl Backend for PgPool {
         .fetch_all(self)
         .await?;
         let numeric_text = r.text.trim().parse::<f64>().is_ok();
-        let mut tables: Vec<(String, String, Vec<String>)> = Vec::new();
-        for (schema, table, col, cat) in rows {
+        let mut tables: Vec<FtsTable> = Vec::new();
+        for (schema, table, col, cat, estimate) in rows {
             let numeric = cat == "N";
             let take = match r.columns.as_str() {
                 "numeric" => numeric && numeric_text,
@@ -437,29 +443,69 @@ impl Backend for PgPool {
             };
             let cond = if take { Some(fts_cond(&col, numeric, r)) } else { None };
             match tables.last_mut() {
-                Some((s, t, conds)) if *s == schema && *t == table => conds.extend(cond),
-                _ => tables.push((schema, table, cond.into_iter().collect())),
+                Some(t) if t.schema == schema && t.table == table => t.conds.extend(cond),
+                _ => tables.push(FtsTable { schema, table, conds: cond.into_iter().collect(), rows: (estimate >= 0.0).then_some(estimate as u64) }),
             }
         }
-        let mut hits = Vec::new();
-        for (schema, table, conds) in tables.into_iter().filter(|t| !t.2.is_empty()) {
-            let where_clause = conds.join(" OR ");
-            let sql = format!("select * from {}.{} where {where_clause} limit {}", ident(&schema), ident(&table), r.limit.max(1));
-            // Per-statement timeout so one slow table doesn't stall everything
-            let mut tx = self.begin().await?;
-            // READ ONLY: a local write from a function called by a view is refused, not just rolled back (nextval, INSERT in a function).
-            // It doesn't stop what a function does on another connection (dblink): that needs a role without it (docs/mcp-security.md)
-            sqlx::query("set transaction read only").execute(&mut *tx).await?;
-            sqlx::query("set local statement_timeout = '15s'").execute(&mut *tx).await?;
-            let res = crate::db::run_on(&mut tx, &sql, r.limit.max(1)).await;
-            let _ = tx.rollback().await;
-            match res {
-                Ok(result) if !result.rows.is_empty() => hits.push(FtsHit { schema, table, where_clause, result }),
-                Ok(_) => {}
-                Err(e) => crate::log!("[qurry] fts {schema}.{table}: {}", crate::logfile::error_kind(&e)),
+        let (tables, mut report) = fts_plan(r, limits, tables);
+        if tables.is_empty() {
+            return Ok(report);
+        }
+        // READ ONLY: a local write from a function called by a view is refused, not just rolled back (nextval, INSERT in a function).
+        // It doesn't stop what a function does on another connection (dblink): that needs a role without it (docs/mcp-security.md).
+        // The statement timeout so one slow table doesn't stall everything
+        let begin = |ms: u128| format!("BEGIN READ ONLY; SET LOCAL statement_timeout = '{ms}ms'");
+        // Closed when the search is dropped half-way (Cancel): its open transaction never goes back to the pool
+        let mut conn = Unfinished(self.acquire().await?, true);
+        let started = Instant::now();
+        // The open transaction: its statement timeout, its tables so far, when it began
+        let mut tx: Option<(u128, usize, Instant)> = None;
+        let mut left = tables.iter();
+        for t in left.by_ref() {
+            let Some(time) = fts_time_left(limits, started).map(|d| d.as_millis()) else {
+                report.not_searched.push(t.name());
+                break;
+            };
+            match tx {
+                Some((ms, n, at)) if ms == time && n < FTS_TX_TABLES && at.elapsed() < FTS_TX_TIME => tx = Some((ms, n + 1, at)),
+                Some(_) => {
+                    conn.0.execute(format!("ROLLBACK; {}", begin(time)).as_str()).await?;
+                    tx = Some((time, 1, Instant::now()));
+                }
+                None => {
+                    conn.0.execute(begin(time).as_str()).await?;
+                    tx = Some((time, 1, Instant::now()));
+                }
+            }
+            let where_clause = t.conds.join(" OR ");
+            let sql = format!("select * from {}.{} where {where_clause} limit {}", ident(&t.schema), ident(&t.table), r.limit.max(1));
+            match crate::db::run_on(&mut conn.0, &sql, r.limit.max(1)).await {
+                Ok(result) => {
+                    report.searched += 1;
+                    if !result.rows.is_empty() {
+                        report.hits.push(FtsHit { schema: t.schema.clone(), table: t.table.clone(), where_clause, result });
+                    }
+                }
+                Err(e) => {
+                    crate::log!("[qurry] fts {}: {}", t.name(), crate::logfile::error_kind(&e));
+                    // 57014: the statement timeout (or a cancel)
+                    match &e {
+                        AppError::Db(sqlx::Error::Database(d)) if d.code().as_deref() == Some("57014") => report.timed_out.push(t.name()),
+                        _ if crate::app::is_conn_lost(&e) => return Err(e),
+                        _ => report.failed.push((t.name(), e.to_string())),
+                    }
+                    // The error ended the transaction
+                    conn.0.execute("ROLLBACK").await?;
+                    tx = None;
+                }
             }
         }
-        Ok(hits)
+        report.not_searched.extend(left.map(FtsTable::name));
+        if tx.is_some() {
+            conn.0.execute("ROLLBACK").await?;
+        }
+        conn.1 = false;
+        Ok(report)
     }
 
     async fn column_hints(&self, req: &HintReq) -> AppResult<Vec<Hint>> {
@@ -898,6 +944,18 @@ impl Backend for PgPool {
         .fetch_all(self)
         .await?;
         Ok(rows.into_iter().map(|(name, pk, generated)| audit::Col { name, pk, generated, binary: false }).collect())
+    }
+}
+
+/// A pooled connection used with a transaction or session settings of its own, closed in place of going back to the pool
+/// when it is dropped while they are on (`.1`): the work was cancelled half-way
+pub(crate) struct Unfinished<DB: sqlx::Database>(pub sqlx::pool::PoolConnection<DB>, pub bool);
+
+impl<DB: sqlx::Database> Drop for Unfinished<DB> {
+    fn drop(&mut self) {
+        if self.1 {
+            self.0.close_on_drop();
+        }
     }
 }
 
