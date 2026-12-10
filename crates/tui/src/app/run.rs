@@ -383,6 +383,7 @@ impl App {
             return;
         }
         c.running = true;
+        c.run_writes = !explain && stmts.iter().any(|s| !qurry_core::guard::is_read(s, kind));
         // While running, show Output (the SQL being run instead of the previous results)
         c.results.show(None);
         // The last run's error mark goes; this run's statements are where run_marked found them, on the lines it saw

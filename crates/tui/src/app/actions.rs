@@ -565,18 +565,25 @@ fn spawn_opener(url: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Every workspace's grids with pending edits and open transactions in one question (app/pending.rs); with no edits, only the
-/// transactions are asked about
+/// Every workspace's grids with pending edits, open transactions and statements still running in one question (app/pending.rs);
+/// with no edits, the transactions and the statements are asked about. Once quit is set, main stops what runs on the servers
+/// (AppState::cancel_running)
 fn quit(app: &mut App) {
     let n = app.pending_tabs(None).len();
+    let running = app.running_text();
     if app.ask_pending(app.pending_grids(&app.all_tab_ids()), "quitting", Some(n), |a| a.quit = true) {
+        if let (Some(Popup::Pending { text, .. }), Some(r)) = (&mut app.popup, running) {
+            text.push_str(&format!("\n\n{r}"));
+        }
         return;
     }
-    if n > 0 {
-        app.popup = Some(Popup::Confirm { opened: None, sql: None, text: format!("{n} console(s) have uncommitted changes. Roll them back and quit?"), on_yes: Box::new(|a| a.quit = true) });
-    } else {
-        app.quit = true;
-    }
+    let text = match (n, running) {
+        (0, None) => return app.quit = true,
+        (0, Some(r)) => format!("{r}\n\nQuit?"),
+        (_, None) => format!("{n} console(s) have uncommitted changes. Roll them back and quit?"),
+        (_, Some(r)) => format!("{r}\n\n{n} console(s) have uncommitted changes. Roll them back and quit?"),
+    };
+    app.popup = Some(Popup::Confirm { opened: None, sql: None, text, on_yes: Box::new(|a| a.quit = true) });
 }
 
 fn trust_ssh_host(app: &mut App) {
