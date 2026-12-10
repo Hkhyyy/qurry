@@ -19,7 +19,11 @@ impl Server {
         if kind == DbKind::Redis {
             self.redis_admin_report_allowed(&t, &sql).await?;
         }
-        let r = st.run_read_only(t, sql, limit).await.map_err(e)?;
+        let mut r = st.run_read_only(t, sql, limit).await.map_err(e)?;
+        // Redis reads are measured before they run (redis_read::check_budget); the others after: long values cut, the answer bounded
+        if kind != DbKind::Redis {
+            qurry_core::redis_read::bound_answer(&mut r).map_err(e)?;
+        }
         Ok(result_json(&r))
     }
 
@@ -103,7 +107,7 @@ pub(super) fn result_json(r: &QueryResult) -> Value {
         "truncated": r.truncated,
         "elapsed_ms": r.elapsed_ms
     });
-    // Redis: values cut at redis_read::VALUE_MAX, as [row, column]
+    // Values cut at redis_read::VALUE_MAX, as [row, column]
     if !r.cut.is_empty() {
         v["cut"] = json!(r.cut);
     }

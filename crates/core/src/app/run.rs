@@ -126,7 +126,8 @@ impl AppState {
             },
             // It ran (and may be committed): a log failure now is a warning, so nobody runs it again
             Ok(mut q) => {
-                let warnings: Vec<String> = ended.into_iter().chain(logged.err().map(|e| e.to_string())).collect();
+                // With what the read said of its values (db::pg_values)
+                let warnings: Vec<String> = q.warning.take().into_iter().chain(ended).chain(logged.err().map(|e| e.to_string())).collect();
                 q.warning = (!warnings.is_empty()).then(|| warnings.join(". "));
                 Ok(q)
             }

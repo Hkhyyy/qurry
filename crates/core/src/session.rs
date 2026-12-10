@@ -65,6 +65,12 @@ pub struct PgSession {
     /// A connection of its own reading an earlier result again (Session::reread `own`): the search_path to set back before it goes
     /// back to the pool
     restore_path: Option<String>,
+    /// The cursor was declared as the statement is, with nothing known of its columns (whole values: no describe): its first rows
+    /// say whether one needs the server's text (fetch_chunk)
+    probing: bool,
+    /// The statement the cursor is of has such a column: declared through the wrap, whatever the cut (rewrap). With its text,
+    /// so the next run of it is declared so at once
+    text_wrap: Option<String>,
 }
 
 /// How a cursor wrapped by cut_projection reads a column
@@ -80,32 +86,37 @@ pub(crate) enum CutAs {
     Bytes,
 }
 
-/// The cursor's statement that reads long values cut (#183): `SELECT <proj> FROM (<query>) AS qurry_page(c1, c2, …)`, each column
-/// named as in the query again. The positional names take duplicate and empty ones. columns = the query's (described). None when
-/// cut is 0 or no column needs it
+/// The statement that reads long values cut (#183) and has the server write as text the values db::pg_value has no decoder for
+/// (#242): `SELECT <proj> FROM (<query>) AS qurry_page(c1, c2, …)`, each column named as in the query again. The positional
+/// names take duplicate and empty ones. columns = the query's (described). cut 0: whole values, only the server's text. None
+/// when no column needs either
 pub(crate) fn cut_projection(query: &str, columns: &[ColumnInfo], cut: usize) -> Option<(String, Vec<CutAs>)> {
-    if cut == 0 {
-        return None;
-    }
     let k = cut + 1;
+    let mut wrapped = false;
     let (exprs, how): (Vec<String>, Vec<CutAs>) = columns
         .iter()
         .enumerate()
         .map(|(i, c)| {
             let n = format!("c{}", i + 1);
             let (e, how) = match c.type_name.to_uppercase().as_str() {
-                "TEXT" | "VARCHAR" | "NAME" | "CITEXT" | "XML" => (format!("pg_catalog.left({n}::text, {k})"), CutAs::Text),
+                // What db::pg_value decodes itself, and shows in its own form (numbers, dates, their arrays); every type when nothing is cut
+                _ if cut == 0 && crate::db::decodes(&c.type_name) => (n, CutAs::Whole),
+                "TEXT" | "VARCHAR" | "NAME" | "XML" => (format!("pg_catalog.left({n}::text, {k})"), CutAs::Text),
+                // An extension's type, known by its name alone: through its output function, never a cast (a cast to text of a
+                // type someone else named citext is their function)
+                "CITEXT" => (format!("CASE WHEN {n} IS DISTINCT FROM NULL THEN pg_catalog.left(pg_catalog.format('%s', {n}), {k}) END"), CutAs::Text),
                 // char(n), which sqlx names CHAR (the one-byte "char" is "CHAR" in quotes, read as any other type below): its cast to text drops the
                 // padding db::pg_value shows, its output function keeps it
                 "CHAR" | "BPCHAR" => (format!("pg_catalog.left(pg_catalog.textin(pg_catalog.bpcharout({n})), {k})"), CutAs::Text),
                 "JSON" | "JSONB" => (format!("pg_catalog.left({n}::text, {k})"), CutAs::Json),
                 "BYTEA" => (format!("pg_catalog.substring({n}, 1, 65)"), CutAs::Bytes),
-                // What db::pg_value decodes itself, and shows in its own form (numbers, dates, their arrays)
                 _ if crate::db::decodes(&c.type_name) => (n, CutAs::Whole),
                 // Any other type (arrays, interval, ranges, composites, …) as the server prints it: format's %s is the type's
                 // output function (a cast to text is not, for inet), and says '' for NULL
+                _ if cut == 0 => (format!("CASE WHEN {n} IS DISTINCT FROM NULL THEN pg_catalog.format('%s', {n}) END"), CutAs::Whole),
                 _ => (format!("CASE WHEN {n} IS DISTINCT FROM NULL THEN pg_catalog.left(pg_catalog.format('%s', {n}), {k}) END"), CutAs::Text),
             };
+            wrapped |= e != format!("c{}", i + 1);
             let named = match c.name.is_empty() {
                 true => e,
                 false => format!("{e} AS {}", crate::sql::quote_ident(crate::store::DbKind::Postgres, &c.name)),
@@ -113,7 +124,7 @@ pub(crate) fn cut_projection(query: &str, columns: &[ColumnInfo], cut: usize) ->
             (named, how)
         })
         .unzip();
-    if how.iter().all(|h| *h == CutAs::Whole) {
+    if !wrapped {
         return None;
     }
     let names = (1..=columns.len()).map(|i| format!("c{i}")).collect::<Vec<_>>().join(", ");
@@ -346,7 +357,7 @@ impl PgSession {
     pub async fn open(pool: &PgPool) -> AppResult<Self> {
         let mut conn = pool.acquire().await?;
         let pid: i32 = sqlx::query_scalar("select pg_backend_pid()").fetch_one(&mut *conn).await?;
-        Ok(Self { conn, pid, cursor_open: false, cursor_sql: String::new(), columns: Vec::new(), origins: Vec::new(), manual: false, in_tx: false, changed: false, reads_outside_tx: false, cursor_used: std::time::SystemTime::now(), idle_closed: false, fetched: 0, zone: None, zone_set: false, abandoned: false, cut: 0, cut_cols: Vec::new(), cut_at: 0, reread: false, restore_path: None })
+        Ok(Self { conn, pid, cursor_open: false, cursor_sql: String::new(), columns: Vec::new(), origins: Vec::new(), manual: false, in_tx: false, changed: false, reads_outside_tx: false, cursor_used: std::time::SystemTime::now(), idle_closed: false, fetched: 0, zone: None, zone_set: false, abandoned: false, cut: 0, cut_cols: Vec::new(), cut_at: 0, reread: false, restore_path: None, probing: false, text_wrap: None })
     }
 
     /// keep-alive: so idle session connections are not dropped
@@ -535,6 +546,7 @@ impl PgSession {
         }
         if is_select_like(sql) {
             self.columns.clear();
+            self.text_wrap = self.text_wrap.take().filter(|t| t == sql);
             match self.declare(strip_trailing_semicolon(sql)).await {
                 Ok(_) => {
                     self.cursor_sql = sql.to_string();
@@ -567,13 +579,34 @@ impl PgSession {
 
     /// Short transaction for the cursor. Inside a user transaction (Manual, or BEGIN run directly in Auto), protected by a savepoint;
     /// a read before Manual mode's transaction opens (reading_first) can't write. With a cut (Session::set_cut) long values are read
-    /// cut (declare_cut). An error leaves the cursor's transaction or savepoint open, for the caller to roll back
+    /// cut and the values db::pg_value has no decoder for as the server's text (declare_cut); so is a statement known to have
+    /// such values (text_wrap). Else it is declared as it is, in one round trip, and its first rows tell (probing). An error
+    /// leaves the cursor's transaction or savepoint open, for the caller to roll back
     async fn declare(&mut self, query: &str) -> AppResult<()> {
         self.cut_cols.clear();
-        if self.cut > 0 {
+        self.probing = false;
+        if self.cut > 0 || self.text_wrap.is_some() {
             return self.declare_cut(query).await;
         }
-        Ok(self.declare_as(query, false).await?)
+        self.declare_as(query, false).await?;
+        self.probing = true;
+        Ok(())
+    }
+
+    /// The cursor, declared as the statement is, read a column that needs the server's text: what it opened is rolled back (with
+    /// whatever the first rows' functions did) and the statement declared again through the wrap, to be read from where the
+    /// cursor began (its start, or after the rows read before a reopen).
+    /// The price of no describe before every whole-value read: this statement's first rows are read twice, this once
+    async fn rewrap(&mut self) -> AppResult<()> {
+        let query = if self.fetched == 0 { strip_trailing_semicolon(&self.cursor_sql).to_string() } else { self.after_fetched() };
+        self.rollback().await;
+        self.text_wrap = Some(self.cursor_sql.clone());
+        self.columns.clear();
+        if let Err(e) = self.declare(&query).await {
+            self.rollback().await;
+            return Err(self.refused(e));
+        }
+        Ok(())
     }
 
     /// The statement that opens the cursor's transaction, or its savepoint in the user's
@@ -591,7 +624,7 @@ impl PgSession {
     /// cut_projection; one that can't be described or wrapped (several statements, a data-modifying WITH, …) is declared as it is.
     /// In the user's transaction under the savepoint first: a statement that fails to parse would abort it.
     /// Round trips before the first FETCH: the describe, sqlx's Close of it, the DECLARE (and the SAVEPOINT first in the user's
-    /// transaction), against one DECLARE without the cut
+    /// transaction)
     async fn declare_cut(&mut self, query: &str) -> AppResult<()> {
         let opened = self.user_tx();
         if opened {
@@ -630,17 +663,9 @@ impl PgSession {
         }
     }
 
-    /// The statement's columns as the server describes it now. sqlx's prepare keeps a named statement in the connection's cache and
-    /// answers a text it holds from there: the cache is emptied before (a text described on a 0-row result before an ALTER TABLE
-    /// would come back with its old columns) and after (so it holds nothing between runs, and the clear before costs no round
-    /// trip). sqlx has no public way to close one statement: the clear drops every statement cached on this session's connection
+    /// The statement's columns as the server describes it now (pg_text::describe_fresh)
     async fn describe_fresh<'q>(&mut self, query: &'q str) -> AppResult<sqlx::postgres::PgStatement<'q>> {
-        sqlx::Connection::clear_cached_statements(&mut *self.conn).await?;
-        let st = (&mut *self.conn).prepare(query).await;
-        let cleared = sqlx::Connection::clear_cached_statements(&mut *self.conn).await;
-        let st = st?;
-        cleared?;
-        Ok(st)
+        Ok(crate::backend::pg_text::describe_fresh(&mut self.conn, query).await?)
     }
 
     /// DECLARE the cursor, in its transaction (cursor_tx) unless that is open already
@@ -763,9 +788,10 @@ impl PgSession {
         // Chunks until `limit` rows are in or their values reach db::PAGE_BYTES (#194): a page stopped early has more to load.
         // One FETCH when the described columns bound the row size and the whole page fits at that size
         let mut budget = crate::db::PageBudget::new(crate::db::row_bound(&self.columns, &self.cut_cols, self.cut_at, fixed_bytes));
-        let (mut data, mut done) = (Vec::new(), false);
+        let (mut data, mut done, mut warning) = (Vec::new(), false, None);
         while let Some(n) = budget.next(limit - data.len()) {
-            let chunk = self.fetch_chunk(n).await?;
+            let (chunk, note) = self.fetch_chunk(n).await?;
+            warning = warning.or(note);
             budget.add(&chunk);
             done = chunk.len() < n;
             data.extend(chunk);
@@ -777,18 +803,18 @@ impl PgSession {
         if done {
             self.close_cursor().await;
         }
-        Ok(QueryResult { cut, ..query_result(self.columns.clone(), data, 0, !done, start, true) })
+        Ok(QueryResult { cut, warning, ..query_result(self.columns.clone(), data, 0, !done, start, true) })
     }
 
-    /// The next `n` rows of the open cursor, decoded (the columns read from the first ones, or described when there are none)
-    async fn fetch_chunk(&mut self, n: usize) -> AppResult<Vec<Vec<Value>>> {
-        let rows: Vec<PgRow> = match sqlx::query(&format!("FETCH {n} FROM {CURSOR}")).persistent(false).fetch_all(&mut *self.conn).await {
-            Ok(r) => r,
-            Err(e) => {
-                self.rollback().await;
-                return Err(self.refused(e.into()));
-            }
-        };
+    /// The next `n` rows of the open cursor, decoded (the columns read from the first ones, or described when there are none),
+    /// and what db::pg_values says of them
+    async fn fetch_chunk(&mut self, n: usize) -> AppResult<(Vec<Vec<Value>>, Option<String>)> {
+        let mut rows = self.fetch_rows(n).await?;
+        // The first rows of a statement declared as it is: a column with no decoder here has the statement declared again
+        if std::mem::take(&mut self.probing) && rows.first().is_some_and(|r| cut_projection("", &pg_columns(r), 0).is_some()) {
+            self.rewrap().await?;
+            rows = self.fetch_rows(n).await?;
+        }
         if self.columns.is_empty() {
             (self.columns, self.origins) = match rows.first() {
                 Some(r) => (pg_columns(r), pg_origins(r.columns())),
@@ -806,14 +832,39 @@ impl PgSession {
         Ok(pg_values(&mut self.conn, &self.columns, &rows, &mut self.zone, true).await)
     }
 
+    /// The next `n` rows of the open cursor
+    async fn fetch_rows(&mut self, n: usize) -> AppResult<Vec<PgRow>> {
+        match sqlx::query(&format!("FETCH {n} FROM {CURSOR}")).persistent(false).fetch_all(&mut *self.conn).await {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                self.rollback().await;
+                Err(self.refused(e.into()))
+            }
+        }
+    }
+
     /// A read of whole values (AppState::fetch_values): under a savepoint while a transaction is open in the session (the user's, or
-    /// the cursor's own), so a read that fails never aborts it nor closes the open cursor
+    /// the cursor's own), so a read that fails never aborts it nor closes the open cursor. Once more when the connection's
+    /// statement cache was out of date (pg_text::stale)
     async fn read_values(&mut self, sql: &str) -> AppResult<QueryResult> {
+        let r = self.read_values_once(sql).await;
+        if r.as_ref().is_err_and(crate::backend::pg_text::stale_app) {
+            sqlx::Connection::clear_cached_statements(&mut *self.conn).await?;
+            return self.read_values_once(sql).await;
+        }
+        r
+    }
+
+    async fn read_values_once(&mut self, sql: &str) -> AppResult<QueryResult> {
         let tx = self.in_tx || self.cursor_open;
         if tx {
             self.conn.execute(VALUES_SAVEPOINT[0]).await?;
         }
-        let r = run_direct_on(&mut self.conn, sql, usize::MAX, Instant::now(), &mut self.zone, tx).await;
+        // The server writes the values db::pg_value has no decoder for (an array cut in the grid), as the page's wrap does
+        let r = match crate::backend::pg_text::wrap(&mut self.conn, sql, tx).await {
+            Ok(wrapped) => run_direct_on(&mut self.conn, wrapped.sql(sql), usize::MAX, Instant::now(), &mut self.zone, tx).await,
+            Err(e) => Err(e.into()),
+        };
         if tx {
             end_savepoint(&mut self.conn, &VALUES_SAVEPOINT[1..], r.is_ok()).await?;
         }
@@ -852,8 +903,8 @@ async fn run_direct_on(conn: &mut PgConnection, sql: &str, limit: usize, start: 
             }
         }
     }
-    let rows = pg_values(conn, &columns, &rows, zone, tx).await;
-    Ok(query_result(columns, rows, affected, truncated, start, has_rs))
+    let (rows, warning) = pg_values(conn, &columns, &rows, zone, tx).await;
+    Ok(QueryResult { warning, ..query_result(columns, rows, affected, truncated, start, has_rs) })
 }
 
 /// Undo snapshot inside the open transaction, under a savepoint: if it fails, the transaction carries on as it was (PostgreSQL would abort it)
@@ -1329,16 +1380,21 @@ mod tests {
             "SELECT pg_catalog.left(c1::text, 65) AS t, pg_catalog.left(c2::text, 65) AS v, \
              pg_catalog.left(pg_catalog.textin(pg_catalog.bpcharout(c3)), 65) AS b, pg_catalog.left(c4::text, 65) AS j, \
              pg_catalog.left(c5::text, 65) AS jb, pg_catalog.left(c6::text, 65) AS x, pg_catalog.substring(c7, 1, 65) AS \"by\", \
-             CASE WHEN c8 IS DISTINCT FROM NULL THEN pg_catalog.left(pg_catalog.format('%s', c8), 65) END AS arr, c9 AS i, c10 AS ts, c11 AS u, pg_catalog.left(c12::text, 65) AS ci, pg_catalog.left(pg_catalog.textin(pg_catalog.bpcharout(c13)), 65) AS c, \
+             CASE WHEN c8 IS DISTINCT FROM NULL THEN pg_catalog.left(pg_catalog.format('%s', c8), 65) END AS arr, c9 AS i, c10 AS ts, c11 AS u, \
+             CASE WHEN c12 IS DISTINCT FROM NULL THEN pg_catalog.left(pg_catalog.format('%s', c12), 65) END AS ci, pg_catalog.left(pg_catalog.textin(pg_catalog.bpcharout(c13)), 65) AS c, \
              CASE WHEN c14 IS DISTINCT FROM NULL THEN pg_catalog.left(pg_catalog.format('%s', c14), 65) END AS q, c15 AS da, \
              CASE WHEN c16 IS DISTINCT FROM NULL THEN pg_catalog.left(pg_catalog.format('%s', c16), 65) END AS iv, c17 AS vec \
              FROM (\nselect * from t -- tail\n) AS qurry_page(c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15, c16, c17)"
         );
         use CutAs::*;
         assert_eq!(how, [Text, Text, Text, Json, Json, Text, Bytes, Text, Whole, Whole, Whole, Text, Text, Text, Whole, Text, Whole]);
-        // Nothing to cut: no wrap. Cut 0: nothing built
+        // Nothing to cut: no wrap. Cut 0: whole values, only the server's text of the types with no decoder
         assert_eq!(cut_projection("select 1", &cols(&[("i", "INT4"), ("u", "UUID")]), 64), None);
-        assert_eq!(cut_projection("select * from t", &c, 0), None);
+        assert_eq!(cut_projection("select * from t", &c[..7], 0), None);
+        let (sql, how) = cut_projection("q", &c[5..9], 0).unwrap();
+        assert_eq!(sql, "SELECT c1 AS x, c2 AS \"by\", CASE WHEN c3 IS DISTINCT FROM NULL THEN pg_catalog.format('%s', c3) END AS arr, c4 AS i FROM (\nq\n) AS qurry_page(c1, c2, c3, c4)");
+        assert_eq!(how, [Whole; 4]);
+        assert_eq!(cut_projection("q", &cols(&[("ci", "citext"), ("x", "xml")]), 0), None);
     }
 
     /// Duplicate names (a join's two ids) and an empty one go through the positional names; quoted names stay quoted

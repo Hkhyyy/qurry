@@ -16,6 +16,9 @@ describe("inList", () => {
   it("numeric columns are decided by type: numeric / bigint arriving as text stay unquoted (value as is)", () => {
     expect(inList([["1234.50"], ["12345678901234567890"]], ["numeric"])).toBe("(1234.50, 12345678901234567890)");
     expect(inList([["1"]], ["int8"])).toBe("(1)");
+    // A PostgreSQL real is quoted: bare, 0.1 is a double precision number that no real equals
+    expect(inList([[0.1]], ["FLOAT4"])).toBe("('0.1')");
+    expect(inList([[0.1]], ["FLOAT8"])).toBe("(0.1)");
     expect(inList([["NaN"]], ["numeric"])).toBe("('NaN')");
     // Quoted if it's a text column even if it looks numeric (phone numbers 010…, leading 0 in postal codes)
     expect(inList([["010"]], ["varchar"])).toBe("('010')");
