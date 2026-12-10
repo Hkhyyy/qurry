@@ -1,5 +1,6 @@
 //! PostgreSQL: pg_catalog queries, connecting (TLS rules), MCP reads in a READ ONLY transaction, batches, and the jobs (schema compare,
 //! migrations, import, undo columns). The console session is crate::session::PgSession
+use super::read_limit::{self, ReadConn};
 use super::{Backend, Snapshots};
 use crate::audit;
 use crate::db::QueryResult;
@@ -704,16 +705,16 @@ impl Backend for PgPool {
     }
 
     async fn run_read_only(&self, sql: &str, limit: usize) -> AppResult<QueryResult> {
-        let mut tx = begin_read_only(self).await?;
-        let r = crate::db::run_on(&mut tx, sql, limit).await;
-        let _ = tx.rollback().await;
+        let mut conn = begin_read_only(self).await?;
+        let Some(r) = read_limit::within(crate::db::run_on(&mut conn, sql, limit)).await else { return Err(read_limit::over_limit()) };
+        end_read_only(conn).await;
         r
     }
 
     async fn export_read_only(&self, sql: &str, out: &mut Exporter) -> AppResult<()> {
-        let mut tx = begin_read_only(self).await?;
-        let r = crate::db::export_pg_on(&mut tx, self, sql, out).await;
-        let _ = tx.rollback().await;
+        let mut conn = begin_read_only(self).await?;
+        let Some(r) = read_limit::within(crate::db::export_pg_on(&mut conn, self, sql, out)).await else { return Err(read_limit::over_limit()) };
+        end_read_only(conn).await;
         r
     }
 
@@ -835,14 +836,24 @@ impl Backend for PgPool {
     }
 }
 
-/// The transaction MCP reads and MCP CSV exports run in (the caller rolls it back): READ ONLY, 60 seconds (so queries sent by others
-/// do not hold the server for long), string parsing that matches guard (even if the server or role sets standard_conforming_strings = off)
-async fn begin_read_only(pool: &PgPool) -> AppResult<sqlx::Transaction<'static, sqlx::Postgres>> {
-    let mut tx = pool.begin().await?;
-    tx.execute("SET TRANSACTION READ ONLY").await?;
-    tx.execute("SET LOCAL statement_timeout = '60s'").await?;
-    tx.execute("SET LOCAL standard_conforming_strings = on").await?;
-    Ok(tx)
+/// The transaction MCP reads and MCP CSV exports run in (end_read_only rolls it back): READ ONLY, 60 seconds (so queries sent by others
+/// do not hold the server for long), string parsing that matches guard (even if the server or role sets standard_conforming_strings = off).
+/// One round trip, which also tells the backend's pid: read_limit stops the statement by it
+pub(super) async fn begin_read_only(pool: &PgPool) -> AppResult<ReadConn<sqlx::Postgres>> {
+    use sqlx::Row;
+    const BEGIN: &str = "BEGIN READ ONLY; SET LOCAL statement_timeout = '60s'; SET LOCAL standard_conforming_strings = on; SELECT pg_catalog.pg_backend_pid()";
+    let mut conn = ReadConn::new(pool.acquire().await?, crate::db::Pool::Pg(pool.clone()));
+    conn.id = conn.fetch_one(sqlx::raw_sql(BEGIN)).await?.try_get::<i32, _>(0)? as i64;
+    Ok(conn)
+}
+
+/// Roll back, and release what a rollback leaves on the session: advisory locks a function took (#265; the guard refuses the
+/// pg_advisory_* calls themselves). Settings, temporary tables and LISTEN go with the rollback. One round trip; the connection
+/// goes back to the pool only when it worked
+async fn end_read_only(mut conn: ReadConn<sqlx::Postgres>) {
+    if conn.execute("ROLLBACK; SELECT pg_catalog.pg_advisory_unlock_all()").await.is_ok() {
+        conn.keep().await;
+    }
 }
 
 /// Connect to `host`:`port`: the server, or the SSH tunnel's local port (db::connect_via)
