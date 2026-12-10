@@ -24,6 +24,8 @@ mod count;
 pub use count::*;
 mod kept;
 use kept::*;
+mod quit;
+pub use quit::*;
 
 pub struct SessionEntry {
     pub conn_id: String,

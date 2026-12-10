@@ -289,6 +289,12 @@ pub fn kill_on_panic() {
 
 /// Waits for SIGTERM / SIGINT / SIGHUP (an MCP host stopping the server, the terminal closing), stops the SSM processes and exits
 pub async fn kill_on_signals() {
+    kill_on_signals_after(async {}).await
+}
+
+/// kill_on_signals, with `before` run once the signal came and before the tunnels stop (the apps' AppState::cancel_running: its
+/// cancels go through them)
+pub async fn kill_on_signals_after(before: impl std::future::Future<Output = ()>) {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -298,9 +304,12 @@ pub async fn kill_on_signals() {
             _ = int.recv() => libc::SIGINT,
             _ = hup.recv() => libc::SIGHUP,
         };
+        before.await;
         kill_all();
         std::process::exit(128 + code);
     }
+    #[cfg(not(unix))]
+    drop(before);
 }
 
 fn cli_missing() -> AppError {
