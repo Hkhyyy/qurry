@@ -410,6 +410,29 @@ export const PendingChangesInTransaction: S = {
     />
   ),
 };
+/** Quitting while statements run (#262, features/workspaces/quit): one line, Cancel · Quit, focus on Cancel; the app then cancels
+ *  them on the servers as it ends */
+export const QuitStatementsRunning: S = {
+  parameters: { layout: "fullscreen" },
+  render: () => <OpenConfirm message="2 statements are still running: quitting stops them." okLabel="Quit" />,
+};
+/** A run that isn't a plain read: what stopping it does, and Quit in red */
+export const QuitStatementsRunningWrite: S = {
+  parameters: { layout: "fullscreen" },
+  render: () => <OpenConfirm message="1 statement is still running: quitting stops it. It may change data: what it has done so far is rolled back." okLabel="Quit" danger />,
+};
+/** With unsaved edits and an open transaction: still one question, the statements named last */
+export const QuitStatementsRunningWithEdits: S = {
+  parameters: { layout: "fullscreen" },
+  render: () => (
+    <OpenChoose
+      title="Pending changes"
+      message={"3 pending changes are not saved to the database. Submit or discard them before quitting?\n\nA console has uncommitted changes: quitting rolls them back.\n\n2 statements are still running: quitting stops them. 1 of them may change data: what a stopped one has done so far is rolled back."}
+      okLabel="Submit"
+      altLabel="Discard"
+    />
+  ),
+};
 /** Run a statement with user parameters (#173, askParams): a field per name in order, the last values offered again, the first one
  *  focused; the statement below with the names marked (':notaparam' in a string, the -- :c comment and ::int casts are not asked).
  *  Enter in any field runs, Esc cancels */

@@ -1029,8 +1029,8 @@ pub async fn install_update(app: tauri::AppHandle, ready: State<'_, DownloadedUp
     let Some((update, bytes)) = ready.0.lock().unwrap_or_else(|e| e.into_inner()).take() else {
         return Err(crate::error::AppError::Msg("Update failed: nothing downloaded. Try again.".into()));
     };
-    // restart() exits without RunEvent::Exit: stop the AWS SSM tunnels' aws CLI first
-    qurry_core::ssm::kill_all();
+    // restart() exits without RunEvent::Exit: stop what runs on the servers (#262) and the AWS SSM tunnels' aws CLI first
+    crate::before_restart(&app).await;
     // and save the window frame, which the window-state plugin saves on RunEvent::Exit (#206)
     {
         use tauri_plugin_window_state::AppHandleExt;
