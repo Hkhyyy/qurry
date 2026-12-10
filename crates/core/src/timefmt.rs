@@ -4,7 +4,7 @@ use std::ops::RangeInclusive;
 use std::time::SystemTime;
 use time::{Date, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset};
 
-/// The years chrono could hold: a value outside them showed as its type (<TIMESTAMP>), and still does
+/// The years chrono could hold: a PostgreSQL value outside them is read as the server's text (backend::pg_text, #242)
 const YEARS: RangeInclusive<i32> = -262_143..=262_142;
 
 pub(crate) fn in_range(d: Date) -> bool {
