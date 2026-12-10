@@ -68,7 +68,7 @@ Qurry passes data to the client as it is. It does not look for or remove instruc
 - **Prompt injection.** See above. Limit what the agent can reach instead.
 - **An agent with shell or file access.** The MCP setting only governs requests to `qurry-mcp`. An agent that can run commands as you can start `qurry-mcp --allow-write` itself, run `qurry-tui`, or edit the config folder — the same as any program you run.
 - **Database permissions.** A database user that may drop tables, read server files or call other servers can still be used for that through anything the checks don't know about. That is why MCP should get its own least-privilege user.
-- **Load.** A read can still be expensive. On PostgreSQL and MySQL, `query`, `explain` and `export_csv` stop after 60 s, and `full_text_search` after 15 s per table, so one call on a schema with many tables can take minutes. Nothing limits how many calls the agent sends.
+- **Load.** A read can still be expensive. On PostgreSQL and MySQL, `query`, `explain` and `export_csv` stop after 60 s, and `full_text_search` after 15 s per table, so one call on a schema with many tables can take minutes. `query` makes the server produce at most its row limit plus one row for a `SELECT`, and an `export_csv` that ends at its size cap ends the statement; a statement that must read a whole table to answer (a sort, an unindexed filter) still does. Nothing limits how many calls the agent sends.
 - **Other programs on your computer.** Anything that runs as you can start `qurry-mcp` and get the same access.
 
 ## Recommendations

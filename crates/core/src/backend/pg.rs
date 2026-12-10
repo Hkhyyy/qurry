@@ -694,7 +694,9 @@ impl Backend for PgPool {
 
     // ───── Running: db.rs · session.rs · app.rs ─────
 
-    /// A query's values with no decoder here come as the server's text (pg_text::wrap), under the statement's own columns.
+    /// A query's values with no decoder here come as the server's text, under the statement's own columns, and a plain read is
+    /// held to `limit` rows on the server (pg_text::wrap). A read that isn't (a locking read, a function with side effects) and
+    /// is cut off at the limit isn't read to its end: its connection is closed, which stops it on the server (#260).
     /// Run again, once, when the connection's statement cache was out of date (pg_text::stale); so are the three below
     async fn run_query(&self, sql: &str, limit: usize) -> AppResult<QueryResult> {
         let mut conn = self.acquire().await?;
@@ -703,9 +705,14 @@ impl Backend for PgPool {
             sqlx::Connection::clear_cached_statements(&mut *conn).await?;
             r = run_wrapped(&mut conn, self, sql, limit).await;
         }
-        r
+        let (r, unread) = r?;
+        if unread {
+            conn.close_on_drop();
+        }
+        Ok(r)
     }
 
+    /// An export that stops before its statement ends (an error, Cancel, a size cap) closes its connection, as run_query
     async fn export(&self, sql: &str, out: &mut Exporter) -> AppResult<()> {
         let mut conn = self.acquire().await?;
         let mut r = crate::db::export_pg_on(&mut conn, self, sql, out, false).await;
@@ -713,11 +720,15 @@ impl Backend for PgPool {
             sqlx::Connection::clear_cached_statements(&mut *conn).await?;
             r = crate::db::export_pg_on(&mut conn, self, sql, out, false).await;
         }
+        if r.is_err() {
+            conn.close_on_drop();
+        }
         r
     }
 
-    /// As run_query, the wrap inside the read-only transaction too. Without a savepoint (two round trips for every query with
-    /// such a column): a wrap that doesn't parse ends the transaction, and the statement runs as it is in a new one
+    /// As run_query, in the read-only transaction: every query is held to the limit there (the guard let only reads in), without a
+    /// savepoint (two round trips for every query): a wrap that doesn't parse ends the transaction, and the statement runs as it
+    /// is in a new one
     async fn run_read_only(&self, sql: &str, limit: usize) -> AppResult<QueryResult> {
         let (mut again, mut wrap) = (true, true);
         // One connection for every try: its statement cache is the one emptied
@@ -725,20 +736,27 @@ impl Backend for PgPool {
         loop {
             let mut tx = begin_read_only(&mut conn).await?;
             let r = async {
-                let wrapped = if wrap { pg_text::wrap(&mut tx, sql, false).await? } else { pg_text::Wrap::No };
+                let wrapped = if wrap { pg_text::wrap(&mut tx, sql, false, limit.checked_add(1)).await? } else { pg_text::Wrap::No };
                 if matches!(wrapped, pg_text::Wrap::Unparsed) {
                     return Ok(None);
                 }
                 let r = crate::db::run_on(&mut tx, wrapped.sql(sql), limit).await?;
-                Ok(Some(wrapped.result(r)))
+                let unread = r.truncated && !wrapped.wrapped();
+                Ok(Some((wrapped.result(r), unread)))
             }
             .await;
             let stale = again && r.as_ref().is_err_and(pg_text::stale_app) && end_stale(&mut tx).await;
+            // Rows left unread: a ROLLBACK would first read them all
+            if let Ok(Some((r, true))) = r {
+                drop(tx);
+                conn.close_on_drop();
+                return Ok(r);
+            }
             let _ = tx.rollback().await;
             match r {
                 Ok(None) => wrap = false,
                 Err(_) if stale => again = false,
-                Ok(Some(r)) => return Ok(r),
+                Ok(Some((r, _))) => return Ok(r),
                 Err(e) => return Err(e),
             }
         }
@@ -751,6 +769,12 @@ impl Backend for PgPool {
             let mut tx = begin_read_only(&mut conn).await?;
             let r = crate::db::export_pg_on(&mut tx, self, sql, out, true).await;
             let stale = again && r.as_ref().is_err_and(pg_text::stale_app) && end_stale(&mut tx).await;
+            // Stopped before the statement's end (the size cap): closed, not read to the end for a ROLLBACK
+            if r.is_err() && !stale {
+                drop(tx);
+                conn.close_on_drop();
+                return r;
+            }
             let _ = tx.rollback().await;
             if !stale {
                 return r;
@@ -877,11 +901,16 @@ impl Backend for PgPool {
     }
 }
 
-/// A query on a connection of `pool`, read through pg_text::wrap
-async fn run_wrapped(conn: &mut sqlx::PgConnection, pool: &PgPool, sql: &str, limit: usize) -> AppResult<QueryResult> {
-    let wrapped = pg_text::wrap(conn, sql, false).await?;
+/// A statement on a connection of `pool`, a query read through pg_text::wrap. With its result: whether a read was cut off
+/// at the limit with rows left on the connection (run_query closes it). A change that returns more rows than the limit is
+/// read to its end as before: closing would roll it back
+async fn run_wrapped(conn: &mut sqlx::PgConnection, pool: &PgPool, sql: &str, limit: usize) -> AppResult<(QueryResult, bool)> {
+    let kind = DbKind::Postgres;
+    let plain = crate::guard::reruns_as_read(sql, kind).then(|| limit.checked_add(1)).flatten();
+    let wrapped = pg_text::wrap(conn, sql, false, plain).await?;
     let r = crate::db::run_pg_on(conn, wrapped.sql(sql), limit, Some(pool)).await?;
-    Ok(wrapped.result(r))
+    let unread = r.truncated && !(plain.is_some() && wrapped.wrapped()) && crate::guard::is_read(sql, kind);
+    Ok((wrapped.result(r), unread))
 }
 
 /// The statement cache of a read-only transaction's connection, emptied after pg_text::stale (its Close messages are taken in

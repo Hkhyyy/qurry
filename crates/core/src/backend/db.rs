@@ -455,7 +455,7 @@ pub async fn run_on(conn: &mut sqlx::PgConnection, sql: &str, limit: usize) -> A
 /// connection too, that row's values alone, when its type is PostgreSQL's own (pg_text::fill) and the export isn't held to its
 /// transaction; any other stops the export (it would write the type's name)
 pub async fn export_pg_on(conn: &mut sqlx::PgConnection, pool: &PgPool, sql: &str, out: &mut crate::transfer::Exporter, tx: bool) -> AppResult<()> {
-    let wrapped = pg_text::wrap(conn, sql, tx).await?;
+    let wrapped = pg_text::wrap(conn, sql, tx, None).await?;
     let mut zone = Zone::UTC;
     let columns = match &wrapped {
         pg_text::Wrap::Yes(w) => Some(&w.columns),
@@ -1217,6 +1217,26 @@ mod tests {
         assert!(crate::backend::Backend::run_read_only(p, dml, 10).await.unwrap_err().to_string().contains("read-only"));
         assert_eq!(run(dml).await.rows, [[Value::from("{7}")]]);
         run("drop table qurry_ddl_a, qurry_ddl_p").await;
+    }
+
+    /// MCP's CSV export ends at its size cap without the statement running on (#260: the rest was read for the ROLLBACK, 13 s
+    /// for a table of 5,000,000 rows): rows of about a millisecond each, tens of seconds to their end.
+    /// QURRY_TEST_PG=… cargo test -p qurry-core pg_export_over_its_cap_stops -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn pg_export_over_its_cap_stops() {
+        let Some(s) = crate::testenv::pg() else { return };
+        let pool = connect(&s.cfg, s.password.as_deref()).await.expect("connect");
+        let Pool::Pg(p) = &pool else { unreachable!() };
+        let path = std::env::temp_dir().join(format!("qurry_cap_{}.csv", std::process::id()));
+        let mut out = crate::transfer::Exporter::csv_file(&path).await.unwrap().max_bytes(20_000);
+        let slow = "select g, repeat('x', 100), (select count(*) from generate_series(1, 20000 + g * 0)) from generate_series(1, 20000) g";
+        let t = Instant::now();
+        let e = crate::backend::Backend::export_read_only(p, slow, &mut out).await.unwrap_err().to_string();
+        let _ = std::fs::remove_file(crate::export::partial(&path));
+        assert!(e.contains("narrow the query"), "{e}");
+        assert!(t.elapsed() < Duration::from_secs(8), "{:?}: the statement ran on", t.elapsed());
+        assert_eq!(pool.run_query("select 1", 1).await.unwrap().rows[0][0], Value::from(1));
     }
 
     /// An export writes each row as it arrives, whatever its size (#242 review: 500 rows were held before the first was written,

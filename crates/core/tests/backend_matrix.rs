@@ -1376,3 +1376,145 @@ async fn mysql_completion_fks_and_functions() {
     assert_eq!((f.columns.len(), f.routine.clone()), (0, Some(qurry_shared::complete::Routine { args: "x int".into(), returns: "int".into() })));
     q(&st, "drop database qc_completion").await;
 }
+
+// ───────── Reads held to their row limit on the server (#260) ─────────
+
+/// A row that costs the server about a millisecond: 20,000 of them are tens of seconds when read to the end
+const PG_SLOW: &str = "select id, (select count(*) from generate_series(1, 20000 + t.id * 0)) as n from qm_bound.t t where id <= 20000";
+
+/// A statement cut off at its row limit stops there on the server (#260: it ran to its end and sent every row, 5,000,001 for
+/// 100): MCP's query and a pooled run of a plain read hold the server to limit + 1 rows; a read that can't be held so (a locking
+/// read) has its connection closed in place of being read to the end; an export stopped half-way (Cancel) doesn't read on.
+/// The rows, their order and `truncated` are as before
+#[tokio::test]
+#[ignore]
+async fn pg_reads_stop_at_the_limit() {
+    let Some(c) = pg_env() else { return };
+    let st = state(&c, None).await;
+    for s in ["drop schema if exists qm_bound cascade", "create schema qm_bound", "create table qm_bound.t as select g as id, repeat('x', 200) as pad from generate_series(1, 300000) g"] {
+        q(&st, s).await;
+    }
+    let ids = |r: &db::QueryResult| r.rows.iter().map(|row| row[0].as_i64().unwrap()).collect::<Vec<_>>();
+    let fast = |what: &str, t: std::time::Instant| assert!(t.elapsed() < std::time::Duration::from_secs(8), "{what}: {:?}, the server ran on", t.elapsed());
+
+    let t = std::time::Instant::now();
+    let r = st.run_read_only(ID.into(), PG_SLOW.into(), 10).await.unwrap();
+    fast("MCP query", t);
+    assert_eq!((r.rows.len(), r.truncated, r.columns.len()), (10, true, 2));
+    let t = std::time::Instant::now();
+    let r = st.run_query(ID.into(), PG_SLOW.into(), Some(10), None).await.unwrap();
+    fast("pool", t);
+    assert_eq!((r.rows.len(), r.truncated), (10, true));
+    // Not a plain read: run as it is, and not read to its end
+    let t = std::time::Instant::now();
+    let r = st.run_query(ID.into(), format!("{PG_SLOW} for update"), Some(10), None).await.unwrap();
+    fast("pool, a locking read", t);
+    assert_eq!((r.rows.len(), r.truncated), (10, true));
+
+    // What the limit doesn't change: fewer rows than it, the statement's own ORDER BY and LIMIT, a result of no rows
+    let r = st.run_read_only(ID.into(), "select id from qm_bound.t where id <= 5 order by id".into(), 10).await.unwrap();
+    assert_eq!((ids(&r), r.truncated), (vec![1, 2, 3, 4, 5], false));
+    let r = st.run_read_only(ID.into(), "select id from qm_bound.t order by id desc limit 3 -- the last ones".into(), 2).await.unwrap();
+    assert_eq!((ids(&r), r.truncated), (vec![300000, 299999], true));
+    let r = st.run_read_only(ID.into(), "select id from qm_bound.t order by id desc limit 2;".into(), 2).await.unwrap();
+    assert_eq!((ids(&r), r.truncated), (vec![300000, 299999], false));
+    let r = st.run_read_only(ID.into(), "select a.id, b.id from qm_bound.t a join qm_bound.t b using (id) where a.id > 299990 order by 1".into(), 3).await.unwrap();
+    assert_eq!((ids(&r), r.truncated, r.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>()), (vec![299991, 299992, 299993], true, vec!["id", "id"]));
+    let r = st.run_read_only(ID.into(), "select id, pad from qm_bound.t where id < 0".into(), 10).await.unwrap();
+    assert_eq!((r.rows.len(), r.truncated, r.columns.len(), r.has_result_set), (0, false, 2, true));
+    let e = err(st.run_read_only(ID.into(), "select nope from qm_bound.t".into(), 10).await);
+    assert!(e.contains("nope") && e.contains("does not exist"), "{e}");
+    assert_eq!(st.run_read_only(ID.into(), "show server_version_num".into(), 10).await.unwrap().rows.len(), 1);
+
+    // An export stopped half-way
+    let st = std::sync::Arc::new(st);
+    let dir = tempfile::tempdir().unwrap();
+    let spec = qurry_core::transfer::ExportSpec::new(Format::Csv, Dest::File(dir.path().join("slow.csv")), None);
+    let job = st.start_job("slow");
+    let running = {
+        let st = st.clone();
+        tokio::spawn(async move { st.export(ID.into(), PG_SLOW.into(), spec, "slow".into()).await.map(|_| ()).map_err(|e| e.to_string()) })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    job.cancel();
+    let t = std::time::Instant::now();
+    assert!(running.await.unwrap().is_err());
+    fast("a cancelled export", t);
+    // The pool still works
+    assert_eq!(q(&st, "select count(*) from qm_bound.t where id <= 3").await.rows[0][0], json!(3));
+    q(&st, "drop schema qm_bound cascade").await;
+}
+
+/// MySQL: as pg_reads_stop_at_the_limit, by the rows InnoDB read (2,008,216 for 100 before)
+#[tokio::test]
+#[ignore]
+async fn mysql_reads_stop_at_the_limit() {
+    let Some(st) = my_state("qm_bound").await else { return };
+    for s in [
+        "create table qm_bound.d (n int primary key)",
+        "insert into qm_bound.d values (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)",
+        "create table qm_bound.t (id int primary key, pad varchar(300))",
+        "insert into qm_bound.t select a.n + b.n * 10 + c.n * 100 + d.n * 1000 + e.n * 10000 + f.n * 100000 + 1, repeat('x', 300) from qm_bound.d a, qm_bound.d b, qm_bound.d c, qm_bound.d d, qm_bound.d e, (select 0 n union all select 1) f",
+    ] {
+        q(&st, s).await;
+    }
+    let read = || async { q(&st, "show global status like 'Innodb_rows_read'").await.rows[0][1].as_str().unwrap().parse::<i64>().unwrap() };
+    let ids = |r: &db::QueryResult| r.rows.iter().map(|row| row[0].as_i64().unwrap()).collect::<Vec<_>>();
+    let all = "select * from qm_bound.t";
+
+    let before = read().await;
+    let r = st.run_read_only(ID.into(), all.into(), 10).await.unwrap();
+    let n = read().await - before;
+    assert_eq!((r.rows.len(), r.truncated, r.columns.len()), (10, true, 2));
+    assert!(n < 5_000, "MCP query: InnoDB read {n} rows for 10");
+    let before = read().await;
+    let r = st.run_query(ID.into(), all.into(), Some(10), None).await.unwrap();
+    let n = read().await - before;
+    assert_eq!((r.rows.len(), r.truncated), (10, true));
+    assert!(n < 5_000, "pool: InnoDB read {n} rows for 10");
+    // No LIMIT can be added (an optimizer hint acts on the statement it is in): run as it is, and not read to its end
+    for hinted in ["select /*+ MAX_EXECUTION_TIME(50000) */ * from qm_bound.t", "select * from qm_bound.t lock in share mode"] {
+        let before = read().await;
+        let r = if hinted.contains("lock") { st.run_query(ID.into(), hinted.into(), Some(10), None).await } else { st.run_read_only(ID.into(), hinted.into(), 10).await }.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let n = read().await - before;
+        assert_eq!((r.rows.len(), r.truncated), (10, true), "{hinted}");
+        assert!(n < 150_000, "{hinted}: InnoDB read {n} rows of 200,000 for 10");
+    }
+
+    // What the limit doesn't change
+    let r = st.run_read_only(ID.into(), "select id from qm_bound.t where id <= 5 order by id".into(), 10).await.unwrap();
+    assert_eq!((ids(&r), r.truncated), (vec![1, 2, 3, 4, 5], false));
+    let r = st.run_read_only(ID.into(), "select id from qm_bound.t order by id desc limit 3 -- the last ones".into(), 2).await.unwrap();
+    assert_eq!((ids(&r), r.truncated), (vec![200000, 199999], true));
+    let r = st.run_read_only(ID.into(), "select id from qm_bound.t order by id desc;".into(), 2).await.unwrap();
+    assert_eq!((ids(&r), r.truncated), (vec![200000, 199999], true));
+    let r = st.run_read_only(ID.into(), "select a.id, b.id from qm_bound.t a join qm_bound.t b using (id) where a.id > 199990 order by 1 limit 5".into(), 3).await.unwrap();
+    assert_eq!((ids(&r), r.truncated), (vec![199991, 199992, 199993], true), "duplicate column names: no derived table");
+    let r = st.run_read_only(ID.into(), "select id, pad from qm_bound.t where id < 0".into(), 10).await.unwrap();
+    assert_eq!((r.rows.len(), r.truncated, r.columns.len()), (0, false, 2));
+    let e = err(st.run_read_only(ID.into(), "select nope from qm_bound.t".into(), 10).await);
+    assert!(e.contains("nope"), "{e}");
+    let e = err(st.run_read_only(ID.into(), "select * frm qm_bound.t".into(), 10).await);
+    assert!(e.contains("frm qm_bound.t") && e.contains("line 1"), "{e}");
+    assert!(!st.run_read_only(ID.into(), "show tables from qm_bound".into(), 10).await.unwrap().rows.is_empty());
+
+    // An export stopped half-way
+    let st = std::sync::Arc::new(st);
+    let dir = tempfile::tempdir().unwrap();
+    let spec = qurry_core::transfer::ExportSpec::new(Format::Csv, Dest::File(dir.path().join("slow.csv")), None);
+    let job = st.start_job("slow");
+    // Rows that each fill a packet (the first comes at once) and cost a range read of 1,500 rows: about a minute to the end
+    let slow = "select a.id, repeat('x', 20000), (select count(*) from qm_bound.t b where b.id between a.id and a.id + 1500) from qm_bound.t a";
+    let running = {
+        let st = st.clone();
+        tokio::spawn(async move { st.export(ID.into(), slow.into(), spec, "slow".into()).await.map(|_| ()).map_err(|e| e.to_string()) })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    job.cancel();
+    let t = std::time::Instant::now();
+    assert!(running.await.unwrap().is_err());
+    assert!(t.elapsed() < std::time::Duration::from_secs(8), "a cancelled export: {:?}, the server ran on", t.elapsed());
+    assert_eq!(q(&st, "select count(*) from qm_bound.t where id <= 3").await.rows[0][0], json!(3));
+    q(&st, "drop database qm_bound").await;
+}

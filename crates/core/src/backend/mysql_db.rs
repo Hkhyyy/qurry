@@ -123,19 +123,56 @@ fn binary_value(ty: &str, b: &[u8]) -> Option<Value> {
 }
 
 pub async fn run_on(conn: &mut sqlx::MySqlConnection, sql: &str, limit: usize) -> AppResult<QueryResult> {
-    run_on_with(conn, sql, limit, false).await
+    run_on_with(conn, sql, limit, false, true).await
 }
 
 /// Read-only path: run via the prepared protocol (the server accepts only one statement → appending statements with `;` doesn't work as a bypass).
-/// Only statements that can't be prepared (some SHOW etc., error 1295) go over the text protocol — the guard check has already passed by then
-pub async fn run_read_only_on(conn: &mut sqlx::MySqlConnection, sql: &str, limit: usize) -> AppResult<QueryResult> {
-    match run_on_with(conn, sql, limit, true).await {
-        Err(AppError::Db(sqlx::Error::Database(e))) if e.code().as_deref() == Some("HY000") && e.message().contains("prepared statement protocol") => run_on_with(conn, sql, limit, false).await,
+/// Only statements that can't be prepared (some SHOW etc., error 1295) go over the text protocol — the guard check has already passed by then.
+/// Held to `limit` rows as run_bounded_on holds a read: with the result, whether rows are left unread on the connection
+pub async fn run_read_only_on(conn: &mut sqlx::MySqlConnection, sql: &str, limit: usize) -> AppResult<(QueryResult, bool)> {
+    match run_bounded_on(conn, sql, limit, true).await {
+        Err(AppError::Db(sqlx::Error::Database(e))) if e.code().as_deref() == Some("HY000") && e.message().contains("prepared statement protocol") => run_bounded_on(conn, sql, limit, false).await,
         r => r,
     }
 }
 
-async fn run_on_with(conn: &mut sqlx::MySqlConnection, sql: &str, limit: usize, prepared: bool) -> AppResult<QueryResult> {
+/// A statement of which at most `limit` rows are taken, without the server producing the rest (#260: a result cut off at the
+/// limit was read to its end, 2,000,000 rows and 327 MB for 100). A plain read (`wrappable`) is held to limit + 1 rows on
+/// the server, by `limited`. Another read (a locking read, SHOW, a statement with RAND() or an optimizer hint) stops being read
+/// at the limit: with the result, whether rows are left unread on the connection, which the caller then closes (that ends the
+/// statement on the server) in place of reading them. A change is read to its end, as before
+pub(crate) async fn run_bounded_on(conn: &mut sqlx::MySqlConnection, sql: &str, limit: usize, prepared: bool) -> AppResult<(QueryResult, bool)> {
+    if let Some(q) = limit.checked_add(1).and_then(|n| limited(sql, n)) {
+        match run_on_with(conn, &q, limit, prepared, true).await {
+            // Where the wrap can't go (a derived table's duplicate column names: 1060) or the statement doesn't parse (1064): as it
+            // is, with its own error
+            Err(e) if matches!(error_number(&e), Some(1060 | 1064)) => {}
+            r => return Ok((r?, false)),
+        }
+    }
+    let read = crate::guard::is_read(sql, crate::store::DbKind::Mysql);
+    let r = run_on_with(conn, sql, limit, prepared, !read).await?;
+    let unread = read && r.truncated;
+    Ok((r, unread))
+}
+
+/// A plain read as the statement that gives at most its first `n` rows, for MySQL and MariaDB alike (maria_page): LIMIT after
+/// its last token when it has none of its own (MariaDB drops the ORDER BY of a derived table without a LIMIT), else wrapped
+/// in a derived table. None: not a plain read, or a statement no LIMIT can be added to
+fn limited(sql: &str, n: usize) -> Option<String> {
+    if !wrappable(sql) {
+        return None;
+    }
+    match maria_page(sql) {
+        MariaPage::Append(body) => Some(format!("{body}\nLIMIT {n}")),
+        MariaPage::Wrap => Some(format!("SELECT * FROM (\n{}\n) AS dbtool_page LIMIT {n}", page_query(sql))),
+        MariaPage::Refuse(_) => None,
+    }
+}
+
+/// `drain`: a result past `limit` rows is read to its end, so the connection can run the next statement; without it the read
+/// stops there, and the connection, with rows left on it, is for the caller to close
+async fn run_on_with(conn: &mut sqlx::MySqlConnection, sql: &str, limit: usize, prepared: bool, drain: bool) -> AppResult<QueryResult> {
     let start = Instant::now();
     let mut columns = Vec::new();
     let mut rows: Vec<Vec<Value>> = Vec::new();
@@ -154,6 +191,9 @@ async fn run_on_with(conn: &mut sqlx::MySqlConnection, sql: &str, limit: usize, 
                     }
                     if rows.len() >= limit {
                         truncated = true;
+                        if !drain {
+                            break;
+                        }
                         continue; // Must consume up to the next result/OK packet to reuse the connection
                     }
                     rows.push((0..row.len()).map(|i| value(&row, i, prepared)).collect());
@@ -1430,6 +1470,19 @@ mod tests {
             "select * from t order by RAND() limit 5",
         ] {
             assert!(!wrappable(q), "{q}");
+        }
+    }
+
+    /// A plain read held to its first rows on the server (#260): LIMIT after its last token, a derived table when it has a LIMIT
+    /// of its own; nothing for a read no LIMIT can be added to, which runs as it is
+    #[test]
+    fn limited_reads() {
+        assert_eq!(limited("select * from t order by id desc; ", 11).as_deref(), Some("select * from t order by id desc\nLIMIT 11"));
+        assert_eq!(limited("select * from t -- all", 11).as_deref(), Some("select * from t\nLIMIT 11"));
+        assert_eq!(limited("(select 1) union (select 2)", 3).as_deref(), Some("(select 1) union (select 2)\nLIMIT 3"));
+        assert_eq!(limited("select * from t limit 5 -- own", 3).as_deref(), Some("SELECT * FROM (\nselect * from t limit 5 -- own\n) AS dbtool_page LIMIT 3"));
+        for q in ["select * from t for update", "show tables", "select /*+ MAX_EXECUTION_TIME(1000) */ * from t", "select 1; select 2", "update t set a = 1", "select * from t order by rand()"] {
+            assert_eq!(limited(q, 3), None, "{q}");
         }
     }
 
