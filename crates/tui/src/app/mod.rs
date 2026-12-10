@@ -542,6 +542,8 @@ impl RedisTab {
     }
 }
 
+// A few tabs live in one Vec and are never copied around: boxing the larger kinds would only add an indirection to every access
+#[allow(clippy::large_enum_variant)]
 pub enum TabKind {
     Console(Console),
     Table(TableTab),
