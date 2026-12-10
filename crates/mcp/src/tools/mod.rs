@@ -17,6 +17,11 @@ use dba::report_ids;
 use query::result_json;
 
 pub(crate) const MAX_ROWS: usize = 1000;
+/// Calls that run at once on one data source; the others wait their turn. Each holds a connection and runs statements there, so
+/// this is also how many connections a client's calls open on it (#263: 40 calls at once used to open 32 and fail the rest)
+pub(crate) const SOURCE_CALLS: usize = 4;
+/// How long a call waits for its turn before it says the data source is busy
+const TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn tool(name: &str, desc: &str, props: Value, required: &[&str], read_only: bool) -> Value {
     json!({
@@ -81,7 +86,7 @@ impl Server {
             ),
             tool(
                 "query",
-                &format!("Run a read-only query and return rows. PostgreSQL/MySQL: a single SELECT/WITH/SHOW/EXPLAIN statement executed in a READ ONLY transaction. Redis: a read command line (e.g. 'HGETALL user:1', 'SCAN 0 MATCH user:* COUNT 100'); one command reads at most {} MB (measured on the server before it runs; read big strings in parts with GETRANGE) and {} elements, and values over {} KB come back cut, listed in cut as [row, column]; SLOWLOG GET shows each command with its key only, and on a Production data source it and CLIENT LIST answer only if a person allowed admin reports there.", READ_MAX_BYTES >> 20, qurry_core::guard::REDIS_STRICT_MAX, VALUE_MAX >> 10),
+                &format!("Run a read-only query and return rows. Values over {2} KB come back cut, listed in cut as [row, column], and an answer holds at most {0} MB of values (ask for fewer rows or columns, or left(col::text, n)). PostgreSQL/MySQL: a single SELECT/WITH/SHOW/EXPLAIN statement executed in a READ ONLY transaction. Redis: a read command line (e.g. 'HGETALL user:1', 'SCAN 0 MATCH user:* COUNT 100'); one command reads at most {} MB (measured on the server before it runs; read big strings in parts with GETRANGE) and {} elements, and values over {} KB come back cut, listed in cut as [row, column]; SLOWLOG GET shows each command with its key only, and on a Production data source it and CLIENT LIST answer only if a person allowed admin reports there.", READ_MAX_BYTES >> 20, qurry_core::guard::REDIS_STRICT_MAX, VALUE_MAX >> 10),
                 ds_props(json!({ "sql": { "type": "string" }, "limit": { "type": "integer", "description": "max rows, default 100, max 1000" } })),
                 &["data_source", "sql"],
                 true,
@@ -272,8 +277,23 @@ impl Server {
         }
     }
 
+    /// The call's turn on the data source it names (SOURCE_CALLS at once), held until the call ends. None: it names none, or one
+    /// it can't use (the tool says so itself)
+    async fn turn(&self, a: &Value) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, String> {
+        let Ok((id, ..)) = self.resolve(a).await else { return Ok(None) };
+        let turns = self.turns.lock().unwrap().entry(id).or_insert_with(|| std::sync::Arc::new(tokio::sync::Semaphore::new(SOURCE_CALLS))).clone();
+        match tokio::time::timeout(TURN_WAIT, turns.acquire_owned()).await {
+            Ok(turn) => Ok(turn.ok()),
+            Err(_) => Err(format!(
+                "This data source is busy: {SOURCE_CALLS} of this server's calls are running on it, and this one waited {} s for its turn. Wait for them to end or cancel them, then call again.",
+                TURN_WAIT.as_secs()
+            )),
+        }
+    }
+
     /// A tool's answer as MCP content items: one for every tool, except explain on PostgreSQL (the plan, then its analysis)
     pub(crate) async fn contents(&self, name: &str, a: &Value) -> Result<Vec<Value>, String> {
+        let _turn = self.turn(a).await?;
         match name {
             "explain" => self.explain(a).await,
             _ => Ok(vec![self.call(name, a).await?]),
@@ -337,7 +357,7 @@ pub(crate) mod tests {
         for s in sources {
             state.store.save(&s.config).unwrap();
         }
-        (Server { state: Arc::new(state), allow_write: false }, dir)
+        (Server { state: Arc::new(state), allow_write: false, turns: Default::default() }, dir)
     }
 
     #[test]

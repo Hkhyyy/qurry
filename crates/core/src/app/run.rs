@@ -64,6 +64,12 @@ impl AppState {
         r
     }
 
+    /// Wait until the reads that were dropped while they ran (a cancelled MCP call) had their statements cancelled on the server,
+    /// about 2 s at most: before the MCP server exits
+    pub async fn reads_stopped(&self) {
+        crate::backend::read_limit::stopped().await
+    }
+
     pub fn kind_of(&self, id: &str) -> AppResult<crate::store::DbKind> {
         let (base, _) = split_target(id);
         Ok(self.store.get(base)?.ok_or_else(|| AppError::Msg(format!("Data source not found: {base}")))?.kind)
@@ -120,7 +126,8 @@ impl AppState {
             },
             // It ran (and may be committed): a log failure now is a warning, so nobody runs it again
             Ok(mut q) => {
-                let warnings: Vec<String> = ended.into_iter().chain(logged.err().map(|e| e.to_string())).collect();
+                // With what the read said of its values (db::pg_values)
+                let warnings: Vec<String> = q.warning.take().into_iter().chain(ended).chain(logged.err().map(|e| e.to_string())).collect();
                 q.warning = (!warnings.is_empty()).then(|| warnings.join(". "));
                 Ok(q)
             }

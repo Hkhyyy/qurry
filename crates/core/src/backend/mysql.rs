@@ -1,5 +1,6 @@
 //! MySQL: the metadata queries, statements and the console session live in crate::mysql; the table tools' queries,
 //! connecting (TLS rules), MCP reads in a READ ONLY transaction and the jobs (schema compare, migrations, import, undo columns) are here
+use super::read_limit::{self, ReadConn};
 use super::{Backend, Snapshots};
 use crate::audit;
 use crate::db::QueryResult;
@@ -318,22 +319,16 @@ impl Backend for MySqlPool {
 
     /// The prepared protocol (the server accepts only one statement), in a READ ONLY transaction with a time limit
     async fn run_read_only(&self, sql: &str, limit: usize) -> AppResult<QueryResult> {
-        let mut conn = self.acquire().await?;
-        let r = match start_read_only(&mut conn).await {
-            Ok(()) => crate::mysql::run_read_only_on(&mut conn, sql, limit).await,
-            Err(e) => Err(e),
-        };
-        end_read_only(&mut conn).await;
+        let mut conn = begin_read_only(self).await?;
+        let Some(r) = read_limit::within(crate::mysql::run_read_only_on(&mut conn, sql, limit)).await else { return Err(read_limit::over_limit()) };
+        end_read_only(conn).await;
         r
     }
 
     async fn export_read_only(&self, sql: &str, out: &mut Exporter) -> AppResult<()> {
-        let mut conn = self.acquire().await?;
-        let r = match start_read_only(&mut conn).await {
-            Ok(()) => crate::mysql::export_on(&mut conn, sql, out, true).await,
-            Err(e) => Err(e),
-        };
-        end_read_only(&mut conn).await;
+        let mut conn = begin_read_only(self).await?;
+        let Some(r) = read_limit::within(crate::mysql::export_on(&mut conn, sql, out, true)).await else { return Err(read_limit::over_limit()) };
+        end_read_only(conn).await;
         r
     }
 
@@ -458,17 +453,24 @@ impl Backend for MySqlPool {
     }
 }
 
-/// MCP reads and MCP CSV exports: a READ ONLY transaction with a 60-second limit. end_read_only always follows, even when this fails
-async fn start_read_only(conn: &mut sqlx::MySqlConnection) -> AppResult<()> {
+/// MCP reads and MCP CSV exports: a READ ONLY transaction with a 60-second limit (end_read_only rolls it back). The connection's
+/// id first: read_limit stops the statement by it, since a hint in the statement lifts max_execution_time (#261) and the limit
+/// doesn't apply to every statement
+pub(super) async fn begin_read_only(pool: &MySqlPool) -> AppResult<ReadConn<sqlx::MySql>> {
+    let mut conn = ReadConn::new(pool.acquire().await?, crate::db::Pool::My(pool.clone()));
+    conn.id = sqlx::query_scalar::<_, u64>("select connection_id()").fetch_one(&mut *conn).await? as i64;
     conn.execute("SET SESSION max_execution_time = 60000").await?;
     conn.execute("START TRANSACTION READ ONLY").await?;
-    Ok(())
+    Ok(conn)
 }
 
-/// Roll back and reset the time limit, so it does not stay on the pooled connection
-async fn end_read_only(conn: &mut sqlx::MySqlConnection) {
-    let _ = conn.execute("ROLLBACK").await;
-    let _ = conn.execute("SET SESSION max_execution_time = 0").await;
+/// Roll back, reset the time limit so it does not stay on the pooled connection, and release the named locks a function took
+/// (#265: GET_LOCK outlives a rollback; the guard refuses the call itself) in the same statement. The connection goes back to
+/// the pool only when both worked
+async fn end_read_only(mut conn: ReadConn<sqlx::MySql>) {
+    if conn.execute("ROLLBACK").await.is_ok() && conn.execute("SET SESSION max_execution_time = 0, @qurry_released = RELEASE_ALL_LOCKS()").await.is_ok() {
+        conn.keep().await;
+    }
 }
 
 /// Connect to `host`:`port`: the server, or the SSH tunnel's local port (db::connect_via)

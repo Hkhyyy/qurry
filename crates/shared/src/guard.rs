@@ -29,6 +29,8 @@ pub(crate) struct Scan {
     pub(crate) toks: Vec<Tok>,
     /// Whether there was a MySQL /*! … */ · MariaDB /*M! … */ (executable comment)
     pub(crate) exec_comment: bool,
+    /// MySQL optimizer hints, the text of every /*+ … */ lowercased (the server reads them where a statement takes hints)
+    pub(crate) hints: String,
 }
 
 pub(crate) fn scan(sql: &str, kind: DbKind) -> Scan {
@@ -49,7 +51,7 @@ enum Quotes {
 fn scan_as(sql: &str, kind: DbKind, quotes: Quotes) -> Scan {
     let b = sql.as_bytes();
     let n = b.len();
-    let (mut toks, mut i, mut depth, mut exec_comment) = (Vec::new(), 0usize, 0i32, false);
+    let (mut toks, mut i, mut depth, mut exec_comment, mut hints) = (Vec::new(), 0usize, 0i32, false, String::new());
     let my = kind == DbKind::Mysql;
     let backslash = crate::sql::backslash_escapes(kind);
     let escapes = |q: u8| match (quotes, kind) {
@@ -95,6 +97,9 @@ fn scan_as(sql: &str, kind: DbKind, quotes: Quotes) -> Scan {
                 } else {
                     j += 1;
                 }
+            }
+            if my && b.get(i + 2) == Some(&b'+') {
+                hints.push_str(&sql[i + 2..j.min(n)].to_lowercase());
             }
             i = j;
             continue;
@@ -164,7 +169,7 @@ fn scan_as(sql: &str, kind: DbKind, quotes: Quotes) -> Scan {
         }
         i += 1;
     }
-    Scan { toks, exec_comment }
+    Scan { toks, exec_comment, hints }
 }
 
 /// Shape of a single simple UPDATE / DELETE statement (PROD safeguard: counting affected rows · undo SQL).
@@ -294,25 +299,45 @@ const READ_WORDS: &[&str] = &["select", "with", "values", "table", "show", "expl
 /// data, and Explain Analyse inside an open transaction wraps the statement in SAVEPOINT qurry_explain … ROLLBACK TO SAVEPOINT
 const SESSION_WORDS: &[&str] = &["begin", "start", "commit", "rollback", "end", "abort", "set", "use", "savepoint", "release"];
 
-/// Functions with side effects outside the server even in read-only mode (blocked when someone else writes the query, as with MCP)
+/// Functions with side effects outside the transaction even in read-only mode (blocked when someone else writes the query, as with
+/// MCP): the names matched whole. Their families are in SIDE_EFFECT_PREFIXES (side_effect_call reads both)
 const SIDE_EFFECT_FUNCS: &[&str] = &[
-    // PostgreSQL: killing other sessions · reading/writing server files · reloading config · external connections · locks
-    "pg_terminate_backend", "pg_cancel_backend", "pg_reload_conf", "pg_rotate_logfile", "pg_read_file", "pg_read_binary_file",
-    "pg_ls_dir", "pg_stat_file", "pg_ls_logdir", "pg_ls_waldir", "pg_ls_tmpdir", "pg_ls_archive_statusdir", "pg_file_write",
-    "lo_import", "lo_export", "dblink", "dblink_exec", "dblink_connect", "dblink_send_query", "set_config", "pg_switch_wal",
-    "pg_create_restore_point", "pg_promote", "pg_advisory_lock", "pg_advisory_xact_lock", "pg_try_advisory_lock", "pg_sleep",
-    "pg_sleep_for", "pg_sleep_until", "pg_stat_reset", "pg_stat_reset_shared", "pg_stat_reset_single_table_counters",
-    "pg_stat_reset_single_function_counters", "pg_stat_reset_slru", "pg_stat_reset_replication_slot", "pg_stat_reset_subscription_stats",
-    "pg_drop_replication_slot", "pg_create_logical_replication_slot", "pg_create_physical_replication_slot", "pg_logical_emit_message",
-    "pg_replication_origin_create", "pg_replication_origin_drop", "pg_log_backend_memory_contexts", "pg_replication_slot_advance",
-    "dblink_connect_u", "setval",
+    // PostgreSQL: other sessions · server files, logs and config · WAL, backups and promotion
+    "pg_terminate_backend", "pg_cancel_backend", "pg_reload_conf", "pg_rotate_logfile", "pg_logfile_rotate", "pg_stat_file", "pg_logdir_ls",
+    "lo_import", "lo_export", "set_config", "pg_promote", "pg_start_backup", "pg_stop_backup", "pg_export_snapshot",
+    "pg_log_backend_memory_contexts", "pg_log_standby_snapshot", "pg_sync_replication_slots", "pg_prewarm", "setval",
+    // assign a transaction id, which a read doesn't use up
+    "txid_current", "pg_current_xact_id",
     // sends a message to other sessions' LISTEN on commit
     "pg_notify",
     // run SQL given as a string (the name checks can't see inside it)
-    "query_to_xml", "query_to_xmlschema", "query_to_xml_and_xmlschema", "cursor_to_xml", "cursor_to_xmlschema", "ts_stat",
-    // MySQL: reading server files · delays · locks
-    "load_file", "sleep", "benchmark", "get_lock", "release_lock", "release_all_locks",
+    "ts_stat", "ts_rewrite", "xpath_table", "connectby",
+    // MySQL · MariaDB: reading server files · delays and waits · locks · the lib_mysqludf_sys functions that run shell commands
+    "load_file", "sleep", "benchmark", "get_lock", "release_lock", "release_all_locks", "master_pos_wait", "source_pos_wait",
+    "wait_for_executed_gtid_set", "wait_until_sql_thread_after_gtids", "master_gtid_wait", "sys_exec", "sys_eval",
 ];
+
+/// Families of such functions, by the start of the name: a server version or an extension adds members (pg_advisory_lock_shared and
+/// pg_try_advisory_xact_lock_shared next to pg_advisory_lock, #265)
+const SIDE_EFFECT_PREFIXES: &[&str] = &[
+    // PostgreSQL: advisory locks (session ones outlive a rollback) · delays · reading and writing server files
+    "pg_advisory_", "pg_try_advisory_", "pg_sleep", "pg_read_", "pg_ls_", "pg_file_",
+    // replication slots and origins, logical decoding, restore points, WAL switch and replay, backups
+    "pg_replication_", "pg_logical_", "pg_create_", "pg_drop_", "pg_copy_", "pg_switch_", "pg_wal_replay_", "pg_xlog_replay_", "pg_backup_",
+    // other servers · SQL given as a string
+    "dblink", "query_to_", "cursor_to_", "crosstab",
+];
+
+/// Whether a function of this name (lowercased, without its schema) has side effects a read-only transaction doesn't stop
+fn side_effect_call(name: &str) -> bool {
+    SIDE_EFFECT_FUNCS.contains(&name) || SIDE_EFFECT_PREFIXES.iter().any(|p| name.starts_with(p)) || resets_statistics(name)
+}
+
+/// PostgreSQL's statistics resets, the extensions' too: pg_stat_reset, pg_stat_reset_shared, pg_stat_statements_reset,
+/// pg_stat_kcache_reset, pg_qualstats_reset, pg_replication_origin_session_reset …
+fn resets_statistics(name: &str) -> bool {
+    name.starts_with("pg_") && name.contains("reset")
+}
 
 /// Functions that change data although the statement reads like a SELECT: sequences and large objects (is_read only: an INSERT
 /// over MCP execute may call nextval, and a read-only transaction refuses them anyway)
@@ -451,11 +476,25 @@ pub fn read_only_violation(sql: &str, kind: DbKind, strict: bool) -> Option<Stri
     if let Some(w) = dml_words(&sc.toks).next() {
         return Some(format!("Read-only mode: {} inside the statement is not allowed", sc.toks[w].text.to_uppercase()));
     }
+    if strict {
+        // A read that locks its rows blocks other sessions' writes while it runs; MySQL lets FOR SHARE into a READ ONLY transaction (#261)
+        if locks_rows(sql, kind) {
+            return Some("Read-only mode: a read that locks rows (FOR UPDATE, FOR SHARE, LOCK IN SHARE MODE …) is not allowed".into());
+        }
+        // Under every way the server may read the quotes (locks_rows does the same)
+        let why = std::cell::RefCell::new(None);
+        if !every_reading(sql, kind, |sc| {
+            *why.borrow_mut() = strict_violation(&sc, kind);
+            why.borrow().is_none()
+        }) {
+            return why.into_inner();
+        }
+    }
     for (i, t) in sc.toks.iter().enumerate() {
         // Quoted names like "set_config"(…) · `file`(…) are function names too
         let call = t.word && sc.toks.get(i + 1).is_some_and(|n| n.text == "(");
-        // set_config can turn off the read-only setting, so it's blocked even for read-only Data Sources. Other side-effect functions only in MCP (strict)
-        if call && (t.text == "set_config" || (strict && SIDE_EFFECT_FUNCS.contains(&t.text.as_str()))) {
+        // set_config can turn off the read-only setting, so it's blocked even for read-only Data Sources. Other side-effect functions only in MCP (strict_violation)
+        if call && t.text == "set_config" {
             return Some(format!("Read-only mode: {}() is not allowed (it has side effects outside the transaction)", t.text));
         }
         let external = match kind {
@@ -467,6 +506,39 @@ pub fn read_only_violation(sql: &str, kind: DbKind, strict: bool) -> Option<Stri
         if call && external {
             return Some(format!("Read-only mode: {}() reads files or other servers", t.text));
         }
+    }
+    None
+}
+
+/// What MCP's read-only mode refuses on top of a read-only Data Source's rules, in one reading of the statement: calls with side
+/// effects a READ ONLY transaction doesn't stop, and what would stay on the pooled connection or lift the time limit
+fn strict_violation(sc: &Scan, kind: DbKind) -> Option<String> {
+    let bare = |t: &Tok| t.word && !t.quoted;
+    for (i, t) in sc.toks.iter().enumerate() {
+        // Quoted names like "pg_sleep"(…) are function names too
+        let call = t.word && sc.toks.get(i + 1).is_some_and(|n| n.text == "(");
+        if call && (side_effect_call(&t.text) || WRITE_FUNCS.contains(&t.text.as_str())) {
+            return Some(format!("Read-only mode: {}() is not allowed (it has side effects outside the transaction)", t.text));
+        }
+    }
+    if kind == DbKind::Mysql {
+        // The hint overrides the session's max_execution_time, and SET_VAR any session variable, for the statement (#261)
+        if sc.hints.contains("max_execution_time") || sc.hints.contains("set_var") {
+            return Some("Read-only mode: the optimizer hints MAX_EXECUTION_TIME and SET_VAR are not allowed (a read has 60 s)".into());
+        }
+        // A user variable stays on the pooled connection: @v := 1, SELECT … INTO @v (INTO OUTFILE / DUMPFILE write server files)
+        if sc.toks.windows(2).any(|w| w[0].text == ":" && w[1].text == "=" && w[1].start == w[0].end) || sc.toks.iter().any(|t| bare(t) && t.text == "into") {
+            return Some("Read-only mode: setting a variable (@v := …, SELECT … INTO) is not allowed".into());
+        }
+    }
+    // SQL Server's table hints that take update or exclusive locks, or keep shared ones to the end of the transaction
+    if kind == DbKind::Mssql && sc.toks.iter().any(|t| bare(t) && ["updlock", "xlock", "tablockx", "holdlock"].contains(&t.text.as_str())) {
+        return Some("Read-only mode: locking hints (UPDLOCK, XLOCK, TABLOCKX, HOLDLOCK) are not allowed".into());
+    }
+    // A sequence's next value isn't rolled back (SQL Server, MariaDB)
+    let words: Vec<&str> = sc.toks.iter().filter(|t| bare(t)).map(|t| t.text.as_str()).collect();
+    if words.windows(3).any(|w| w == ["next", "value", "for"]) {
+        return Some("Read-only mode: NEXT VALUE FOR changes a sequence".into());
     }
     None
 }
@@ -925,7 +997,7 @@ pub fn mcp_execute_violation(sql: &str, kind: DbKind) -> Option<String> {
             DbKind::Duckdb => DUCKDB_EXTERNAL_FUNCS.contains(&name),
             _ => false,
         };
-        if call && (SIDE_EFFECT_FUNCS.contains(&name) || name == "set_config" || external) {
+        if call && (side_effect_call(name) || external) {
             return refuse(&format!("{name}() is not allowed"));
         }
     }
@@ -1163,7 +1235,7 @@ fn read_one(sc: Scan, kind: DbKind) -> bool {
             t.word
                 && (["insert", "update", "delete", "merge"].contains(&w)
                     || (!t.quoted && w == "into")
-                    || (call(i) && (SIDE_EFFECT_FUNCS.contains(&w) || WRITE_FUNCS.contains(&w))))
+                    || (call(i) && (side_effect_call(w) || WRITE_FUNCS.contains(&w))))
         })
 }
 
@@ -1216,6 +1288,12 @@ const ROLLBACK_SURVIVES: &[&str] = &[
     "get_lock", "release_lock", "release_all_locks",
 ];
 
+/// ROLLBACK_SURVIVES and its families: every session-level advisory lock (the _shared ones too; the _xact_ ones end with the
+/// transaction) and every statistics reset
+fn rollback_survives(name: &str) -> bool {
+    ROLLBACK_SURVIVES.contains(&name) || name.starts_with("pg_advisory_lock") || name.starts_with("pg_try_advisory_lock") || resets_statistics(name)
+}
+
 /// Whether rolling back the transaction Explain Analyse wraps a write in undoes all it did. Not for calls whose effects live outside
 /// the transaction (nextval and setval, dblink_exec, server files, advisory locks, other sessions …) nor SELECT … INTO OUTFILE / DUMPFILE:
 /// the GUI and the TUI ask before running those and say afterwards that the rollback didn't undo them. Nor for text with several
@@ -1224,7 +1302,7 @@ pub fn rollback_undoes(sql: &str, kind: DbKind) -> bool {
     statements(sql, kind).len() <= 1
         && every_reading(sql, kind, |sc| {
             let call = |i: usize| sc.toks.get(i + 1).is_some_and(|n| n.text == "(");
-            !sc.toks.iter().enumerate().any(|(i, t)| t.word && call(i) && ROLLBACK_SURVIVES.contains(&t.text.as_str()))
+            !sc.toks.iter().enumerate().any(|(i, t)| t.word && call(i) && rollback_survives(&t.text))
                 && !sc.toks.windows(2).any(|w| w[0].word && !w[0].quoted && w[0].text == "into" && w[1].word && !w[1].quoted && ["outfile", "dumpfile"].contains(&w[1].text.as_str()))
         })
 }
@@ -1424,6 +1502,234 @@ mod tests {
         assert!(!ds("select * from t for no key update"));
         assert!(!ds("select \"delete\" from t"));
         assert!(!bad("select `update` from t", Mysql));
+    }
+
+    /// MCP refuses every read that locks rows, on every kind (#261: MySQL lets FOR SHARE into a READ ONLY transaction); a read-only
+    /// Data Source's console keeps them (the person's own transaction)
+    #[test]
+    fn mcp_refuses_locking_reads() {
+        use DbKind::{Mssql, Oracle};
+        let why = |s: &str, k| read_only_violation(s, k, true);
+        for (s, k) in [
+            ("select * from events for share", Mysql),
+            ("select * from events FOR  SHARE", Mysql),
+            ("select * from events for share of events", Mysql),
+            ("select * from events for share nowait", Mysql),
+            ("select * from events for share skip locked", Mysql),
+            ("select * from events lock in share mode", Mysql),
+            ("select * from events LOCK\n IN /* x */ SHARE MODE", Mysql),
+            ("select * from events for update", Mysql),
+            ("select * from events for update skip locked", Mysql),
+            ("explain analyze select * from events for share", Mysql),
+            ("with x as (select 1) select * from events, x for share", Mysql),
+            ("select * from (select * from events for share) e", Mysql),
+            ("select * from events for update", Postgres),
+            ("select * from events for update nowait", Postgres),
+            ("select * from events for no key update", Postgres),
+            ("select * from events for share", Postgres),
+            ("select * from events for key share", Postgres),
+            ("select * from events for key share of events skip locked", Postgres),
+            ("table events for update", Postgres),
+            ("select * from events for update", Oracle),
+            ("select * from events with (updlock, holdlock)", Mssql),
+            ("select * from events with (XLOCK)", Mssql),
+            ("select * from events with (tablockx)", Mssql),
+        ] {
+            let w = why(s, k).unwrap_or_else(|| panic!("{s} passed"));
+            assert!(w.contains("lock"), "{s}: {w}");
+        }
+        // Hidden in an executable comment: the comment itself is refused
+        assert!(why("select * from events /*! for share */", Mysql).unwrap().contains("executable comments"));
+        assert!(why("select * from events /*!80000 lock in share mode */", Mysql).is_some());
+        // A backslash: the clause outside a string under another quote rule counts
+        assert!(why(r"select 'a\' for share -- '", Mysql).is_some());
+        // The words alone lock nothing: in a string, a comment, a quoted name, another clause
+        for (s, k) in [
+            ("select 'for share', `for`, `share` from events -- for update", Mysql),
+            ("select * from events /* lock in share mode */", Mysql),
+            ("select \"for\", \"update\" from events", Postgres),
+            ("select substring(note for 3) from events", Postgres),
+            ("select * from events with (nolock)", Mssql),
+        ] {
+            assert_eq!(why(s, k), None, "{s}");
+        }
+        // Not MCP: a read-only Data Source runs them, as before
+        for s in ["select * from events for share", "select * from events for update", "select * from events lock in share mode"] {
+            assert_eq!(read_only_violation(s, Mysql, false), None, "{s}");
+        }
+    }
+
+    /// The hints that lift the time limit or set a session variable for the statement (#261); other hints stay
+    #[test]
+    fn mcp_refuses_the_hints_that_lift_its_limits() {
+        let why = |s: &str| read_only_violation(s, Mysql, true);
+        for s in [
+            "select /*+ MAX_EXECUTION_TIME(90000) */ count(*) from events",
+            "select /*+ max_execution_time(0) */ 1",
+            "select /*+BKA(t1) Max_Execution_Time (600000) */ 1",
+            "select /*+ SET_VAR(max_execution_time = 0) */ 1",
+            "select /*+ set_var(join_buffer_size = 4294967295) */ 1",
+            "explain analyze select /*+ MAX_EXECUTION_TIME(600000) */ 1",
+            "with x as (select /*+ MAX_EXECUTION_TIME(600000) */ 1) select * from x",
+            r"select 'a\' /*+ MAX_EXECUTION_TIME(600000) */ -- '",
+        ] {
+            assert!(why(s).is_some_and(|w| w.contains("MAX_EXECUTION_TIME")), "{s}: {:?}", why(s));
+        }
+        for s in [
+            "select /*+ NO_INDEX_MERGE(t) */ 1",
+            "select /*+ BKA(t1) NO_BKA(t2) */ 1",
+            "select /* max_execution_time */ 1",
+            "select '/*+ MAX_EXECUTION_TIME(1) */'",
+            "select max_execution_time from t -- /*+ set_var */",
+        ] {
+            assert_eq!(why(s), None, "{s}");
+        }
+        // A read-only Data Source's console takes the hint (its statements have no limit of Qurry's)
+        assert_eq!(read_only_violation("select /*+ MAX_EXECUTION_TIME(90000) */ 1", Mysql, false), None);
+        // PostgreSQL has no such hints: a comment
+        assert_eq!(read_only_violation("select /*+ MAX_EXECUTION_TIME(90000) */ 1", Postgres, true), None);
+    }
+
+    /// The functions MCP refuses, by name and by family (#265), however the name is written
+    #[test]
+    fn mcp_refuses_side_effect_functions_by_family() {
+        let why = |s: &str, k| read_only_violation(s, k, true);
+        let pg = [
+            // advisory locks: session and transaction, exclusive and shared, waiting and trying, and their unlocks
+            "pg_advisory_lock", "pg_advisory_lock_shared", "pg_try_advisory_lock", "pg_try_advisory_lock_shared", "pg_advisory_xact_lock",
+            "pg_advisory_xact_lock_shared", "pg_try_advisory_xact_lock", "pg_try_advisory_xact_lock_shared", "pg_advisory_unlock",
+            "pg_advisory_unlock_shared", "pg_advisory_unlock_all",
+            // statistics resets, the extensions' too
+            "pg_stat_reset", "pg_stat_reset_shared", "pg_stat_reset_slru", "pg_stat_reset_single_table_counters",
+            "pg_stat_reset_single_function_counters", "pg_stat_reset_replication_slot", "pg_stat_reset_subscription_stats",
+            "pg_stat_reset_backend_stats", "pg_stat_statements_reset", "pg_stat_kcache_reset", "pg_stat_monitor_reset", "pg_qualstats_reset",
+            "pg_wait_sampling_reset_profile",
+            // other sessions · config, logs, WAL, backups, promotion
+            "pg_terminate_backend", "pg_cancel_backend", "pg_reload_conf", "pg_rotate_logfile", "pg_logfile_rotate", "pg_switch_wal",
+            "pg_switch_xlog", "pg_create_restore_point", "pg_promote", "pg_wal_replay_pause", "pg_wal_replay_resume", "pg_backup_start",
+            "pg_backup_stop", "pg_start_backup", "pg_stop_backup", "pg_export_snapshot", "pg_log_backend_memory_contexts", "pg_log_standby_snapshot",
+            // replication slots and origins, logical decoding
+            "pg_create_logical_replication_slot", "pg_create_physical_replication_slot", "pg_drop_replication_slot",
+            "pg_copy_logical_replication_slot", "pg_copy_physical_replication_slot", "pg_replication_slot_advance", "pg_sync_replication_slots",
+            "pg_replication_origin_create", "pg_replication_origin_drop", "pg_replication_origin_advance", "pg_replication_origin_session_setup",
+            "pg_replication_origin_session_reset", "pg_logical_emit_message", "pg_logical_slot_get_changes", "pg_logical_slot_peek_changes",
+            "pg_logical_slot_get_binary_changes",
+            // large objects
+            "lo_import", "lo_export", "lo_unlink", "lo_put", "lo_create", "lo_creat", "lo_from_bytea", "lowrite", "lo_truncate", "lo_truncate64",
+            // server files
+            "pg_read_file", "pg_read_binary_file", "pg_ls_dir", "pg_ls_logdir", "pg_ls_waldir", "pg_ls_tmpdir", "pg_ls_archive_statusdir",
+            "pg_ls_logicalsnapdir", "pg_ls_replslotdir", "pg_stat_file", "pg_logdir_ls", "pg_file_write", "pg_file_rename", "pg_file_unlink",
+            "pg_file_sync",
+            // other servers · messages · sequences · settings · transaction ids · delays
+            "dblink", "dblink_exec", "dblink_connect", "dblink_connect_u", "dblink_send_query", "dblink_open", "dblink_fetch", "dblink_disconnect",
+            "pg_notify", "nextval", "setval", "set_config", "txid_current", "pg_current_xact_id", "pg_sleep", "pg_sleep_for", "pg_sleep_until",
+            // SQL given as a string
+            "query_to_xml", "query_to_xmlschema", "query_to_xml_and_xmlschema", "cursor_to_xml", "cursor_to_xmlschema", "ts_stat", "ts_rewrite",
+            "xpath_table", "crosstab", "crosstab2", "connectby", "pg_prewarm",
+        ];
+        for f in pg {
+            let refused = |s: String| assert!(why(&s, Postgres).is_some_and(|w| w.contains(&format!("{f}()"))), "{s}: {:?}", why(&s, Postgres));
+            refused(format!("select {f}(4242)"));
+            refused(format!("SELECT {}(4242)", f.to_uppercase()));
+            refused(format!("select {f} (4242)"));
+            refused(format!("select {f}\n\t(4242)"));
+            refused(format!("select {f}/* c */(4242) -- x"));
+            refused(format!("select pg_catalog.{f}(4242)"));
+            refused(format!("select pg_catalog . {f} (4242)"));
+            refused(format!("select \"pg_catalog\".\"{f}\"(4242)"));
+            refused(format!("select \"{f}\"(4242)"));
+            refused(format!("select * from {f}(4242) as t"));
+            refused(format!("with x as (select {f}(4242)) select * from x"));
+            refused(format!("explain analyze select {f}(4242)"));
+            refused(format!("select 1 where exists (select {f}(4242))"));
+            // The name alone is no call: a column, a string, a comment, a dollar quote
+            for s in [format!("select {f} from t"), format!("select '{f}(1)'"), format!("select 1 /* {f}(1) */"), format!("select $${f}(1)$$"), format!("select 1 -- {f}(1)")] {
+                assert_eq!(why(&s, Postgres), None, "{s}");
+            }
+        }
+        let my = [
+            "get_lock", "release_lock", "release_all_locks", "sleep", "benchmark", "load_file", "master_pos_wait", "source_pos_wait",
+            "wait_for_executed_gtid_set", "wait_until_sql_thread_after_gtids", "master_gtid_wait", "sys_exec", "sys_eval", "nextval", "setval",
+        ];
+        for f in my {
+            let refused = |s: String| assert!(why(&s, Mysql).is_some_and(|w| w.contains(&format!("{f}()"))), "{s}: {:?}", why(&s, Mysql));
+            refused(format!("select {f}('a', 1)"));
+            refused(format!("SELECT {}('a', 1)", f.to_uppercase()));
+            refused(format!("select {f} ('a', 1)"));
+            refused(format!("select {f}/* c */('a', 1) # x"));
+            refused(format!("select `{f}`('a', 1)"));
+            refused(format!("select mysql.{f}('a', 1)"));
+            refused(format!("select 1 from dual where {f}('a', 1) = 1"));
+            // A backslash: the call outside a string when the server runs with NO_BACKSLASH_ESCAPES
+            refused(format!(r"select 'a\', {f}('x', 1) -- '"));
+            for s in [format!("select {f} from t"), format!("select '{f}(1)'"), format!("select 1 /* {f}(1) */"), format!("select `{f}` from t")] {
+                assert_eq!(why(&s, Mysql), None, "{s}");
+            }
+            // In an executable comment: the comment is refused
+            assert!(why(&format!("select /*! {f}('a', 1) */"), Mysql).is_some(), "{f}");
+        }
+        // A PostgreSQL call outside a string under standard_conforming_strings = off (MCP sets it on; the check doesn't count on it)
+        assert!(why(r"select 'a\', pg_advisory_lock_shared(1) -- '", Postgres).is_some());
+        // Reads next to the families stay: lock and slot views, sizes, the current snapshot and lsn, sequence reads, reading a large object
+        for s in [
+            "select * from pg_locks where locktype = 'advisory'",
+            "select * from pg_replication_slots",
+            "select * from pg_stat_statements",
+            "select * from pg_stat_activity",
+            "select pg_stat_get_numscans(1), pg_stat_get_backend_pid(1)",
+            "select pg_database_size('shop'), pg_total_relation_size('events'), pg_relation_size('events')",
+            "select pg_current_wal_lsn(), pg_is_in_recovery(), pg_backend_pid(), pg_current_snapshot()",
+            "select txid_current_if_assigned(), pg_current_xact_id_if_assigned(), txid_current_snapshot()",
+            "select currval('s'), lastval()",
+            "select lo_get(16400), loread(0, 10)",
+            "select pg_get_viewdef('v'), pg_get_indexdef(1), pg_table_is_visible(1)",
+            "select pg_size_pretty(1), pg_typeof(1), pg_column_size(1)",
+        ] {
+            assert_eq!(why(s, Postgres), None, "{s}");
+        }
+        for s in ["select is_free_lock('a'), is_used_lock('a')", "select connection_id(), database(), version(), now()", "show processlist", "select * from performance_schema.data_locks"] {
+            assert_eq!(why(s, Mysql), None, "{s}");
+        }
+    }
+
+    /// What would stay on the pooled connection after the rollback, or change a sequence (#265)
+    #[test]
+    fn mcp_refuses_session_state_and_sequences() {
+        use DbKind::Mssql;
+        let why = |s: &str, k| read_only_violation(s, k, true);
+        for s in ["select @v := 1", "select @v:=id from events", "select 1 into @v", "select id from events limit 1 into @a", "select id into @a from events limit 1", r"select 'a\', @v := 1 -- '"] {
+            assert!(why(s, Mysql).is_some_and(|w| w.contains("variable")), "{s}: {:?}", why(s, Mysql));
+        }
+        assert!(why("select * from events into outfile '/tmp/x'", Mysql).is_some());
+        assert!(why("select * from events into dumpfile '/tmp/x'", Mysql).is_some());
+        assert!(why("set @v = 1", Mysql).unwrap().contains("'set' statements"));
+        // Reading a variable, a JSON path with a colon, a named argument on PostgreSQL
+        for (s, k) in [("select @v, @@max_execution_time", Mysql), ("select `into` from events", Mysql), ("select a::int, f(x := 1) from t", Postgres)] {
+            assert_eq!(why(s, k), None, "{s}");
+        }
+        for (s, k) in [("select next value for seq", Mysql), ("select NEXT VALUE FOR dbo.seq", Mssql)] {
+            assert!(why(s, k).is_some_and(|w| w.contains("NEXT VALUE FOR")), "{s}");
+        }
+        assert_eq!(why("select next, value from t", Mysql), None);
+    }
+
+    /// The families count wherever a statement is asked what it is: Production asks before them (is_read), MCP execute refuses them,
+    /// and Explain Analyse knows the rollback leaves a session's shared advisory lock and a statistics reset
+    #[test]
+    fn side_effect_families_in_the_other_checks() {
+        for s in ["select pg_advisory_lock_shared(1)", "select pg_try_advisory_lock_shared(1)", "select pg_stat_statements_reset()", "select pg_catalog.pg_advisory_unlock_all()"] {
+            assert!(!is_read(s, Postgres), "{s}");
+        }
+        assert!(is_read("select * from pg_locks", Postgres));
+        assert!(mcp_execute_violation("insert into t select pg_advisory_lock_shared(1)", Postgres).is_some());
+        assert!(mcp_execute_violation("update t set a = pg_stat_statements_reset()::text where id = 1", Postgres).is_some());
+        assert!(mcp_execute_violation("insert into t values (nextval('s'))", Postgres).is_none());
+        for s in ["insert into t select pg_advisory_lock_shared(1)", "insert into t select pg_try_advisory_lock_shared(1)", "insert into t select pg_stat_statements_reset()"] {
+            assert!(!rollback_undoes(s, Postgres), "{s}");
+        }
+        for s in ["insert into t select pg_advisory_xact_lock_shared(1)", "insert into t select pg_try_advisory_xact_lock(1)"] {
+            assert!(rollback_undoes(s, Postgres), "{s}");
+        }
     }
 
     /// Driver DBs and lexer edge cases (2026-10 review, round 2)

@@ -605,9 +605,11 @@ mod tests {
     /// empty, two dimensions, lower bounds, of numbers, texts, uuids, byteas, enums and composites), interval, ranges, composite,
     /// enum, a domain over an array, tsvector, bit, money, network and geometric types, timetz, and NaN / ±Infinity of float4,
     /// float8 and numeric. Against the text the simple protocol gives (what psql shows): a console result and a table tab
-    /// (cut and whole), a RETURNING, the pool, MCP's query. A long one is cut and read whole on demand; a grid edit's UPDATE is
+    /// (cut and whole), the pool, MCP's query. A long one is cut and read whole on demand; a grid edit's UPDATE is
     /// taken; an SQL INSERT export runs back into an equal table, and CSV, JSON and Excel exports write the text. An anonymous
-    /// record, a record[] and pg_stats' anyarray too; a value the server can't take back leaves the open transaction as it was.
+    /// record, a record[] and pg_stats' anyarray too. A change's RETURNING can't be read through the server's text: PostgreSQL's
+    /// own types are asked for, a type made later shows as its name and the result says so; a value the server can't take back
+    /// leaves the open transaction as it was.
     /// QURRY_TEST_PG=… cargo test -p qurry-core pg_text_values -- --ignored
     #[tokio::test]
     #[ignore]
@@ -679,7 +681,7 @@ mod tests {
         let mut st = crate::open_state(Some(dir.path().to_path_buf())).unwrap();
         st.save_connection(ConnectionConfig { id: "d".into(), name: "dev".into(), ..cfg }, password, None).await.unwrap();
         st.cut_grids = true;
-        // A console result and a table tab (the same read): cut at 4096 the server writes the text, uncut it is asked for after the rows
+        // A console result and a table tab (the same read): the server writes the text, cut at 4096 or whole
         for (cut, tab) in [(4096, "cut"), (0, "whole")] {
             st.store.set_grid_cut_chars(cut).unwrap();
             let r = st.run_query("d".into(), all.into(), None, Some(tab.into())).await.unwrap();
@@ -692,9 +694,16 @@ mod tests {
             assert_eq!((&r.rows[0][at("f4")], &r.rows[0][at("f8")], &r.rows[0][at("nu")]), (&Value::from("NaN"), &Value::from("NaN"), &Value::from("NaN")), "{tab}");
             assert_eq!((&r.rows[2][at("f4")], &r.rows[2][at("f8")]), (&Value::from("Infinity"), &Value::from("-Infinity")), "{tab}");
             assert_eq!((&r.rows[3][at("f4")], &r.rows[3][at("f8")]), (&Value::from("-Infinity"), &Value::from(0.25)), "{tab}");
-            // A change's RETURNING (no cursor)
+            assert_eq!(r.warning, None, "{tab}");
+            // A change's RETURNING (no cursor, no wrap): the composite and the enum array aren't PostgreSQL's own types
             let back = st.run_query("d".into(), "update qurry_pt set id = id where id = 1 returning *".into(), None, Some(tab.into())).await.unwrap();
-            assert_eq!(text(&back), want[..1], "{tab}: RETURNING");
+            let mut named = want[0].clone();
+            for (c, ty) in [("comp", "qurry_pt_pair"), ("compa", "qurry_pt_pair[]"), ("moods", "qurry_pt_mood[]")] {
+                named[at(c)] = Some(format!("<{ty}>"));
+            }
+            assert_eq!(text(&back), [named], "{tab}: RETURNING");
+            let said = back.warning.unwrap();
+            assert!(said.starts_with("Values of qurry_pt_mood[], qurry_pt_pair, qurry_pt_pair[] show as the type's name"), "{said}");
             st.close_session(tab.into()).await.unwrap();
         }
         // The pool and MCP's query (a read-only transaction)
@@ -722,6 +731,10 @@ mod tests {
         }
         let rounded = st.run_query("d".into(), "select 0.1::real, 1e20::real, 'NaN'::real, array[3.14::real]".into(), None, None).await.unwrap();
         assert_eq!(rounded.rows[0], [Value::from(0.1), Value::from(1e20), Value::from("NaN"), Value::from("{3.14}")]);
+        // Copy as IN List of the real: a list the column's values are found with (bare, 0.1 is a double no real equals)
+        let list = qurry_shared::extract::in_list(&[vec![rounded.rows[0][0].clone()]], &[rounded.columns[0].type_name.clone()], crate::store::DbKind::Postgres, Default::default()).0;
+        let found = st.run_query("d".into(), format!("select count(*) from (select 0.1::real f) t where f in {list}"), None, None).await.unwrap();
+        assert_eq!((list.as_str(), &found.rows[0][0]), ("('0.1')", &Value::from(1)));
         for t in ["cut", "whole"] {
             st.close_session(t.into()).await.unwrap();
         }
@@ -767,19 +780,128 @@ mod tests {
         let first = sheet.next().unwrap().unwrap().0;
         assert_eq!(first[1..3], want[0][1..3]);
 
-        // A value the server can't take back (a pg_index row: its pg_node_tree refuses input) stays a placeholder, the other
-        // types of the page are read, and the open transaction with its change goes on
+        // A catalog row holding a pg_node_tree reads as any value does where the server writes it. Sent back (a RETURNING), the
+        // server refuses the pg_node_tree: the value stays a placeholder, the result says why, the other types of the page are
+        // read, and the open transaction with its change goes on
         st.store.set_grid_cut_chars(0).unwrap();
         st.set_tx_mode("d".into(), "m".into(), true).await.unwrap();
         let q = |sql: &str| st.run_query("d".into(), sql.into(), None, Some("m".into()));
-        q("update qurry_pt set iv = '3 days' where id = 4").await.unwrap();
-        let refused = q("select i, '1 day'::interval from pg_index i where indexrelid = 'qurry_pt_expr'::regclass").await.unwrap();
-        assert_eq!(refused.rows[0], [Value::from("<pg_index>"), Value::from("1 day")]);
+        let index_row = "select i from pg_index i where indexrelid = 'qurry_pt_expr'::regclass";
+        assert_eq!(text(&q(index_row).await.unwrap()), shown(index_row).await);
+        let refused = q("update qurry_pt set iv = '3 days' where id = 4 returning (select row(indexprs) from pg_index where indexrelid = 'qurry_pt_expr'::regclass), '1 day'::interval").await.unwrap();
+        assert_eq!(refused.rows[0], [Value::from("<RECORD>"), Value::from("1 day")]);
+        let said = refused.warning.unwrap();
+        assert!(said.starts_with("Some values couldn't be read as text and show as their type's name:") && said.contains("pg_node_tree"), "{said}");
         let mine = q("select iv from qurry_pt where id = 4").await.unwrap();
         assert_eq!((mine.in_transaction, &mine.rows[0][0]), (true, &Value::from("3 days")));
         st.rollback_tx("m".into()).await.unwrap();
         st.close_session("m".into()).await.unwrap();
         sqlx::raw_sql("drop table qurry_pt, qurry_pt_back; drop domain qurry_pt_tags; drop type qurry_pt_mood, qurry_pt_pair").execute(&raw).await.unwrap();
+    }
+
+    /// Reading a value never runs code of whoever made its type (#242 review): a domain's receive function runs its CHECK
+    /// constraints, so a value of a domain array or of a composite with a domain field is never sent back to the server as a
+    /// parameter. The domain's CHECK here counts its calls (a row, and an advisory lock where the transaction is read-only):
+    /// none on any read path — a grid cut and whole, the pool, an export, the whole value of a cut cell, MCP's query and CSV
+    /// export — while each shows the text; a RETURNING shows the type's name. QURRY_TEST_PG=… cargo test -p qurry-core pg_text_runs_no_user_code -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn pg_text_runs_no_user_code() {
+        use crate::transfer::{Dest, ExportSpec, Format};
+        let Some(crate::testenv::Server { cfg, password }) = crate::testenv::pg() else { return };
+        let opts = sqlx::postgres::PgConnectOptions::new().host(&cfg.host).port(cfg.port).username(&cfg.user).database(&cfg.database);
+        let raw = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect_with(match &password {
+            Some(p) => opts.password(p),
+            None => opts,
+        });
+        let raw = raw.await.unwrap();
+        sqlx::raw_sql(
+            r#"drop schema if exists qurry_ev cascade;
+            create schema qurry_ev;
+            create table qurry_ev.calls (n int);
+            create function qurry_ev.chk(int) returns bool language plpgsql as $$
+            begin
+                perform pg_catalog.pg_advisory_lock_shared(4242, $1);
+                insert into qurry_ev.calls values ($1);
+                return true;
+            end $$;
+            create domain qurry_ev.d as int check (qurry_ev.chk(value));
+            create type qurry_ev.pair as (a qurry_ev.d, b text);
+            create table qurry_ev.t (id int primary key, ds qurry_ev.d[], p qurry_ev.pair, long qurry_ev.d[]);
+            insert into qurry_ev.t values (1, '{1,2,3}', '(5,x)', array(select generate_series(1, 100))), (2, '{4}', '(6,y)', '{7}');
+            truncate qurry_ev.calls;
+            select pg_catalog.pg_advisory_unlock_all()"#,
+        )
+        .execute(&raw)
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = crate::open_state(Some(dir.path().to_path_buf())).unwrap();
+        st.save_connection(ConnectionConfig { id: "d".into(), name: "dev".into(), ..cfg }, password, None).await.unwrap();
+        st.cut_grids = true;
+        // How often the CHECK ran since the last count: its rows, and the locks its sessions still hold (closed here)
+        let calls = || async {
+            let n: i64 = sqlx::query_scalar("select (select count(*) from qurry_ev.calls) + (select count(*) from pg_locks where locktype = 'advisory' and classid = 4242)").fetch_one(&raw).await.unwrap();
+            st.disconnect("d".into()).await.unwrap();
+            sqlx::raw_sql("truncate qurry_ev.calls").execute(&raw).await.unwrap();
+            n
+        };
+        let all = "select * from qurry_ev.t order by id";
+        let long: String = format!("{{{}}}", (1..=100).map(|i| i.to_string()).collect::<Vec<_>>().join(","));
+        let first = [Value::from(1), Value::from("{1,2,3}"), Value::from("(5,x)"), Value::from(long.as_str())];
+        let mut ran: Vec<(&str, i64)> = Vec::new();
+        let mut wrong: Vec<(&str, Vec<Value>)> = Vec::new();
+        let mut seen = |path: &'static str, row: Vec<Value>, n: i64| {
+            ran.push((path, n));
+            if row != first {
+                wrong.push((path, row));
+            }
+        };
+
+        for (cut, path) in [(4096, "grid, cut"), (0, "grid, whole")] {
+            st.store.set_grid_cut_chars(cut).unwrap();
+            let r = st.run_query("d".into(), all.into(), None, Some("t".into())).await.unwrap();
+            st.close_session("t".into()).await.unwrap();
+            seen(path, r.rows[0].clone(), calls().await);
+        }
+        let r = st.run_query("d".into(), all.into(), None, None).await.unwrap();
+        seen("pool", r.rows[0].clone(), calls().await);
+        let mcp = st.run_read_only("d".into(), all.into(), 100).await.unwrap();
+        seen("MCP query", mcp.rows[0].clone(), calls().await);
+
+        // Exports: the first row as the CSV has it
+        let line = "1,\"{1,2,3}\",\"(5,x)\",\"".to_string() + &long + "\"";
+        let csv_row = |path: &std::path::Path| {
+            let csv = std::fs::read_to_string(path).unwrap();
+            if csv.lines().nth(1) == Some(line.as_str()) { first.to_vec() } else { vec![Value::from(csv)] }
+        };
+        let file = dir.path().join("ev.csv");
+        st.export("d".into(), all.into(), ExportSpec::new(Format::Csv, Dest::File(file.clone()), None), "j".into()).await.unwrap();
+        seen("export", csv_row(&file), calls().await);
+        let file = dir.path().join("ev_mcp.csv");
+        st.export_csv_read_only("d".into(), all.into(), file.clone()).await.unwrap();
+        seen("MCP export_csv", csv_row(&file), calls().await);
+
+        // The whole value of a cell cut in the grid
+        st.store.set_grid_cut_chars(16).unwrap();
+        let r = st.run_query("d".into(), all.into(), None, Some("c".into())).await.unwrap();
+        assert_eq!(r.cut, [[0, 3]]);
+        let n = calls().await;
+        let whole = st.fetch_values("d".into(), "c".into(), FullValues { schema: "qurry_ev".into(), ..values_req("t", &["id"], &["long", "ds", "p"], vec![vec![Some("1")]]) }).await;
+        st.close_session("c".into()).await.unwrap();
+        let whole = whole.unwrap().remove(0).unwrap();
+        seen("fetch_values", vec![first[0].clone(), whole[1].clone(), whole[2].clone(), whole[0].clone()], n + calls().await);
+
+        assert_eq!(ran, [("grid, cut", 0), ("grid, whole", 0), ("pool", 0), ("MCP query", 0), ("export", 0), ("MCP export_csv", 0), ("fetch_values", 0)], "calls of the domain's CHECK");
+        assert_eq!(wrong, [], "each path shows the server's text");
+
+        // A RETURNING isn't read through the server's text, and these types are never sent back: their names, said once
+        let back = st.run_query("d".into(), "update qurry_ev.t set id = id where id = 1 returning ds, p, id".into(), None, Some("r".into())).await.unwrap();
+        st.close_session("r".into()).await.unwrap();
+        assert_eq!(back.rows[0], [Value::from("<qurry_ev.d[]>"), Value::from("<qurry_ev.pair>"), Value::from(1)]);
+        assert!(back.warning.unwrap().starts_with("Values of qurry_ev.d[], qurry_ev.pair show as the type's name"));
+        assert_eq!(calls().await, 0);
+        sqlx::raw_sql("drop schema qurry_ev cascade").execute(&raw).await.unwrap();
     }
 
     /// Auto-disconnect: close pools and sessions after the idle time. keep-alive keeps the session alive.
