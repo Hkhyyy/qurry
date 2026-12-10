@@ -5,7 +5,8 @@
 //! Two ways, and only the first for a type that isn't PostgreSQL's own:
 //! - `wrap`: the statement itself is read through a select list in which the server writes those columns as text
 //!   (session::cut_projection). No value leaves and comes back, so no input function runs. Every read of a single query goes
-//!   this way: a console result and a table tab, the pool, MCP's query, an export, the whole values of cut cells.
+//!   this way: a console result and a table tab, the pool, MCP's query, an export, the whole values of cut cells. A result
+//!   of types decoded here costs no round trip more than running the statement does.
 //! - `fill`: where the statement can't be wrapped (a change's RETURNING, several statements, …) the bytes the server sent go
 //!   back to it as parameters of their own type, a page's values in one statement. A parameter runs the type's receive
 //!   function, and a domain's runs its CHECK constraints, which is the code of whoever made the domain: so only the types the
@@ -30,7 +31,7 @@ const RECORD_ARRAY: u32 = 2287;
 const NOT_BUILT_IN: u32 = 10_000;
 /// Records inside records `expr` follows
 const MAX_DEPTH: usize = 16;
-/// Around `wrap`'s describes in an open transaction, which a statement that doesn't parse would abort
+/// Around the Parse of `wrap`'s statement in an open transaction, which one that doesn't parse would abort
 const WRAP_SAVEPOINT: [&str; 3] = ["SAVEPOINT qurry_wrap", "RELEASE SAVEPOINT qurry_wrap", "ROLLBACK TO SAVEPOINT qurry_wrap; RELEASE SAVEPOINT qurry_wrap"];
 /// Parameters of one statement (the protocol counts them in 16 bits) and the bytes of values it sends back, at most
 const MAX_PARAMS: usize = 8192;
@@ -296,28 +297,81 @@ pub(crate) struct Wrapped {
     pub(crate) columns: Vec<ColumnInfo>,
 }
 
+/// How `wrap` has a statement read
+pub(crate) enum Wrap {
+    /// As it is: not a query, or nothing in it needs the server's text
+    No,
+    Yes(Wrapped),
+    /// As it is: its wrap doesn't parse (a data-modifying WITH, a column the server can't write so). In a transaction without
+    /// `wrap`'s savepoint, the failed Parse ended it
+    Unparsed,
+}
+
+impl Wrap {
+    /// The statement to run for `sql`
+    pub(crate) fn sql<'a>(&'a self, sql: &'a str) -> &'a str {
+        match self {
+            Wrap::Yes(w) => &w.sql,
+            _ => sql,
+        }
+    }
+
+    /// The result of running `sql()`, under the statement's own columns
+    pub(crate) fn result(self, r: crate::db::QueryResult) -> crate::db::QueryResult {
+        match self {
+            Wrap::Yes(w) => crate::db::QueryResult { columns: w.columns, ..r },
+            _ => r,
+        }
+    }
+}
+
 /// The statement to run in place of the query `sql`, when a column of it has a type db::pg_value doesn't decode
-/// (session::cut_projection without a cut). None: it isn't one query, nothing in it needs the server's text, or the wrap
-/// doesn't parse (a column the server can't write so): it runs as it is. Round trips: the describe and sqlx's Close of it,
-/// and as many again for the wrap when there is one. `tx`: a transaction is open on `conn` (WRAP_SAVEPOINT)
-pub(crate) async fn wrap(conn: &mut PgConnection, sql: &str, tx: bool) -> Option<Wrapped> {
+/// (session::cut_projection without a cut).
+///
+/// No round trip more for a result of plain types: the columns come from the statement's own Parse and Describe, the first of
+/// the two round trips sqlx runs any statement in, made here (`prepare`), and running `sql` next binds that statement. It
+/// stays in sqlx's statement cache of the connection, as every prepared statement does (running the same text again is one
+/// round trip), so a later run can find it out of date: see `stale`. A statement that doesn't parse fails here as it would
+/// when run. With a wrap: its own Parse and Describe, under a SAVEPOINT when `guard` says a transaction is open that a wrap
+/// which doesn't parse must not abort (two round trips more)
+pub(crate) async fn wrap(conn: &mut PgConnection, sql: &str, guard: bool) -> Result<Wrap, sqlx::Error> {
     if !crate::session::is_select_like(sql) {
-        return None;
+        return Ok(Wrap::No);
     }
+    let st = (&mut *conn).prepare(sql).await?;
+    let columns: Vec<ColumnInfo> = st.columns().iter().map(|c| ColumnInfo { name: c.name().to_string(), type_name: c.type_info().name().to_string() }).collect();
     let query = sql.trim_end().trim_end_matches(';').trim_end();
-    let saved = tx && conn.execute(WRAP_SAVEPOINT[0]).await.is_ok();
-    let w = async {
-        let st = describe_fresh(conn, query).await.ok()?;
-        let columns: Vec<ColumnInfo> = st.columns().iter().map(|c| ColumnInfo { name: c.name().to_string(), type_name: c.type_info().name().to_string() }).collect();
-        let (wrapped, _) = crate::session::cut_projection(query, &columns, 0)?;
-        describe_fresh(conn, &wrapped).await.ok()?;
-        Some(Wrapped { sql: wrapped, columns })
-    }
-    .await;
+    let Some((wrapped, _)) = crate::session::cut_projection(query, &columns, 0) else { return Ok(Wrap::No) };
+    let wrapped = format!("{wrapped} {}", same_columns(columns.len()));
+    let saved = guard && conn.execute(WRAP_SAVEPOINT[0]).await.is_ok();
+    let parses = (&mut *conn).prepare(&wrapped).await.is_ok();
     if saved {
-        let _ = conn.execute(WRAP_SAVEPOINT[if w.is_some() { 1 } else { 2 }]).await;
+        conn.execute(WRAP_SAVEPOINT[if parses { 1 } else { 2 }]).await?;
     }
-    w
+    Ok(if parses { Wrap::Yes(Wrapped { sql: wrapped, columns }) } else { Wrap::Unparsed })
+}
+
+/// A condition for the wrap of a statement of `n` columns that is always true, costs nothing (the planner drops what follows
+/// `true OR`) and doesn't parse when the statement has any other number of columns: the wrap names the columns it was built
+/// for, and one built from a description out of date (`stale`) would leave out, without a word, the columns added since
+fn same_columns(n: usize) -> String {
+    format!("WHERE true OR EXISTS (SELECT qurry_page.* UNION ALL SELECT {})", vec!["NULL"; n].join(", "))
+}
+
+/// Whether a statement failed because what sqlx's statement cache holds of it is out of date: the tables under a text prepared
+/// before (by `wrap`, on this connection) changed, so PostgreSQL refuses to run the prepared statement ("cached plan must not
+/// change result type"), or the wrap's `same_columns` no longer parses. Both are raised before anything runs, so the caller
+/// empties the connection's statement cache (sqlx can't drop one statement) and runs the statement again, once.
+/// By the server's source function, which isn't translated as its message is
+pub(crate) fn stale(e: &sqlx::Error) -> bool {
+    let sqlx::Error::Database(d) = e else { return false };
+    let routine = d.try_downcast_ref::<sqlx::postgres::PgDatabaseError>().and_then(|d| d.routine());
+    matches!((d.code().as_deref(), routine), (Some("0A000"), Some("RevalidateCachedQuery")) | (Some("42601"), Some("transformSetOperationTree")))
+}
+
+/// `stale` of a core error
+pub(crate) fn stale_app(e: &crate::error::AppError) -> bool {
+    matches!(e, crate::error::AppError::Db(e) if stale(e))
 }
 
 /// The statement's columns as the server describes it now. sqlx's prepare keeps a named statement in the connection's cache and

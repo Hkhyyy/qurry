@@ -455,12 +455,16 @@ pub async fn run_on(conn: &mut sqlx::PgConnection, sql: &str, limit: usize) -> A
 /// connection too, that row's values alone, when its type is PostgreSQL's own (pg_text::fill) and the export isn't held to its
 /// transaction; any other stops the export (it would write the type's name)
 pub async fn export_pg_on(conn: &mut sqlx::PgConnection, pool: &PgPool, sql: &str, out: &mut crate::transfer::Exporter, tx: bool) -> AppResult<()> {
-    let wrapped = pg_text::wrap(conn, sql, tx).await;
+    let wrapped = pg_text::wrap(conn, sql, tx).await?;
     let mut zone = Zone::UTC;
-    let mut stream = sqlx::query(wrapped.as_ref().map_or(sql, |w| &w.sql)).persistent(false).fetch(&mut *conn);
+    let columns = match &wrapped {
+        pg_text::Wrap::Yes(w) => Some(&w.columns),
+        _ => None,
+    };
+    let mut stream = sqlx::query(wrapped.sql(sql)).persistent(false).fetch(&mut *conn);
     while let Some(row) = stream.try_next().await? {
         if !out.has_header() {
-            let cols = wrapped.as_ref().map_or_else(|| pg_columns(&row), |w| w.columns.clone());
+            let cols = columns.cloned().unwrap_or_else(|| pg_columns(&row));
             out.header(&cols).await?;
             if cols.iter().any(|c| zoned(&c.type_name)) {
                 zone = pool_zone(pool).await.unwrap_or(Zone::UTC);
@@ -478,8 +482,8 @@ pub async fn export_pg_on(conn: &mut sqlx::PgConnection, pool: &PgPool, sql: &st
     }
     drop(stream);
     if !out.has_header() {
-        match wrapped {
-            Some(w) => out.header(&w.columns).await?,
+        match columns {
+            Some(c) => out.header(c).await?,
             None => {
                 if let Ok(desc) = (&mut *conn).describe(sql).await {
                     let cols: Vec<ColumnInfo> = desc.columns().iter().map(|c| ColumnInfo { name: c.name().to_string(), type_name: c.type_info().name().to_string() }).collect();
@@ -1157,6 +1161,62 @@ mod tests {
         let csv = std::fs::read_to_string(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(csv.lines().nth(1), Some(format!("{summer},{winter},\"{{\"\"{summer}\"\",NULL,\"\"{winter}\"\",infinity,-infinity}}\",infinity").as_str()), "{csv}");
+    }
+
+    /// A query's columns come from its own Parse, which stays in the connection's statement cache (pg_text::wrap). After the
+    /// table changes, the text run again on that connection is read as it is now, never by the old description: a column
+    /// added to a result read through the wrap is in it (the wrap names the columns it was built for and stops parsing), a
+    /// result of plain types follows a column added or retyped ("cached plan must not change result type", run again), in the
+    /// pool, MCP's read-only transaction and an export. QURRY_TEST_PG=… cargo test -p qurry-core pg_wrap_follows_ddl -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn pg_wrap_follows_ddl() {
+        let Some(s) = crate::testenv::pg() else { return };
+        // One connection: every run finds what the run before prepared
+        let pool = connect(&s.cfg, s.password.as_deref()).await.expect("connect");
+        let Pool::Pg(p) = &pool else { unreachable!() };
+        let run = async |q: &str| pool.run_query(q, 10).await.unwrap();
+        let names = |r: &QueryResult| r.columns.iter().map(|c| format!("{} {}", c.name, c.type_name)).collect::<Vec<_>>().join(", ");
+        for q in ["drop table if exists qurry_ddl_a, qurry_ddl_p", "create table qurry_ddl_a (id int, a int[])", "insert into qurry_ddl_a values (1, '{1,2}')", "create table qurry_ddl_p (id int)", "insert into qurry_ddl_p values (1)"] {
+            run(q).await;
+        }
+        let (arrays, plain) = ("select * from qurry_ddl_a", "select * from qurry_ddl_p");
+        for _ in 0..2 {
+            assert_eq!(run(arrays).await.rows, [[Value::from(1), Value::from("{1,2}")]]);
+            assert_eq!(run(plain).await.rows, [[Value::from(1)]]);
+        }
+        run("alter table qurry_ddl_a add column b text default 'new'").await;
+        run("alter table qurry_ddl_p add column b int default 7").await;
+        let r = run(arrays).await;
+        assert_eq!((names(&r).as_str(), &r.rows[0]), ("id INT4, a INT4[], b TEXT", &vec![Value::from(1), Value::from("{1,2}"), Value::from("new")]));
+        let r = run(plain).await;
+        assert_eq!((names(&r).as_str(), &r.rows[0]), ("id INT4, b INT4", &vec![Value::from(1), Value::from(7)]));
+        // A column of a plain type becomes one read through the wrap, and the other way round
+        run("alter table qurry_ddl_p alter column b drop default, alter column b type int[] using array[b]").await;
+        run("alter table qurry_ddl_a alter column a type text using a::text").await;
+        let r = run(plain).await;
+        assert_eq!((names(&r).as_str(), &r.rows[0]), ("id INT4, b INT4[]", &vec![Value::from(1), Value::from("{7}")]));
+        let r = run(arrays).await;
+        assert_eq!((names(&r).as_str(), &r.rows[0]), ("id INT4, a TEXT, b TEXT", &vec![Value::from(1), Value::from("{1,2}"), Value::from("new")]));
+        // MCP's read-only transaction and an export, on what the pool's runs left prepared
+        run("alter table qurry_ddl_p add column c interval default '1 day'").await;
+        run("alter table qurry_ddl_a add column c int default 3").await;
+        let r = crate::backend::Backend::run_read_only(p, plain, 10).await.unwrap();
+        assert_eq!((names(&r).as_str(), &r.rows[0]), ("id INT4, b INT4[], c INTERVAL", &vec![Value::from(1), Value::from("{7}"), Value::from("1 day")]));
+        let r = crate::backend::Backend::run_read_only(p, arrays, 10).await.unwrap();
+        assert_eq!(r.rows[0], [Value::from(1), Value::from("{1,2}"), Value::from("new"), Value::from(3)]);
+        run("alter table qurry_ddl_p add column d int default 4").await;
+        let path = std::env::temp_dir().join(format!("qurry_ddl_{}.csv", std::process::id()));
+        pool.export_csv(plain, &path).await.unwrap();
+        let csv = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(csv.trim_start_matches('\u{feff}').lines().collect::<Vec<_>>(), ["id,b,c,d", "1,{7},1 day,4"]);
+        // A statement that doesn't parse fails as it does when run; one whose wrap doesn't parse runs as it is, also in MCP's transaction
+        assert!(pool.run_query("select * from qurry_ddl_none", 10).await.unwrap_err().to_string().contains("qurry_ddl_none"));
+        let dml = "with d as (delete from qurry_ddl_p returning b) select b from d";
+        assert!(crate::backend::Backend::run_read_only(p, dml, 10).await.unwrap_err().to_string().contains("read-only"));
+        assert_eq!(run(dml).await.rows, [[Value::from("{7}")]]);
+        run("drop table qurry_ddl_a, qurry_ddl_p").await;
     }
 
     /// An export writes each row as it arrives, whatever its size (#242 review: 500 rows were held before the first was written,

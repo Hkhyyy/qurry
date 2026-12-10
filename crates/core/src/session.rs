@@ -65,6 +65,12 @@ pub struct PgSession {
     /// A connection of its own reading an earlier result again (Session::reread `own`): the search_path to set back before it goes
     /// back to the pool
     restore_path: Option<String>,
+    /// The cursor was declared as the statement is, with nothing known of its columns (whole values: no describe): its first rows
+    /// say whether one needs the server's text (fetch_chunk)
+    probing: bool,
+    /// The statement the cursor is of has such a column: declared through the wrap, whatever the cut (rewrap). With its text,
+    /// so the next run of it is declared so at once
+    text_wrap: Option<String>,
 }
 
 /// How a cursor wrapped by cut_projection reads a column
@@ -351,7 +357,7 @@ impl PgSession {
     pub async fn open(pool: &PgPool) -> AppResult<Self> {
         let mut conn = pool.acquire().await?;
         let pid: i32 = sqlx::query_scalar("select pg_backend_pid()").fetch_one(&mut *conn).await?;
-        Ok(Self { conn, pid, cursor_open: false, cursor_sql: String::new(), columns: Vec::new(), origins: Vec::new(), manual: false, in_tx: false, changed: false, reads_outside_tx: false, cursor_used: std::time::SystemTime::now(), idle_closed: false, fetched: 0, zone: None, zone_set: false, abandoned: false, cut: 0, cut_cols: Vec::new(), cut_at: 0, reread: false, restore_path: None })
+        Ok(Self { conn, pid, cursor_open: false, cursor_sql: String::new(), columns: Vec::new(), origins: Vec::new(), manual: false, in_tx: false, changed: false, reads_outside_tx: false, cursor_used: std::time::SystemTime::now(), idle_closed: false, fetched: 0, zone: None, zone_set: false, abandoned: false, cut: 0, cut_cols: Vec::new(), cut_at: 0, reread: false, restore_path: None, probing: false, text_wrap: None })
     }
 
     /// keep-alive: so idle session connections are not dropped
@@ -540,6 +546,7 @@ impl PgSession {
         }
         if is_select_like(sql) {
             self.columns.clear();
+            self.text_wrap = self.text_wrap.take().filter(|t| t == sql);
             match self.declare(strip_trailing_semicolon(sql)).await {
                 Ok(_) => {
                     self.cursor_sql = sql.to_string();
@@ -571,12 +578,35 @@ impl PgSession {
     }
 
     /// Short transaction for the cursor. Inside a user transaction (Manual, or BEGIN run directly in Auto), protected by a savepoint;
-    /// a read before Manual mode's transaction opens (reading_first) can't write. Long values are read cut (Session::set_cut) and
-    /// the values db::pg_value has no decoder for as the server's text (declare_cut). An error leaves the cursor's transaction or
-    /// savepoint open, for the caller to roll back
+    /// a read before Manual mode's transaction opens (reading_first) can't write. With a cut (Session::set_cut) long values are read
+    /// cut and the values db::pg_value has no decoder for as the server's text (declare_cut); so is a statement known to have
+    /// such values (text_wrap). Else it is declared as it is, in one round trip, and its first rows tell (probing). An error
+    /// leaves the cursor's transaction or savepoint open, for the caller to roll back
     async fn declare(&mut self, query: &str) -> AppResult<()> {
         self.cut_cols.clear();
-        self.declare_cut(query).await
+        self.probing = false;
+        if self.cut > 0 || self.text_wrap.is_some() {
+            return self.declare_cut(query).await;
+        }
+        self.declare_as(query, false).await?;
+        self.probing = true;
+        Ok(())
+    }
+
+    /// The cursor, declared as the statement is, read a column that needs the server's text: what it opened is rolled back (with
+    /// whatever the first rows' functions did) and the statement declared again through the wrap, to be read from where the
+    /// cursor began (its start, or after the rows read before a reopen).
+    /// The price of no describe before every whole-value read: this statement's first rows are read twice, this once
+    async fn rewrap(&mut self) -> AppResult<()> {
+        let query = if self.fetched == 0 { strip_trailing_semicolon(&self.cursor_sql).to_string() } else { self.after_fetched() };
+        self.rollback().await;
+        self.text_wrap = Some(self.cursor_sql.clone());
+        self.columns.clear();
+        if let Err(e) = self.declare(&query).await {
+            self.rollback().await;
+            return Err(self.refused(e));
+        }
+        Ok(())
     }
 
     /// The statement that opens the cursor's transaction, or its savepoint in the user's
@@ -779,13 +809,12 @@ impl PgSession {
     /// The next `n` rows of the open cursor, decoded (the columns read from the first ones, or described when there are none),
     /// and what db::pg_values says of them
     async fn fetch_chunk(&mut self, n: usize) -> AppResult<(Vec<Vec<Value>>, Option<String>)> {
-        let rows: Vec<PgRow> = match sqlx::query(&format!("FETCH {n} FROM {CURSOR}")).persistent(false).fetch_all(&mut *self.conn).await {
-            Ok(r) => r,
-            Err(e) => {
-                self.rollback().await;
-                return Err(self.refused(e.into()));
-            }
-        };
+        let mut rows = self.fetch_rows(n).await?;
+        // The first rows of a statement declared as it is: a column with no decoder here has the statement declared again
+        if std::mem::take(&mut self.probing) && rows.first().is_some_and(|r| cut_projection("", &pg_columns(r), 0).is_some()) {
+            self.rewrap().await?;
+            rows = self.fetch_rows(n).await?;
+        }
         if self.columns.is_empty() {
             (self.columns, self.origins) = match rows.first() {
                 Some(r) => (pg_columns(r), pg_origins(r.columns())),
@@ -803,16 +832,39 @@ impl PgSession {
         Ok(pg_values(&mut self.conn, &self.columns, &rows, &mut self.zone, true).await)
     }
 
+    /// The next `n` rows of the open cursor
+    async fn fetch_rows(&mut self, n: usize) -> AppResult<Vec<PgRow>> {
+        match sqlx::query(&format!("FETCH {n} FROM {CURSOR}")).persistent(false).fetch_all(&mut *self.conn).await {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                self.rollback().await;
+                Err(self.refused(e.into()))
+            }
+        }
+    }
+
     /// A read of whole values (AppState::fetch_values): under a savepoint while a transaction is open in the session (the user's, or
-    /// the cursor's own), so a read that fails never aborts it nor closes the open cursor
+    /// the cursor's own), so a read that fails never aborts it nor closes the open cursor. Once more when the connection's
+    /// statement cache was out of date (pg_text::stale)
     async fn read_values(&mut self, sql: &str) -> AppResult<QueryResult> {
+        let r = self.read_values_once(sql).await;
+        if r.as_ref().is_err_and(crate::backend::pg_text::stale_app) {
+            sqlx::Connection::clear_cached_statements(&mut *self.conn).await?;
+            return self.read_values_once(sql).await;
+        }
+        r
+    }
+
+    async fn read_values_once(&mut self, sql: &str) -> AppResult<QueryResult> {
         let tx = self.in_tx || self.cursor_open;
         if tx {
             self.conn.execute(VALUES_SAVEPOINT[0]).await?;
         }
         // The server writes the values db::pg_value has no decoder for (an array cut in the grid), as the page's wrap does
-        let wrapped = crate::backend::pg_text::wrap(&mut self.conn, sql, tx).await;
-        let r = run_direct_on(&mut self.conn, wrapped.as_ref().map_or(sql, |w| &w.sql), usize::MAX, Instant::now(), &mut self.zone, tx).await;
+        let r = match crate::backend::pg_text::wrap(&mut self.conn, sql, tx).await {
+            Ok(wrapped) => run_direct_on(&mut self.conn, wrapped.sql(sql), usize::MAX, Instant::now(), &mut self.zone, tx).await,
+            Err(e) => Err(e.into()),
+        };
         if tx {
             end_savepoint(&mut self.conn, &VALUES_SAVEPOINT[1..], r.is_ok()).await?;
         }
