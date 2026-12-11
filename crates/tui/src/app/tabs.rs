@@ -344,11 +344,16 @@ impl App {
         // Production starts in Manual (#106): the first such console of a source says so, and where to turn it off
         let manual = self.conn(conn).is_some_and(|c| c.config.starts_manual());
         let tell = self.conn(conn).is_some_and(|c| c.config.production_starts_manual()) && self.told_manual.insert(conn.to_string());
-        if tell {
-            self.status = qurry_shared::errors::PRODUCTION_MANUAL.into();
+        // Another source's first Manual console says why a SELECT doesn't show as pending (#267)
+        let note = match tell {
+            true => Some(qurry_shared::errors::PRODUCTION_MANUAL),
+            false => (manual && self.tell_manual_reads(conn)).then_some(qurry_shared::errors::MANUAL_READS),
+        };
+        if let Some(n) = note {
+            self.status = n.into();
         }
         let session = uuid::Uuid::new_v4().to_string();
-        let output = if tell { vec![(false, qurry_shared::errors::PRODUCTION_MANUAL.to_string())] } else { vec![] };
+        let output = note.map(|n| (false, n.to_string())).into_iter().collect();
         let id = self.push_tab(conn, db, title, TabKind::Console(Console::new(editor, session.clone(), output, manual)));
         let target = self.tabs[self.tab_index(id).unwrap()].target.clone();
         self.load_completion(target);
@@ -364,6 +369,11 @@ impl App {
         if let Some(s) = schema {
             self.console_opened_in(id, s);
         }
+    }
+
+    /// Whether a console of `conn` now in Manual should say MANUAL_READS: once per data source that isn't Production
+    pub(crate) fn tell_manual_reads(&mut self, conn: &str) -> bool {
+        self.conn(conn).is_some_and(|c| !c.config.options.confirm_changes) && self.told_reads.insert(conn.to_string())
     }
 
     /// The backend's reminders about Production transactions left open (AppState::tx_reminders): (console session, text) into

@@ -190,8 +190,6 @@ pub(super) async fn new_session(state: &AppState, id: &str, tab_id: &str, stale:
     }
     // Opening one runs nothing of the user's: through a tunnel that stopped forwarding, it opens again on a new one
     let mut s = with_pool_after(state, id, stale, true, |p| async move { Session::open(&p).await }).await?;
-    // Production: a read in Manual mode doesn't open the transaction (Session::set_reads_outside_tx)
-    s.set_reads_outside_tx(state.source(id).is_ok_and(|c| c.options.confirm_changes));
     // If the tab is Manual, the new session is Manual too (silently becoming Auto after a reconnect would commit the next change right away)
     if state.tab_manual.lock().unwrap().get(tab_id).copied().unwrap_or(false) {
         s.set_manual(true).await?;
@@ -880,5 +878,89 @@ mod tests {
         let e = st.run_query(id.clone(), "select 1".into(), None, Some("tx".into())).await.expect_err("lost").to_string();
         assert!(e.contains("The transaction is lost"), "{e}");
         st.disconnect(id).await.unwrap();
+    }
+
+    /// `n` rows of (id, t) as one INSERT (PostgreSQL 12 and MySQL 5.7 take it)
+    fn rows_sql(table: &str, n: usize) -> String {
+        format!("insert into {table} (id, t) values {}", (1..=n).map(|i| format!("({i}, 'x')")).collect::<Vec<_>>().join(", "))
+    }
+
+    /// #267: in Manual mode a plain read before the first change holds nothing on the server once it is read or sat unused (it
+    /// was `idle in transaction` with its snapshot and table lock until Commit, on any source that isn't Production): no pending
+    /// transaction, an ALTER TABLE doesn't wait, and its next rows still load. A typed BEGIN keeps its reads in the transaction;
+    /// a change opens it; on MySQL a read after LOCK TABLES or SET TRANSACTION opens it as before
+    async fn manual_read_holds_nothing(kind: crate::store::DbKind) {
+        let Some(crate::testenv::Server { cfg, password }) = crate::testenv::server(kind) else { return };
+        let my = kind == crate::store::DbKind::Mysql;
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::open_state(Some(dir.path().to_path_buf())).unwrap();
+        st.save_connection(ConnectionConfig { id: "d".into(), name: "dev".into(), ..cfg }, password, None).await.unwrap();
+        let q = |sql: &str, tab: &str| st.run_query("d".into(), sql.into(), None, Some(tab.into()));
+        for sql in ["drop table if exists qurry_manual_read", "create table qurry_manual_read (id int primary key, t varchar(20))", &rows_sql("qurry_manual_read", 600)] {
+            q(sql, "setup").await.unwrap();
+        }
+        st.close_session("setup".into()).await.unwrap();
+        st.set_tx_mode("d".into(), "m".into(), true).await.unwrap();
+        let read = "select * from qurry_manual_read order by id";
+        let r = q(read, "m").await.unwrap();
+        assert!(r.truncated && !r.in_transaction && !st.tx_state("m".into()).await, "a read leaves nothing pending");
+        let pid = st.sessions.read().await.get("m").unwrap().pid;
+        // What the server holds for the console: a transaction (its snapshot)
+        let held_sql = match my {
+            true => format!("select count(*) from information_schema.innodb_trx where trx_mysql_thread_id = {pid}"),
+            false => format!("select count(*) from pg_stat_activity where pid = {pid} and (state like 'idle in transaction%' or backend_xmin is not null)"),
+        };
+        let held = async || st.run_query("d".into(), held_sql.clone(), None, None).await.unwrap().rows[0][0].to_string().trim_matches('"').to_string();
+        // PostgreSQL's cursor is open for a minute, as in Auto; then housekeeping closes it with its transaction
+        let idle = async || {
+            st.sessions.read().await.get("m").unwrap().session.lock().await.age_cursor(session::CURSOR_IDLE + std::time::Duration::from_secs(1));
+            housekeeping(&st).await;
+        };
+        idle().await;
+        assert_eq!(held().await, "0", "no transaction, no snapshot");
+        // An ALTER TABLE gets its lock at once
+        q(if my { "set session lock_wait_timeout = 3" } else { "set lock_timeout = '3s'" }, "ddl").await.unwrap();
+        q("alter table qurry_manual_read add column c int", "ddl").await.expect("the read holds no lock on the table");
+        assert_eq!(st.fetch_more("m".into(), None, Some(500)).await.unwrap().rows.len(), 100, "its next rows load");
+        // BEGIN first: the reads share the transaction, which stays open
+        q("begin", "m").await.unwrap();
+        let r = q(read, "m").await.unwrap();
+        assert!(r.in_transaction && st.tx_state("m".into()).await);
+        idle().await;
+        assert_eq!(held().await, "1", "the transaction the user opened is kept");
+        st.rollback_tx("m".into()).await.unwrap();
+        assert!(q("update qurry_manual_read set t = 'y' where id = 1", "m").await.unwrap().in_transaction, "a change opens it");
+        st.rollback_tx("m".into()).await.unwrap();
+        if my {
+            // START TRANSACTION would release the table lock: the read opens the user's transaction, as autocommit=0 does
+            q("lock tables qurry_manual_read write", "m").await.unwrap();
+            assert!(q("select count(*) from qurry_manual_read", "m").await.unwrap().in_transaction);
+            q("set session lock_wait_timeout = 1", "w").await.unwrap();
+            assert!(q("select count(*) from qurry_manual_read", "w").await.is_err(), "still locked");
+            q("unlock tables", "m").await.unwrap();
+            st.rollback_tx("m".into()).await.unwrap();
+            assert!(!q("select count(*) from qurry_manual_read", "m").await.unwrap().in_transaction);
+            // The next transaction's level isn't used up by a read's own
+            q("set transaction isolation level serializable", "m").await.unwrap();
+            assert!(q("select count(*) from qurry_manual_read", "m").await.unwrap().in_transaction);
+            st.rollback_tx("m".into()).await.unwrap();
+        }
+        for t in ["m", "ddl", "w"] {
+            st.close_session(t.into()).await.unwrap();
+        }
+        st.run_query("d".into(), "drop table qurry_manual_read".into(), None, None).await.unwrap();
+    }
+
+    /// QURRY_TEST_PG=… cargo test -p qurry-core manual_read_holds_nothing -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn manual_read_holds_nothing_pg() {
+        manual_read_holds_nothing(crate::store::DbKind::Postgres).await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn manual_read_holds_nothing_mysql() {
+        manual_read_holds_nothing(crate::store::DbKind::Mysql).await;
     }
 }

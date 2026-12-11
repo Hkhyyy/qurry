@@ -1000,8 +1000,10 @@ mod tests {
         let r = st.fetch_more("b".into(), None, Some(500)).await.unwrap();
         assert_eq!((r.rows.len(), first(&r), r.truncated), (200, Some(1001), false));
 
-        // A result read in a Manual-mode transaction: not reopened (its transaction ended with the old connection)
+        // A result read in a Manual-mode transaction (BEGIN first: a plain read alone opens none, #267): not reopened (its
+        // transaction ended with the old connection)
         st.set_tx_mode("d".into(), "m".into(), true).await.unwrap();
+        q("begin", "m").await.unwrap();
         assert!(q(full, "m").await.unwrap().truncated);
         st.disconnect("d".into()).await.unwrap();
         // the console's own lost-transaction notice (#110) comes first, once

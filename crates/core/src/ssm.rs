@@ -1669,6 +1669,7 @@ pub(crate) mod tests {
 
         // Read in a transaction: not reopened, it says the transaction went with the connection; once found, so does the next try
         st.set_tx_mode(id.clone(), "m".into(), true).await.unwrap();
+        q("begin", "m").await.unwrap().unwrap();
         assert!(q(select, "m").await.unwrap().unwrap().truncated);
         end().await;
         let e = more("m").await.expect("doesn't hang").expect_err("not reopened").to_string();

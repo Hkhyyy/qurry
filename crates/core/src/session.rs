@@ -40,8 +40,6 @@ pub struct PgSession {
     pub in_tx: bool,
     /// A change ran in the open transaction (audit::is_change, as MySession::changed)
     changed: bool,
-    /// Production (Session::set_reads_outside_tx): in Manual mode a plain read before the transaction is open runs as in Auto
-    reads_outside_tx: bool,
     /// Last time the cursor was used (closed when unused for long). By the wall clock: an Instant stops while the Mac sleeps
     cursor_used: std::time::SystemTime,
     /// Whether the cursor was closed for being unused (reopened on load more)
@@ -300,8 +298,8 @@ fn picks_schema(sql: &str) -> bool {
     (first == "use" && words.next().is_none()) || (["set", "reset"].contains(&first) && second == "search_path")
 }
 
-/// A read that takes no row locks (guard::is_read: no side-effect call either), and no transaction statement or SET: on Production
-/// it doesn't open Manual mode's transaction (Session::set_reads_outside_tx)
+/// A read that takes no row locks (guard::is_read: no side-effect call either), and no transaction statement or SET: it doesn't
+/// open Manual mode's transaction (PgSession::reading_first)
 pub(crate) fn plain_read(sql: &str, kind: crate::store::DbKind) -> bool {
     let s = strip_comments_lead(sql);
     let word = s.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
@@ -309,7 +307,7 @@ pub(crate) fn plain_read(sql: &str, kind: crate::store::DbKind) -> bool {
     !tx && crate::guard::is_read(sql, kind) && !crate::guard::locks_rows(sql, kind)
 }
 
-/// A read run outside the console's transaction (Session::set_reads_outside_tx) runs in a read-only one, so a function in it that
+/// A read run outside the console's transaction (PgSession::reading_first) runs in a read-only one, so a function in it that
 /// writes can't commit by itself: the server refuses it (PostgreSQL 25006, MySQL 1792), and the error says how to run it
 pub(crate) fn read_first_refused(e: AppError) -> AppError {
     read_only_refused(e, qurry_shared::errors::READ_FIRST_WROTE)
@@ -346,7 +344,7 @@ impl PgSession {
     pub async fn open(pool: &PgPool) -> AppResult<Self> {
         let mut conn = pool.acquire().await?;
         let pid: i32 = sqlx::query_scalar("select pg_backend_pid()").fetch_one(&mut *conn).await?;
-        Ok(Self { conn, pid, cursor_open: false, cursor_sql: String::new(), columns: Vec::new(), origins: Vec::new(), manual: false, in_tx: false, changed: false, reads_outside_tx: false, cursor_used: std::time::SystemTime::now(), idle_closed: false, fetched: 0, zone: None, zone_set: false, abandoned: false, cut: 0, cut_cols: Vec::new(), cut_at: 0, reread: false, restore_path: None })
+        Ok(Self { conn, pid, cursor_open: false, cursor_sql: String::new(), columns: Vec::new(), origins: Vec::new(), manual: false, in_tx: false, changed: false, cursor_used: std::time::SystemTime::now(), idle_closed: false, fetched: 0, zone: None, zone_set: false, abandoned: false, cut: 0, cut_cols: Vec::new(), cut_at: 0, reread: false, restore_path: None })
     }
 
     /// keep-alive: so idle session connections are not dropped
@@ -355,8 +353,8 @@ impl PgSession {
     }
 
     /// Whether a user-opened transaction exists (Manual mode once a statement opened it, or BEGIN run directly in Auto). The cursor
-    /// then only uses savepoints and never ends the user's transaction with COMMIT/ROLLBACK. A read that runs before it (Production,
-    /// reads_outside_tx) has a cursor transaction of its own, as in Auto
+    /// then only uses savepoints and never ends the user's transaction with COMMIT/ROLLBACK. A read that runs before it
+    /// (reading_first) has a cursor transaction of its own, as in Auto
     fn user_tx(&self) -> bool {
         self.in_tx
     }
@@ -370,7 +368,8 @@ impl PgSession {
         }
     }
 
-    /// In Auto mode, close cursors unused for long and end the transaction (Manual is left alone since it is the user's transaction).
+    /// Close a cursor unused for long and end its transaction: in Auto mode, and that of a read run before Manual mode's
+    /// transaction opened (reading_first). A cursor in the user's transaction is left alone.
     /// Within 5s, like the keep-alive ping: through a tunnel that stopped forwarding it would wait forever, holding the session
     /// and housekeeping (keep-alive and auto-disconnect of every source). → whether it closed one; None when the close didn't
     /// answer in time (the session is then given up: app::housekeeping)
@@ -491,7 +490,7 @@ impl PgSession {
         if !self.in_tx {
             self.changed = false;
         }
-        // Production: a plain read doesn't open the Manual transaction (Session::set_reads_outside_tx)
+        // A plain read doesn't open the Manual transaction (reading_first)
         let read_first = self.reading_first() && plain_read(sql, crate::store::DbKind::Postgres);
         // Before (its own rows, e.g. `select set_config('TimeZone', …), now()`, read it anew) and after (a SET has no rows)
         let (sets, ends) = zone_change(sql);
@@ -513,10 +512,13 @@ impl PgSession {
         if read_first { r.map_err(read_first_refused) } else { r }
     }
 
-    /// Manual mode on Production with no transaction open yet: a plain read runs in a read-only transaction of its own
-    /// (Session::set_reads_outside_tx)
+    /// Manual mode with no transaction open yet (#106 on Production, #267 everywhere): a plain read (plain_read) runs as in Auto,
+    /// in a read-only transaction of its own that ends with it (its cursor's after CURSOR_IDLE), and the transaction opens at the
+    /// first other statement. So a forgotten SELECT holds no snapshot (VACUUM) or table locks (an ALTER TABLE would wait behind
+    /// them, and every query behind it) until someone commits, and nothing shows as pending; a change still stays pending until
+    /// Commit / Roll back. A BEGIN typed first opens the transaction as before, for reads that must see one snapshot
     fn reading_first(&self) -> bool {
-        self.manual && !self.in_tx && self.reads_outside_tx
+        self.manual && !self.in_tx
     }
 
     async fn run_inner(&mut self, sql: &str, limit: usize, read_first: bool) -> AppResult<QueryResult> {
@@ -1094,17 +1096,6 @@ impl Session {
             Session::Redis(_) | Session::Plugin(_) => false,
         }
     }
-    /// Production (#106 review): in Manual mode, a plain read (plain_read) run while no transaction is open runs as in Auto, in a
-    /// transaction of its own that ends with it, and the transaction opens at the first other statement. So reading a production
-    /// server holds no snapshot or table locks (an ALTER TABLE would wait behind them, and every query behind it), and nothing
-    /// shows as pending; a change still stays pending until Commit / Roll back. A BEGIN typed first opens it as before
-    pub fn set_reads_outside_tx(&mut self, on: bool) {
-        match self {
-            Session::Pg(s) => s.reads_outside_tx = on,
-            Session::My(s) => s.reads_outside_tx = on,
-            Session::Redis(_) | Session::Plugin(_) => {}
-        }
-    }
     /// How the last statement ended the open MySQL transaction by itself (MySession::ended)
     pub fn tx_ended(&self) -> Option<&'static str> {
         match self {
@@ -1267,7 +1258,8 @@ mod tests {
         s.set_manual(true).await.unwrap();
         let r = s.run(&qurry_shared::sql::search_path_sql("qurry_switch_s"), 500).await.unwrap();
         assert!(!r.in_transaction && !s.in_tx);
-        assert!(s.run("select 1", 500).await.unwrap().in_transaction, "the next statement opens the transaction");
+        assert!(!s.run("select 1", 500).await.unwrap().in_transaction, "a plain read opens none either (#267)");
+        assert!(s.run("create temp table qurry_switch_t (a int)", 500).await.unwrap().in_transaction, "the next change opens the transaction");
         s.rollback_tx().await.unwrap();
         assert_eq!(s.run("select current_schema()", 500).await.unwrap().rows[0][0], Value::from("qurry_switch_s"));
         // Another SET still opens it

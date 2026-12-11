@@ -282,8 +282,12 @@ pub struct MySession {
     /// A change ran in the open transaction (audit::is_change, as the Production log has it): a transaction opened by BEGIN or
     /// guessed after a SELECT in Manual mode has none, so ending it saves nothing
     pub changed: bool,
-    /// Production (Session::set_reads_outside_tx): in Manual mode a plain read before the transaction is open runs as in Auto
-    pub(crate) reads_outside_tx: bool,
+    /// LOCK TABLES ran and no UNLOCK TABLES since: a read's own transaction (reading_first) would release the table locks, as any
+    /// START TRANSACTION does, so reads open the user's transaction, as autocommit=0 does
+    locked: bool,
+    /// The last statement that wasn't another SET was a SET TRANSACTION (the next transaction's isolation level or access mode): a
+    /// read's own transaction would use it up, so the next statement opens the user's
+    level_set: bool,
     /// How the last statement ended the open transaction, when it did by itself (audit::IMPLICIT_COMMIT or audit::ENDED_UNKNOWN):
     /// not a COMMIT / ROLLBACK, a deadlock in a row change or a lost connection
     pub ended: Option<&'static str>,
@@ -324,7 +328,7 @@ impl MySession {
         let mut conn = p.acquire().await?;
         let (id, version): (u64, String) = sqlx::query_as("select connection_id(), cast(version() as char)").fetch_one(&mut *conn).await?;
         let mut s = Self {
-            conn, id: id as i64, manual: false, in_tx: false, changed: false, reads_outside_tx: false, ended: None, probe: true, more: None, reread: false, own_use: false, rows_at_begin: None, rows_before: None, abandoned: false,
+            conn, id: id as i64, manual: false, in_tx: false, changed: false, locked: false, level_set: false, ended: None, probe: true, more: None, reread: false, own_use: false, rows_at_begin: None, rows_before: None, abandoned: false,
             cut: 0, cut_cols: Vec::new(), cut_at: 0, cut_list: "*".into(), fits: usize::MAX, mariadb: version.contains("MariaDB"),
         };
         // Best effort: a MySQL-protocol server without transactions (ClickHouse, older StarRocks / Doris) still opens, without the probe
@@ -473,9 +477,12 @@ impl MySession {
     }
 
     pub async fn run(&mut self, sql: &str, limit: usize) -> AppResult<QueryResult> {
-        // Production: autocommit=0 opens a transaction for a plain read too; it runs in a read-only one of its own instead, ended
-        // with it, as in Auto (Session::set_reads_outside_tx). Read-only: a function in it that writes is refused, not committed
+        // autocommit=0 opens a transaction for a plain read too; it runs in a read-only one of its own instead, ended with it, as
+        // in Auto (reading_first). Read-only: a function in it that writes is refused, not committed
         let read_first = self.reading_first() && crate::session::plain_read(sql, crate::store::DbKind::Mysql) && self.begin_read().await;
+        let lead = strip_comments_lead(sql);
+        self.locked = (self.locked || lead.starts_with("lock table")) && !lead.starts_with("unlock table");
+        self.level_set = lead.starts_with("set transaction") || (self.level_set && lead.starts_with("set"));
         let mut r = self.run_inner(sql, limit).await;
         if !read_first {
             return r;
@@ -487,9 +494,10 @@ impl MySession {
         r.map_err(crate::session::read_first_refused)
     }
 
-    /// Manual mode on Production with no transaction open yet (Session::set_reads_outside_tx)
+    /// Manual mode with no transaction open yet (PgSession::reading_first), unless a read's own transaction would undo what the
+    /// user set up for theirs (locked, level_set)
     fn reading_first(&self) -> bool {
-        self.manual && !self.in_tx && self.reads_outside_tx
+        self.manual && !self.in_tx && !self.locked && !self.level_set
     }
 
     /// The read-only transaction of a read outside the user's (reading_first). false: the server has none (the read then opens the
@@ -1846,8 +1854,9 @@ mod tests {
         s.rollback_tx().await.unwrap();
         let after = s.run("select count(*) from orders where customer = 'dave'", 1).await.unwrap();
         assert_eq!(after.rows[0][0], 0);
-        // With autocommit=0 the SELECT opens a transaction too (as in PostgreSQL's Manual mode)
-        assert!(after.in_transaction);
+        // With autocommit=0 a plain SELECT runs in a transaction of its own (#267); a locking read opens the console's
+        assert!(!after.in_transaction);
+        assert!(s.run("select count(*) from orders for update", 1).await.unwrap().in_transaction);
         assert!(s.set_manual(false).await.is_err());
         s.rollback_tx().await.unwrap();
         s.set_manual(false).await.unwrap();

@@ -1045,6 +1045,8 @@ pub struct App {
     saved_ws: String,
     /// Data sources whose console said it starts in Manual because it is Production (errors::PRODUCTION_MANUAL): once per run
     told_manual: std::collections::HashSet<String>,
+    /// Data sources whose Manual console said that a plain SELECT doesn't open the transaction (errors::MANUAL_READS): once per run
+    told_reads: std::collections::HashSet<String>,
     /// Last sync with the shared workspace list (None = not yet)
     pub ws_shared: Option<Vec<qurry_core::workspaces::WsInfo>>,
     /// The save file has synced with the shared list before (missing workspaces were deleted elsewhere)
@@ -1183,6 +1185,7 @@ impl App {
             startup: None,
             saved_ws: String::new(),
             told_manual: Default::default(),
+            told_reads: Default::default(),
             ws_shared: None,
             ws_synced: false,
             color: Default::default(),

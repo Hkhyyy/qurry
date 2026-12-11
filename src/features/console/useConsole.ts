@@ -17,7 +17,7 @@ import { askedStatements, explainAnalyzeAsk, explainAnalyzeNote, impactLine, isD
 import { explainSql } from "../../lib/explain";
 import { withoutComments } from "../../lib/sqlSplit";
 import { noticeLines } from "./notices";
-import { patch, shownStale, updTab } from "../tabs/ops";
+import { manualReadsNote, patch, shownStale, updTab } from "../tabs/ops";
 import { editorApis, setTabs, useTabsStore } from "../tabs/store";
 import type { Tab } from "../tabs/types";
 import { appendRows, applyFull, fullRequest, ofRun, sameRun } from "../grid/shared";
@@ -414,6 +414,8 @@ export function useConsole({ conns, setStatus, refresh }: { conns: ConnectionVie
       await api.setTxMode(tab.target, tab.id, manual);
       updTab(tab.id, (t) => ({ ...t, txManual: manual, inTx: manual ? t.inTx : false, txIdle: manual ? t.txIdle : undefined }));
       log(tab.id, "info", `Transaction mode: ${manual ? "Manual" : "Auto"}`);
+      // Why a SELECT won't show as pending (Production's first console says its own note)
+      if (manual && !conns.find((c) => c.id === tab.connId)?.options?.confirmChanges) for (const l of manualReadsNote(tab.connId)) log(tab.id, "info", l.text);
     } catch (e) {
       txFailed(tab, e, commit);
     }
