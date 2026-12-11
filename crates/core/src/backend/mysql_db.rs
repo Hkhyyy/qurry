@@ -308,8 +308,9 @@ pub struct MySession {
     cut_cols: Vec<CutAs>,
     cut_at: usize,
     cut_list: String,
-    /// db::row_bound of the pages of `more`: their columns described and each of a bounded size (db::PageBudget)
-    row_bound: Option<usize>,
+    /// Rows the last page of `more` took when it stopped at db::PAGE_BYTES (usize::MAX: none did): the next page asks for no more,
+    /// so only the first page of wide rows reads rows it then drops (read_page)
+    fits: usize,
     /// The server is MariaDB, which drops an ORDER BY in a derived table: a first page isn't wrapped there (first_page), and the
     /// next ones are read as maria_page says
     mariadb: bool,
@@ -324,7 +325,7 @@ impl MySession {
         let (id, version): (u64, String) = sqlx::query_as("select connection_id(), cast(version() as char)").fetch_one(&mut *conn).await?;
         let mut s = Self {
             conn, id: id as i64, manual: false, in_tx: false, changed: false, reads_outside_tx: false, ended: None, probe: true, more: None, reread: false, own_use: false, rows_at_begin: None, rows_before: None, abandoned: false,
-            cut: 0, cut_cols: Vec::new(), cut_at: 0, cut_list: "*".into(), row_bound: None, mariadb: version.contains("MariaDB"),
+            cut: 0, cut_cols: Vec::new(), cut_at: 0, cut_list: "*".into(), fits: usize::MAX, mariadb: version.contains("MariaDB"),
         };
         // Best effort: a MySQL-protocol server without transactions (ClickHouse, older StarRocks / Doris) still opens, without the probe
         let began = s.conn.execute("START TRANSACTION").await.is_ok();
@@ -739,14 +740,13 @@ impl MySession {
         Ok(r)
     }
 
-    /// How the pages of the next result read their columns: cut (cut_projection) when they are known (described), else whole;
-    /// and the widest row they can give (db::row_bound)
+    /// How the pages of the next result read their columns: cut (cut_projection) when they are known (described), else whole
     fn plan_page(&mut self, columns: Option<&[ColumnInfo]>) {
         (self.cut_cols, self.cut_at, self.cut_list) = match columns.and_then(|c| cut_projection(c, self.cut)) {
             Some((list, how)) => (how, self.cut, list),
             None => (Vec::new(), 0, "*".into()),
         };
-        self.row_bound = columns.and_then(|c| crate::db::row_bound(c, &self.cut_cols, self.cut_at, fixed_bytes));
+        self.fits = usize::MAX;
     }
 
     /// Whether a statement's pages can be read wrapped (wrappable) on this server
@@ -785,38 +785,25 @@ impl MySession {
         }
     }
 
-    /// Up to `limit` rows of `sql` after `offset`, in chunks of `SELECT <cut_list> FROM (<sql>) … LIMIT n OFFSET o` until `limit`
-    /// rows are in or their values reach db::PAGE_BYTES (db::PageBudget), on MariaDB as maria_page says: one chunk, so one run of the statement, when the
-    /// described columns bound the row size and the whole page fits at that size. Several chunks get no transaction of their own:
-    /// in Auto mode START TRANSACTION would release the user's LOCK TABLES, so another session's change between chunks can lose
-    /// or repeat a row, as it can between pages. truncated: the last chunk was full
+    /// Up to `limit` rows of `sql` after `offset`: one statement, `SELECT <cut_list> FROM (<sql>) … LIMIT limit OFFSET offset` (on
+    /// MariaDB as maria_page says), so one run of it per page (#266: a sorted or filtered page is one scan, not one per chunk).
+    /// Rows are taken until their values reach db::PAGE_BYTES (page_rows); the next page starts after the last row taken, and
+    /// asks for as many rows as this one took (`fits`). truncated: the statement gave the rows asked for, or the page stopped early
     async fn read_page(&mut self, sql: &str, offset: usize, limit: usize) -> AppResult<QueryResult> {
         let start = Instant::now();
-        let mut budget = crate::db::PageBudget::new(self.row_bound);
-        let (mut columns, mut rows, mut done) = (Vec::new(), Vec::new(), false);
-        let maria = self.mariadb.then(|| maria_page(sql));
-        if let Some(MariaPage::Refuse(why)) = maria {
-            return Err(AppError::Msg(format!("MariaDB can't load more rows of this statement: {why}. Add LIMIT … OFFSET … to it to read further")));
-        }
-        while let Some(n) = budget.next(limit - rows.len()) {
-            let o = offset + rows.len();
-            let q = match maria {
-                Some(MariaPage::Append(body)) => format!("{body}\nLIMIT {n} OFFSET {o}"),
-                _ => page_sql(sql, &self.cut_list, n, o),
-            };
-            let chunk = run_on(&mut self.conn, &q, n).await?;
-            if columns.is_empty() {
-                columns = chunk.columns;
-            }
-            budget.add(&chunk.rows);
-            done = chunk.rows.len() < n;
-            rows.extend(chunk.rows);
-            if done {
-                break;
-            }
-        }
+        let limit = limit.min(self.fits);
+        let q = match self.mariadb.then(|| maria_page(sql)) {
+            Some(MariaPage::Refuse(why)) => return Err(AppError::Msg(format!("MariaDB can't load more rows of this statement: {why}. Add LIMIT … OFFSET … to it to read further"))),
+            Some(MariaPage::Append(body)) => format!("{body}\nLIMIT {limit} OFFSET {offset}"),
+            _ => page_sql(sql, &self.cut_list, limit, offset),
+        };
+        let (columns, mut rows, sent) = page_rows(&mut self.conn, &q).await?;
         let cut = cut_cells(&mut rows, &self.cut_cols, self.cut_at);
-        Ok(QueryResult { cut, ..query_result(columns, rows, 0, !done, start, true) })
+        let more = sent >= limit || rows.len() < sent;
+        if rows.len() < sent {
+            self.fits = rows.len().max(1);
+        }
+        Ok(QueryResult { cut, ..query_result(columns, rows, 0, more, start, true) })
     }
 
     /// Characters of a long value the pages read from the next result on (Session::set_cut)
@@ -848,26 +835,44 @@ impl MySession {
     }
 }
 
-/// db::row_bound's width of a MySQL column read whole: numbers, dates and times, BIT (a number), ENUM (a member: 255 characters
-/// at most). Not GEOMETRY: any size over the wire, however short its text
-fn fixed_bytes(ty: &str) -> Option<usize> {
-    match ty {
-        "BOOLEAN" | "TINYINT" | "SMALLINT" | "MEDIUMINT" | "INT" | "INTEGER" | "BIGINT" | "TINYINT UNSIGNED" | "SMALLINT UNSIGNED"
-        | "MEDIUMINT UNSIGNED" | "INT UNSIGNED" | "BIGINT UNSIGNED" | "YEAR" | "FLOAT" | "DOUBLE" | "DECIMAL" | "DATE" | "TIME"
-        | "DATETIME" | "TIMESTAMP" | "BIT" => Some(crate::db::FIXED_BYTES),
-        "ENUM" => Some(255 * 4),
-        _ => None,
-    }
-}
-
 /// A statement as a page wraps it: without the `;` it ends with
 fn page_query(sql: &str) -> &str {
     sql.trim().trim_end_matches(';').trim()
 }
 
-/// One chunk of a page of `sql` (page_query), the statement on lines of its own: a `--` comment at its end ends there
+/// A page of `sql` (page_query), the statement on lines of its own: a `--` comment at its end ends there
 fn page_sql(sql: &str, list: &str, n: usize, offset: usize) -> String {
     format!("SELECT {list} FROM (\n{sql}\n) AS dbtool_page LIMIT {n} OFFSET {offset}")
+}
+
+/// The rows of one page statement `q` (MySession::read_page), taken until their values reach db::PAGE_BYTES (db::PageBudget, #194):
+/// the text protocol sends the statement's whole result, so the rows after them are read off the wire and dropped (at most the
+/// page's `limit` rows, each as long as the page's cut lets a value be). → (columns, the rows taken, the rows the statement gave)
+async fn page_rows(conn: &mut sqlx::MySqlConnection, q: &str) -> AppResult<(Vec<ColumnInfo>, Vec<Vec<Value>>, usize)> {
+    let mut budget = crate::db::PageBudget::new(None);
+    let (mut columns, mut rows, mut sent, mut full) = (Vec::new(), Vec::new(), 0, false);
+    {
+        let mut stream = conn.fetch(sqlx::raw_sql(q));
+        while let Some(row) = stream.try_next().await? {
+            sent += 1;
+            if full {
+                continue;
+            }
+            if columns.is_empty() {
+                columns = columns_of(&row);
+            }
+            rows.push((0..row.len()).map(|i| value(&row, i, false)).collect::<Vec<Value>>());
+            budget.add(&rows[rows.len() - 1..]);
+            full = budget.next(1).is_none();
+        }
+    }
+    // Column info for a page of 0 rows, as run_on reads it
+    if sent == 0
+        && let Ok(d) = conn.describe(q).await
+    {
+        columns = d.columns().iter().map(|c| ColumnInfo { name: c.name().to_string(), type_name: c.type_info().name().to_string() }).collect();
+    }
+    Ok((columns, rows, sent))
 }
 
 /// How a MariaDB page of a statement (page_query) is read (#200). MariaDB drops an ORDER BY in a derived table without a LIMIT,
@@ -925,9 +930,9 @@ async fn describe(conn: &mut sqlx::MySqlConnection, sql: &str) -> AppResult<Vec<
     Ok(d.columns().iter().map(|c| ColumnInfo { name: c.name().to_string(), type_name: c.type_info().name().to_string() }).collect())
 }
 
-/// Whether a console read's pages can be read wrapped, chunk by chunk (MySession::first_page): one plain read (no INTO, no
+/// Whether a console read's pages can be read wrapped, page by page (MySession::first_page): one plain read (no INTO, no
 /// FOR UPDATE / LOCK IN SHARE MODE, no call with side effects: session::plain_read) that gives the same rows each time it runs:
-/// no SQL_CALC_FOUND_ROWS (FOUND_ROWS() would count the last chunk), no RAND(), no variable set in it (`:=`), no executable
+/// no SQL_CALC_FOUND_ROWS (FOUND_ROWS() would count the page), no RAND(), no variable set in it (`:=`), no executable
 /// comment (`/*! … */` hides what it runs), no optimizer hint (`/*+ … */`: MAX_EXECUTION_TIME, SET_VAR act on the outer SELECT
 /// only, which the wrap makes another). SHOW, EXPLAIN and CALL aren't select-like
 fn wrappable(sql: &str) -> bool {
@@ -1462,7 +1467,7 @@ mod tests {
         }
     }
 
-    /// A page assembled from chunks: its cut cells are numbered by their row in the page, not in their chunk
+    /// A page's cut cells are numbered by their row in the page
     #[test]
     fn cut_cells_across_chunks() {
         use CutAs::*;
@@ -1678,24 +1683,25 @@ mod tests {
         s.run("drop table qurry_first", 10).await.unwrap();
     }
 
-    /// A page runs its statement once when the described columns bound the row size to fit db::PAGE_BYTES (#194 review: a
-    /// GROUP BY ran twice per page): numbers and dates, and text cut at 64; text read whole (cut 0) runs in chunks, and the page
-    /// leaves no transaction open. MySQL 8.0 and later (the setup uses WITH RECURSIVE).
+    /// A page runs its statement once (#266: 64 rows, then two more statements, each a full scan of a sorted or filtered result;
+    /// #194 review: a GROUP BY ran twice per page), whatever its columns: numbers and dates, text cut at 64, text read whole
+    /// (cut 0), and wide rows that stop the page at db::PAGE_BYTES, whose next page starts at the next row. A page leaves no
+    /// transaction open.
     /// QURRY_TEST_MY=… cargo test -p qurry-core mysql_page_runs -- --ignored
     #[tokio::test]
     #[ignore]
-    async fn mysql_page_runs_once_when_bounded() {
+    async fn mysql_page_runs_its_statement_once() {
         let Some((cfg, pw)) = server() else { return };
         let Pool::My(p) = crate::db::connect(&cfg, Some(pw.as_str())).await.expect("connect") else { unreachable!() };
         let mut s = MySession::open(&p).await.unwrap();
-        if crate::testenv::mysql_older_than(&mut s.conn, [8, 0, 0]).await {
-            println!("skipped: mysql_page_runs_once_when_bounded needs MySQL 8.0 (WITH RECURSIVE)");
-            return;
-        }
         for q in [
             "drop table if exists qurry_once",
-            "create table qurry_once (id int primary key, n decimal(10, 2), d datetime, t text)",
-            "insert into qurry_once with recursive x(i) as (select 1 union all select i + 1 from x where i < 600) select i, i / 3, '2026-01-02', repeat('a', 100) from x",
+            "drop table if exists qurry_digit",
+            "create table qurry_digit (i int primary key)",
+            "insert into qurry_digit values (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)",
+            "create table qurry_once (id int primary key, n decimal(10, 2), d datetime, t text, w mediumtext)",
+            "insert into qurry_once select a.i + 10 * b.i + 100 * c.i + 1, (a.i + 10 * b.i + 100 * c.i + 1) / 3, '2026-01-02', repeat('a', 100), repeat('w', 20000) \
+             from qurry_digit a, qurry_digit b, qurry_digit c where c.i < 6",
         ] {
             s.run(q, 10).await.unwrap();
         }
@@ -1720,9 +1726,25 @@ mod tests {
         assert_eq!(s.fetch(500).await.unwrap().rows.len(), 100);
         assert_eq!(selects().await - before, 1, "the load-more too");
         s.set_cut(0);
-        assert_eq!(runs(&mut s, "select id, t from qurry_once order by id").await, (500, true, 3), "text read whole: 64, 128, 308");
+        assert_eq!(runs(&mut s, "select id, t from qurry_once order by t, id").await, (500, true, 1), "text read whole, sorted by a column without an index");
+        // 600 rows of 20 KB read whole: each page stops at db::PAGE_BYTES in one statement, and the pages line up
+        let before = selects().await;
+        let mut page = s.run("select id, w from qurry_once order by id", 500).await.unwrap();
+        let (mut ids, mut pages) = (Vec::new(), 0);
+        loop {
+            assert!(page.rows.len() < 500 && page.rows.iter().map(|r| crate::db::row_bytes(r)).sum::<usize>() <= crate::db::PAGE_BYTES, "{} rows", page.rows.len());
+            ids.extend(page.rows.iter().map(|r| r[0].as_i64().unwrap()));
+            pages += 1;
+            if !page.truncated {
+                break;
+            }
+            page = s.fetch(500).await.unwrap();
+        }
+        assert_eq!(ids, (1..=600).collect::<Vec<i64>>(), "no row lost or repeated between pages");
+        assert_eq!(selects().await - before, pages, "one statement per page of wide rows");
         assert_eq!((s.in_tx, s.tx_open().await), (false, Some(false)), "a page opens no transaction");
         s.run("drop table qurry_once", 10).await.unwrap();
+        s.run("drop table qurry_digit", 10).await.unwrap();
     }
 
     #[tokio::test]
