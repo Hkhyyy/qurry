@@ -617,7 +617,8 @@ impl PgSession {
     /// The cursor, declared as the statement is, read a column that needs the server's text: what it opened is rolled back (with
     /// whatever the first rows' functions did) and the statement declared again through the wrap, to be read from where the
     /// cursor began (its start, or after the rows read before a reopen).
-    /// The price of no describe before every whole-value read: this statement's first rows are read twice, this once
+    /// The price of no describe before every whole-value read: this statement's first rows are read twice, this once. Only a
+    /// plain read (fetch_chunk)
     async fn rewrap(&mut self) -> AppResult<()> {
         let query = if self.fetched == 0 { strip_trailing_semicolon(&self.cursor_sql).to_string() } else { self.after_fetched() };
         self.rollback().await;
@@ -831,8 +832,13 @@ impl PgSession {
     /// and what db::pg_values says of them
     async fn fetch_chunk(&mut self, n: usize) -> AppResult<(Vec<Vec<Value>>, Option<String>)> {
         let mut rows = self.fetch_rows(n).await?;
-        // The first rows of a statement declared as it is: a column with no decoder here has the statement declared again
-        if std::mem::take(&mut self.probing) && rows.first().is_some_and(|r| cut_projection("", &pg_columns(r), 0).is_some()) {
+        // The first rows of a statement declared as it is: a column with no decoder here has the statement declared again. Only a
+        // plain read: what another did outside the transaction (nextval, dblink_exec, a session lock) would happen twice, so its
+        // values are asked of the server as a RETURNING's are (pg_values)
+        if std::mem::take(&mut self.probing)
+            && plain_read(&self.cursor_sql, crate::store::DbKind::Postgres)
+            && rows.first().is_some_and(|r| cut_projection("", &pg_columns(r), 0).is_some())
+        {
             self.rewrap().await?;
             rows = self.fetch_rows(n).await?;
         }

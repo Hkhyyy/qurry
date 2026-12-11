@@ -1271,6 +1271,31 @@ mod tests {
         idle_consoles_give_their_connection_back(crate::store::DbKind::Mysql).await;
     }
 
+    /// #242 review: with whole values (Long values 0) a console SELECT whose first rows have a column read as the server's text
+    /// (an interval) was declared again through the wrap, so what it did outside the transaction happened twice (a sequence
+    /// advanced by 2). One that isn't a plain read runs once, its values filled in as the server prints them; a plain read is
+    /// still wrapped. QURRY_TEST_PG=… cargo test -p qurry-core whole_values_run_a_select_once -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn whole_values_run_a_select_once() {
+        let Some(crate::testenv::Server { cfg, password }) = crate::testenv::pg() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = crate::open_state(Some(dir.path().to_path_buf())).unwrap();
+        st.save_connection(ConnectionConfig { id: "d".into(), name: "dev".into(), ..cfg }, password, None).await.unwrap();
+        st.cut_grids = true;
+        st.store.set_grid_cut_chars(0).unwrap();
+        let q = |sql: &str, tab: &str| st.run_query("d".into(), sql.into(), None, Some(tab.into()));
+        q("drop sequence if exists qurry_once_seq", "t").await.unwrap();
+        q("create sequence qurry_once_seq", "t").await.unwrap();
+        let r = q("select nextval('qurry_once_seq') as n, interval '1 day 2 hours' as i", "t").await.unwrap();
+        assert_eq!(r.rows[0], [Value::from(1), Value::from("1 day 02:00:00")]);
+        assert_eq!(q("select last_value from qurry_once_seq", "t").await.unwrap().rows[0][0], Value::from(1), "nextval ran once");
+        let r = q("select g, interval '1 hour' * g as i from generate_series(1, 3) g", "t").await.unwrap();
+        assert_eq!(r.rows[2], [Value::from(3), Value::from("03:00:00")]);
+        q("drop sequence qurry_once_seq", "t").await.unwrap();
+        st.close_session("t".into()).await.unwrap();
+    }
+
     /// #268: a source's default database is one pool under both its ids (`id` and `id::<default>` were two pools, each with its
     /// own logins), and filling the search cache on connect logs in to no database that wasn't opened
     async fn only_what_was_asked_for_is_logged_in_to(kind: crate::store::DbKind) {
