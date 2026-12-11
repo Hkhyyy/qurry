@@ -575,8 +575,9 @@ pub(crate) async fn pg_values(conn: &mut sqlx::PgConnection, columns: &[ColumnIn
     let note = match pg_text::fill(conn, &mut out, &left.asks, tx).await {
         Ok(()) => left.note(),
         Err(e) => {
-            crate::log!("[qurry] PostgreSQL values couldn't be read as text: {e}");
             let e = crate::error::AppError::from(e);
+            // The kind of error only: the server's message may quote a value it was sent
+            crate::log!("[qurry] PostgreSQL values couldn't be read as text: {}", crate::logfile::error_kind(&e));
             Some(format!("Some values couldn't be read as text and show as their type's name: {e}"))
         }
     };

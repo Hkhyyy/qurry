@@ -118,7 +118,7 @@ impl Server {
             ),
             tool(
                 "full_text_search",
-                &format!("Find rows containing a value across the tables of the given schemas (DataGrip Full-text Search): one sequential scan per table. One call takes at most {FTS_BUDGET_SECS} s and searches at most {FTS_MAX_TABLES} tables, the smallest first; a table estimated above {FTS_MAX_ROWS} rows is searched only when named in tables. The answer has hits and, when not every table was searched to its end, timed_out, failed, skipped_big and not_searched (schema.table): narrow schemas or name tables to cover those."),
+                &format!("Find rows containing a value across the tables of the given schemas (DataGrip Full-text Search): one sequential scan per table. One call takes at most {FTS_BUDGET_SECS} s and searches at most {FTS_MAX_TABLES} tables, the smallest first; a table estimated above {FTS_MAX_ROWS} rows, or whose size isn't known (a view, a table never analyzed), is searched only when named in tables. The answer has hits and, when not every table was searched to its end, timed_out, failed, skipped_big and not_searched (schema.table): narrow schemas or name tables to cover those."),
                 ds_props(json!({
                     "text": { "type": "string" },
                     "schemas": { "type": "array", "items": { "type": "string" }, "description": "default: all user schemas (none when tables is given)" },

@@ -34,8 +34,24 @@ struct Server {
     turns: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
 }
 
-/// The calls under way: the request's id as JSON (`#n` for a message without one) → dropping the sender stops the call
-type Running = Arc<std::sync::Mutex<HashMap<String, oneshot::Sender<()>>>>;
+/// The calls under way: the request's id as JSON (`#n` for a message without one) → the call's own number and the sender whose
+/// drop stops it
+type Running = Arc<std::sync::Mutex<HashMap<String, (u64, oneshot::Sender<()>)>>>;
+
+/// A call starts under `key`: its number (`end` takes it) and what says it was stopped
+fn start(running: &Running, key: &str, n: u64) -> oneshot::Receiver<()> {
+    let (stop, stopped) = oneshot::channel();
+    running.lock().unwrap().insert(key.to_string(), (n, stop));
+    stopped
+}
+
+/// Call `n` ended: it leaves the map, unless a later request took its id (a client may send the id again once it has the answer)
+fn end(running: &Running, key: &str, n: u64) {
+    let mut all = running.lock().unwrap();
+    if all.get(key).is_some_and(|(m, _)| *m == n) {
+        all.remove(key);
+    }
+}
 
 /// One line from the client: a request, a notification or a batch of them
 async fn answer(server: Arc<Server>, msg: Result<Value, serde_json::Error>) -> Option<Value> {
@@ -150,7 +166,7 @@ async fn main() -> std::io::Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut tasks = tokio::task::JoinSet::new();
     let running = Running::default();
-    let mut unnamed = 0u64;
+    let (mut unnamed, mut calls) = (0u64, 0u64);
     let signal = stop_signal();
     tokio::pin!(signal);
     let signalled = loop {
@@ -177,8 +193,9 @@ async fn main() -> std::io::Result<()> {
             unnamed += 1;
             format!("#{unnamed}")
         });
-        let (stop, stopped) = oneshot::channel();
-        running.lock().unwrap().insert(key.clone(), stop);
+        calls += 1;
+        let n = calls;
+        let stopped = start(&running, &key, n);
         let (server, out, running) = (server.clone(), out.clone(), running.clone());
         // Handle each request separately (so a long query doesn't block other requests)
         tasks.spawn(async move {
@@ -190,10 +207,11 @@ async fn main() -> std::io::Result<()> {
                         let _ = o.flush().await;
                     }
                 }
-                // Stopped: the call's future is dropped here, never in the middle of writing an answer
+                // Stopped: the call's future is dropped here, never in the middle of writing an answer. An execute's COMMIT, once
+                // sent, still ends (qurry_core's read_limit::finish): only its answer is dropped
                 _ = stopped => {}
             }
-            running.lock().unwrap().remove(&key);
+            end(&running, &key, n);
         });
     };
     if signalled.is_none() {
@@ -221,6 +239,21 @@ mod tests {
     use crate::tools::MAX_ROWS;
     use qurry_core::explain::explain_sql;
     use qurry_core::store::DbKind;
+
+    /// A request that ended leaves the map without stopping a later one the client sent with the same id once it had the answer
+    /// (it used to remove whatever was under the id, and the later call stopped with no answer)
+    #[test]
+    fn an_ended_call_leaves_a_reused_id_running() {
+        let running = Running::default();
+        let mut first = start(&running, "1", 1);
+        let mut second = start(&running, "1", 2);
+        assert!(first.try_recv().is_err(), "the first one's sender was replaced");
+        end(&running, "1", 1);
+        assert_eq!(second.try_recv(), Err(oneshot::error::TryRecvError::Empty), "the second call still runs");
+        end(&running, "1", 2);
+        assert!(running.lock().unwrap().is_empty());
+        assert_eq!(second.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+    }
 
     #[tokio::test]
     async fn new_tools_are_listed_read_only() {

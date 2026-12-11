@@ -16,7 +16,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(63);
 const STOP_AGAIN: Duration = Duration::from_millis(250);
 const STOP_WITHIN: Duration = Duration::from_secs(2);
 
-/// The cancels under way (stop), for `stopped`
+/// The cancels under way (stop) and the steps `finish` runs, for `stopped`
 static STOPPING: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>> = std::sync::Mutex::new(Vec::new());
 
 /// A pooled connection for one MCP read. Unless the read ended and its transaction was rolled back (`keep`), dropping it closes
@@ -84,7 +84,23 @@ fn stop(pool: Pool, id: i64) {
     all.push(task);
 }
 
-/// Wait until the cancels of the reads dropped so far were sent (each within STOP_WITHIN): before an MCP server exits
+/// Run `step` to its end even if the caller is dropped meanwhile (an MCP execute's COMMIT: cut off half-way, nobody would know
+/// whether it committed). `stopped` waits for it too, so an MCP server that exits lets it end
+pub(crate) async fn finish<T: Send + 'static>(step: impl Future<Output = AppResult<T>> + Send + 'static) -> AppResult<T> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let _ = tx.send(step.await);
+    });
+    {
+        let mut all = STOPPING.lock().unwrap();
+        all.retain(|t| !t.is_finished());
+        all.push(task);
+    }
+    rx.await.unwrap_or_else(|_| Err(AppError::Msg("The commit stopped before it ended".into())))
+}
+
+/// Wait until the cancels of the reads dropped so far were sent (each within STOP_WITHIN), and the steps `finish` runs ended:
+/// before an MCP server exits
 pub async fn stopped() {
     let all = std::mem::take(&mut *STOPPING.lock().unwrap());
     for t in all {
@@ -157,6 +173,11 @@ mod tests {
     /// QURRY_TEST_PG=host:port:user:db · QURRY_TEST_MY=host:port:user:password:db cargo test -p qurry-core read_limit -- --ignored
     async fn limits_on(s: crate::testenv::Server) {
         let kind = s.cfg.kind;
+        // MySQL: the server's own limit, which a read must put back rather than none (0)
+        if kind == DbKind::Mysql {
+            let admin = connect(&s.cfg, s.password.as_deref()).await.expect("connect");
+            admin.run_query("set global max_execution_time = 600000", 1).await.unwrap();
+        }
         let pool = connect(&s.cfg, s.password.as_deref()).await.expect("connect");
         let [sleep, sleeping, lock, locks] = statements(kind);
         // Past the limit
@@ -177,9 +198,18 @@ mod tests {
         assert_eq!(count(&pool, locks).await, 0, "{kind:?}: no lock left");
         assert_eq!(dispatch!(pool, b => b.run_read_only("select 1", 1).await).unwrap().rows.len(), 1);
         if let Pool::My(p) = &pool {
-            let limit: (String, String) = sqlx::query_as("show session variables like 'max_execution_time'").fetch_one(p).await.unwrap();
-            assert_eq!(limit.1, "0", "the limit doesn't stay on the pooled connection");
+            // A function that changes the session's sql_mode and character set: MySQL puts them back when it returns, so the next
+            // statement is read as the guard read it
+            p.execute("drop function if exists qurry_read_limit_cs").await.unwrap();
+            p.execute("create function qurry_read_limit_cs() returns int deterministic no sql begin set character_set_client = 'latin1'; set sql_mode = 'ANSI_QUOTES'; return 1; end").await.unwrap();
+            dispatch!(pool, b => b.run_read_only("select qurry_read_limit_cs()", 1).await).unwrap();
+            let var = async |name: &str| sqlx::query_as::<_, (String, String)>(&format!("show session variables like '{name}'")).fetch_one(p).await.unwrap().1;
+            assert_eq!(var("max_execution_time").await, "600000", "the read's limit stays on the pooled connection");
+            assert_eq!(var("character_set_client").await, "utf8mb4");
+            assert!(!var("sql_mode").await.contains("ANSI_QUOTES"));
             p.execute("select 1").await.unwrap();
+            p.execute("drop function qurry_read_limit_cs").await.unwrap();
+            p.execute("set global max_execution_time = 0").await.unwrap();
         }
     }
 

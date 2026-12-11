@@ -1598,7 +1598,7 @@ async fn full_text_search_limits(st: &AppState, schema: &str, mysql: bool) {
     assert_eq!((hit(&r), r.searched, r.skipped.len() + r.not_searched.len() + r.timed_out.len() + r.failed.len()), (vec!["big".to_string(), "t7".into()], 31, 0));
     // Over the row estimate: skipped with it, searched when named
     let r = search(vec![], FtsLimits { max_rows: Some(100), ..Default::default() }).await.unwrap();
-    assert_eq!((hit(&r), r.searched, r.skipped.clone()), (vec!["t7".to_string()], 30, vec![(big.clone(), 1000)]));
+    assert_eq!((hit(&r), r.searched, r.skipped.clone()), (vec!["t7".to_string()], 30, vec![(big.clone(), Some(1000))]));
     let r = search(vec![(schema, "big")], FtsLimits { max_rows: Some(100), ..Default::default() }).await.unwrap();
     assert_eq!((r.searched, r.skipped.len(), hit(&r).contains(&"big".to_string())), (31, 0, true));
     // A table cap: the smallest first, the rest listed
@@ -1624,6 +1624,12 @@ async fn full_text_search_limits(st: &AppState, schema: &str, mysql: bool) {
     assert_eq!(r.failed.iter().map(|f| f.0.clone()).collect::<Vec<_>>(), [format!("{schema}.broken")], "{:?}", r.failed);
     assert!(!r.failed[0].1.is_empty());
     assert_eq!((r.timed_out.clone(), r.not_searched.len(), r.searched), (vec![format!("{schema}.slow")], 0, 31), "{:?}", r.failed);
+    // A view's size isn't known, and the slow one scans the big table four times: with a row limit both are skipped as a big
+    // table is, unless named (#264 review: they used to be searched)
+    let r = search(vec![], FtsLimits { max_rows: Some(100), ..Default::default() }).await.unwrap();
+    assert_eq!((r.searched, r.skipped.clone()), (30, vec![(big.clone(), Some(1000)), (format!("{schema}.broken"), None), (format!("{schema}.slow"), None)]));
+    let r = search(vec![(schema, "broken")], FtsLimits { max_rows: Some(100), ..Default::default() }).await.unwrap();
+    assert_eq!((r.failed.len(), r.skipped.len()), (1, 2));
     // A search dropped while a table's statement runs (an MCP call cancelled) stops it on the server, not at its 15 s
     let t = std::time::Instant::now();
     assert!(tokio::time::timeout(secs(3), search(vec![], FtsLimits::default())).await.is_err());
@@ -1640,6 +1646,24 @@ async fn full_text_search_limits(st: &AppState, schema: &str, mysql: bool) {
     }
     assert_eq!(q(st, running).await.rows[0][0].as_i64(), Some(0), "the dropped search's statement still runs");
     assert!(t.elapsed() < secs(8), "{:?}", t.elapsed());
+    // A function in a searched view takes a session-level lock: it goes with the search, as with an MCP read (#265)
+    let (lock, locks) = match mysql {
+        true => (
+            format!("create function {schema}.lk() returns varchar(10) deterministic no sql return if(get_lock('qm_fts_lk', 0), 'needle', 'x')"),
+            "select count(*) from (select is_used_lock('qm_fts_lk') as holder) l where holder is not null",
+        ),
+        false => (
+            format!("create function {schema}.lk() returns text language plpgsql as $$ begin perform pg_advisory_lock_shared(4246); return 'needle'; end $$"),
+            "select count(*) from pg_locks where locktype = 'advisory' and objid = 4246",
+        ),
+    };
+    for s in [lock, format!("create view {schema}.lv as select {schema}.lk() as body")] {
+        q(st, &s).await;
+    }
+    let mut r = fts_schema(schema);
+    (r.schemas, r.tables) = (vec![], vec![(schema.into(), "lv".into())]);
+    assert_eq!(st.full_text_search_within(ID.into(), r, FtsLimits::default()).await.unwrap().hits.len(), 1);
+    assert_eq!(q(st, locks).await.rows[0][0].as_i64(), Some(0), "the view's lock stayed on the pooled connection");
     // The pool's connections are as they were: no time limit, no transaction, writes allowed
     for _ in 0..3 {
         q(st, &format!("insert into {schema}.t1 values (9, 'after')")).await;
@@ -1655,6 +1679,25 @@ async fn pg_full_text_search_limits() {
         q(&st, s).await;
     }
     full_text_search_limits(&st, "qm_fts_l", false).await;
+    // A partitioned table counts its partitions' rows (its own estimate is -1, #264 review: it used to be searched as small)
+    for s in [
+        "create table qm_fts_l.parts (id int, body text) partition by range (id)",
+        "create table qm_fts_l.parts_a partition of qm_fts_l.parts for values from (0) to (500)",
+        "create table qm_fts_l.parts_b partition of qm_fts_l.parts for values from (500) to (1000) partition by range (id)",
+        "create table qm_fts_l.parts_b1 partition of qm_fts_l.parts_b for values from (500) to (1000)",
+        "insert into qm_fts_l.parts select g, 'hay' from generate_series(0, 999) g",
+        "analyze qm_fts_l.parts",
+    ] {
+        q(&st, s).await;
+    }
+    let limits = qurry_core::meta::FtsLimits { max_rows: Some(100), ..Default::default() };
+    // In the schema: skipped with its partitions' sum (partitions are never searched on their own); named: searched
+    let all = st.full_text_search_within(ID.into(), fts_schema("qm_fts_l"), limits.clone()).await.unwrap();
+    assert!(all.skipped.contains(&("qm_fts_l.parts".into(), Some(1000))), "{:?}", all.skipped);
+    let mut named = fts_schema("qm_fts_l");
+    (named.schemas, named.tables) = (vec![], vec![("qm_fts_l".into(), "parts".into())]);
+    let named = st.full_text_search_within(ID.into(), named, limits).await.unwrap();
+    assert_eq!((named.searched, named.skipped.len()), (1, 0));
     q(&st, "drop schema qm_fts_l cascade").await;
 }
 
@@ -1664,4 +1707,45 @@ async fn mysql_full_text_search_limits() {
     let Some(st) = my_state("qm_fts_l").await else { return };
     full_text_search_limits(&st, "qm_fts_l", true).await;
     q(&st, "drop database qm_fts_l").await;
+}
+
+// ───────── MCP CSV export dropped half-way ─────────
+
+/// An MCP export dropped half-way (the client cancelled the call or went away) leaves no file: neither the partial file with the
+/// rows so far nor the empty one export_path made for it. Written to a scratch folder, never the export folder
+async fn dropped_export_leaves_no_file(st: &AppState, sql: &str) {
+    let dir = std::env::temp_dir().join(format!("qurry-export-drop-{}-{}", std::process::id(), std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("rows.csv");
+    std::fs::write(&path, "").unwrap();
+    let partial = qurry_core::export::partial(&path);
+    let written = async {
+        while std::fs::metadata(&partial).map_or(0, |m| m.len()) < 1 << 20 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::select! {
+        r = st.export_csv_read_only(ID.into(), sql.into(), path.clone()) => panic!("the export ended first: {:?}", r.map_err(|e| e.to_string())),
+        _ = written => {}
+    }
+    assert!(!partial.exists(), "the partial file was left");
+    assert!(!path.exists(), "the empty file was left");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+#[ignore]
+async fn pg_dropped_export_leaves_no_file() {
+    let Some(c) = pg_env() else { return };
+    let st = state(&c, None).await;
+    dropped_export_leaves_no_file(&st, "select g, repeat('x', 200) from generate_series(1, 3000000) g").await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn mysql_dropped_export_leaves_no_file() {
+    let Some(st) = my_state("qm_export_drop").await else { return };
+    let digits = "(select 0 n union all select 1 union all select 2 union all select 3 union all select 4 union all select 5 union all select 6 union all select 7 union all select 8 union all select 9)";
+    dropped_export_leaves_no_file(&st, &format!("select a.n, repeat('x', 200) from {digits} a, {digits} b, {digits} c, {digits} d, {digits} e, {digits} f")).await;
+    q(&st, "drop database qm_export_drop").await;
 }

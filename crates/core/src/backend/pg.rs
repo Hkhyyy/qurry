@@ -419,10 +419,15 @@ impl Backend for PgPool {
     async fn full_text_search(&self, r: &FtsRequest, limits: &crate::meta::FtsLimits) -> AppResult<crate::meta::FtsReport> {
         use crate::meta::{FTS_TX_TABLES, FTS_TX_TIME, FtsTable, fts_plan, fts_time_left};
         use sqlx::Executor;
-        // Target tables · columns and type class (S=string, N=number), with the rows the last ANALYZE counted (a view has none)
+        // Target tables · columns and type class (S=string, N=number), with the rows the last ANALYZE counted: none for a view or a
+        // table never analyzed (-1 since PostgreSQL 14), the sum of its partitions' for a partitioned table (its own is -1, #264)
         let rows: Vec<(String, String, String, String, f64)> = sqlx::query_as(
             "select n.nspname::text, c.relname::text, a.attname::text, t.typcategory::text, \
-                    case when c.relkind in ('r','m') then c.reltuples::float8 else -1 end \
+                    case when c.relkind in ('r','m') then c.reltuples::float8 \
+                         when c.relkind = 'p' then (with recursive part(oid) as (select c.oid union all select i.inhrelid from pg_inherits i join part on i.inhparent = part.oid) \
+                                                    select case when bool_or(p.reltuples < 0) then -1 else coalesce(sum(p.reltuples::float8), 0) end \
+                                                    from part join pg_class p on p.oid = part.oid where p.relkind in ('r','m')) \
+                         else -1 end \
              from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace \
              join pg_type t on t.oid = a.atttypid \
              where c.relkind in ('r','p','v','m') and not c.relispartition and a.attnum > 0 and not a.attisdropped \
@@ -503,10 +508,9 @@ impl Backend for PgPool {
             }
         }
         report.not_searched.extend(left.map(FtsTable::name));
-        if tx.is_some() {
-            conn.execute("ROLLBACK").await?;
-        }
-        conn.keep().await;
+        // As an MCP read ends: what a function in a searched view left on the session goes too (a ROLLBACK with no transaction
+        // open, after a table that failed, is a warning)
+        end_read_only(conn).await;
         Ok(report)
     }
 
@@ -860,30 +864,27 @@ impl Backend for PgPool {
         Ok(n?)
     }
 
-    /// One transaction: if any statement fails, everything rolls back
+    /// One transaction: if any statement fails, everything rolls back. prepared (MCP execute): dropped before its COMMIT (the
+    /// client cancelled the call or went away, #263), the statement running is cancelled on the server and the connection closed,
+    /// so the server rolls back and lets go of the rows at once; a COMMIT once sent runs to its end (read_limit::finish)
     async fn execute_batch(&self, statements: &[String], exact_one: bool, prepared: bool, snaps: &[Option<&str>]) -> AppResult<(u64, Snapshots)> {
-        let mut tx = self.begin().await?;
-        let mut affected = 0;
-        let mut shots = Vec::new();
-        for (i, st) in statements.iter().enumerate() {
-            let shot = match snaps.get(i).copied().flatten() {
-                Some(q) => Some(pg_snapshot(&mut tx, q).await),
-                None => None,
-            };
-            // Cancelled · timed out while locking the rows: nothing is saved (dropping tx rolls back)
-            if let Some(Err(e)) = &shot
-                && crate::audit::stops_change(e)
-            {
-                return Err(crate::audit::stopped(e, false));
-            }
-            let r = if prepared { sqlx::query(st).execute(&mut *tx).await } else { tx.execute(st.as_str()).await };
-            let n = r.map_err(|e| crate::error::in_statement(e.into(), st))?.rows_affected();
-            check_exact_one(st, n, exact_one)?;
-            shots.push(shot.map(|s| (s, n)));
-            affected += n;
+        if !prepared {
+            let mut tx = self.begin().await?;
+            let r = batch_on(&mut tx, statements, exact_one, false, snaps).await?;
+            tx.commit().await?;
+            return Ok(r);
         }
-        tx.commit().await?;
-        Ok((affected, shots))
+        use sqlx::Row;
+        let mut conn = ReadConn::new(self.acquire().await?, crate::db::Pool::Pg(self.clone()));
+        conn.id = conn.fetch_one(sqlx::raw_sql("BEGIN; SELECT pg_catalog.pg_backend_pid()")).await?.try_get::<i32, _>(0)? as i64;
+        // Failed: dropped as well (the server rolls back as the connection closes)
+        let r = batch_on(&mut conn, statements, exact_one, true, snaps).await?;
+        read_limit::finish(async move {
+            conn.execute("COMMIT").await?;
+            conn.keep().await;
+            Ok(r)
+        })
+        .await
     }
 
     // ───── Jobs: migrate.rs · transfer.rs · audit.rs ─────
@@ -950,6 +951,30 @@ impl Backend for PgPool {
         .await?;
         Ok(rows.into_iter().map(|(name, pk, generated)| audit::Col { name, pk, generated, binary: false }).collect())
     }
+}
+
+/// execute_batch's statements in the transaction open on `conn`
+async fn batch_on(conn: &mut sqlx::PgConnection, statements: &[String], exact_one: bool, prepared: bool, snaps: &[Option<&str>]) -> AppResult<(u64, Snapshots)> {
+    let mut affected = 0;
+    let mut shots = Vec::new();
+    for (i, st) in statements.iter().enumerate() {
+        let shot = match snaps.get(i).copied().flatten() {
+            Some(q) => Some(pg_snapshot(conn, q).await),
+            None => None,
+        };
+        // Cancelled · timed out while locking the rows: nothing is saved (the caller drops the transaction, which rolls back)
+        if let Some(Err(e)) = &shot
+            && crate::audit::stops_change(e)
+        {
+            return Err(crate::audit::stopped(e, false));
+        }
+        let r = if prepared { sqlx::query(st).execute(&mut *conn).await } else { conn.execute(st.as_str()).await };
+        let n = r.map_err(|e| crate::error::in_statement(e.into(), st))?.rows_affected();
+        check_exact_one(st, n, exact_one)?;
+        shots.push(shot.map(|s| (s, n)));
+        affected += n;
+    }
+    Ok((affected, shots))
 }
 
 /// A statement on a connection of `pool`, a query read through pg_text::wrap. With its result: whether a read was cut off

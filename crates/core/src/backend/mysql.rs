@@ -376,30 +376,28 @@ impl Backend for MySqlPool {
         Ok(n?)
     }
 
-    /// One transaction. prepared: the prepared-statement protocol, which takes exactly one statement (MCP)
+    /// One transaction. prepared: the prepared-statement protocol, which takes exactly one statement (MCP execute). Then, dropped
+    /// before its COMMIT (the client cancelled the call or went away, #263), the statement running is killed on the server and the
+    /// connection closed, so the server rolls back and lets go of the rows at once; a COMMIT once sent runs to its end
+    /// (read_limit::finish)
     async fn execute_batch(&self, statements: &[String], exact_one: bool, prepared: bool, snaps: &[Option<&str>]) -> AppResult<(u64, Snapshots)> {
-        let mut tx = self.begin().await?;
-        let mut affected = 0;
-        let mut shots = Vec::new();
-        for (i, st) in statements.iter().enumerate() {
-            let shot = match snaps.get(i).copied().flatten() {
-                Some(q) => Some(crate::mysql::snapshot_on(&mut tx, q).await),
-                None => None,
-            };
-            // Cancelled · lock wait timeout · deadlock (the server may have rolled back the statements before): nothing is saved (dropping tx rolls back)
-            if let Some(Err(e)) = &shot
-                && crate::audit::stops_change(e)
-            {
-                return Err(crate::audit::stopped(e, false));
-            }
-            let r = if prepared { sqlx::query(st).execute(&mut *tx).await } else { tx.execute(sqlx::raw_sql(st)).await };
-            let n = r.map_err(|e| crate::error::in_statement(e.into(), st))?.rows_affected();
-            crate::session::check_exact_one(st, n, exact_one)?;
-            shots.push(shot.map(|s| (s, n)));
-            affected += n;
+        if !prepared {
+            let mut tx = self.begin().await?;
+            let r = batch_on(&mut tx, statements, exact_one, false, snaps).await?;
+            tx.commit().await?;
+            return Ok(r);
         }
-        tx.commit().await?;
-        Ok((affected, shots))
+        let mut conn = ReadConn::new(self.acquire().await?, crate::db::Pool::My(self.clone()));
+        conn.id = sqlx::query_scalar::<_, u64>("select connection_id()").fetch_one(&mut *conn).await? as i64;
+        conn.execute("START TRANSACTION").await?;
+        // Failed: dropped as well (the server rolls back as the connection closes)
+        let r = batch_on(&mut conn, statements, exact_one, true, snaps).await?;
+        read_limit::finish(async move {
+            conn.execute("COMMIT").await?;
+            conn.keep().await;
+            Ok(r)
+        })
+        .await
     }
 
     // ───── Jobs: migrate.rs · transfer.rs · audit.rs ─────
@@ -471,6 +469,31 @@ impl Backend for MySqlPool {
     }
 }
 
+/// execute_batch's statements in the transaction open on `conn`
+async fn batch_on(conn: &mut sqlx::MySqlConnection, statements: &[String], exact_one: bool, prepared: bool, snaps: &[Option<&str>]) -> AppResult<(u64, Snapshots)> {
+    let mut affected = 0;
+    let mut shots = Vec::new();
+    for (i, st) in statements.iter().enumerate() {
+        let shot = match snaps.get(i).copied().flatten() {
+            Some(q) => Some(crate::mysql::snapshot_on(conn, q).await),
+            None => None,
+        };
+        // Cancelled · lock wait timeout · deadlock (the server may have rolled back the statements before): nothing is saved (the
+        // caller drops the transaction, which rolls back)
+        if let Some(Err(e)) = &shot
+            && crate::audit::stops_change(e)
+        {
+            return Err(crate::audit::stopped(e, false));
+        }
+        let r = if prepared { sqlx::query(st).execute(&mut *conn).await } else { conn.execute(sqlx::raw_sql(st)).await };
+        let n = r.map_err(|e| crate::error::in_statement(e.into(), st))?.rows_affected();
+        crate::session::check_exact_one(st, n, exact_one)?;
+        shots.push(shot.map(|s| (s, n)));
+        affected += n;
+    }
+    Ok((affected, shots))
+}
+
 /// MCP reads and MCP CSV exports: a READ ONLY transaction with a 60-second limit (end_read_only rolls it back). The connection's
 /// id first: read_limit stops the statement by it, since a hint in the statement lifts max_execution_time (#261) and the limit
 /// doesn't apply to every statement
@@ -482,11 +505,12 @@ pub(super) async fn begin_read_only(pool: &MySqlPool) -> AppResult<ReadConn<sqlx
     Ok(conn)
 }
 
-/// Roll back, reset the time limit so it does not stay on the pooled connection, and release the named locks a function took
-/// (#265: GET_LOCK outlives a rollback; the guard refuses the call itself) in the same statement. The connection goes back to
-/// the pool only when both worked
-async fn end_read_only(mut conn: ReadConn<sqlx::MySql>) {
-    if conn.execute("ROLLBACK").await.is_ok() && conn.execute("SET SESSION max_execution_time = 0, @qurry_released = RELEASE_ALL_LOCKS()").await.is_ok() {
+/// Roll back, put the time limit back to the server's so it does not stay on the pooled connection, and release the named locks
+/// a function took (#265: GET_LOCK outlives a rollback; the guard refuses the call itself) in the same statement. A function's
+/// sql_mode and character sets need nothing: MySQL puts them back when it returns. The connection goes back to the pool only when
+/// both worked
+pub(super) async fn end_read_only(mut conn: ReadConn<sqlx::MySql>) {
+    if conn.execute("ROLLBACK").await.is_ok() && conn.execute("SET SESSION max_execution_time = DEFAULT, @qurry_released = RELEASE_ALL_LOCKS()").await.is_ok() {
         conn.keep().await;
     }
 }

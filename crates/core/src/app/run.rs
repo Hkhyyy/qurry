@@ -18,6 +18,19 @@ const REDIS_MCP_MAX_STATEMENTS: usize = 100;
 /// Max size of an MCP CSV export
 const EXPORT_MAX_BYTES: u64 = 512 << 20;
 
+/// An MCP CSV export's file (export_path made it empty) until the export ends: dropped before, it and the partial file the rows
+/// went to are deleted
+struct Unfinished(Option<std::path::PathBuf>);
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(crate::export::partial(&p));
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
 /// Statements run in one transaction (execute_batch): rows changed, and a warning when they committed but their result couldn't be logged
 #[derive(Debug, Serialize)]
 pub struct BatchResult {
@@ -46,20 +59,21 @@ impl AppState {
 
     /// Read-only query result to CSV (MCP). Same rules as run_read_only for checking and running (the full result also runs in a READ ONLY transaction)
     pub async fn export_csv_read_only(&self, id: String, sql: String, path: std::path::PathBuf) -> AppResult<u64> {
+        // On failure, and when the call is dropped half-way (the MCP client cancelled it or went away), the files are deleted
+        let mut unfinished = Unfinished(Some(path.clone()));
         let kind = self.kind_of(&id)?;
         if let Some(why) = crate::guard::read_only_violation(&sql, kind, true) {
             return Err(AppError::Msg(why));
         }
         let pool = checked_pool(self, &id).await?;
-        // Same time limit as run_read_only, plus a file size limit (so it does not fill the disk). On failure, delete the partial file
+        // Same time limit as run_read_only, plus a file size limit (so it does not fill the disk)
         let mut out = crate::transfer::Exporter::csv_file(&path).await?.max_bytes(EXPORT_MAX_BYTES);
         let r = match dispatch!(pool, b => b.export_read_only(&sql, &mut out).await) {
             Ok(()) => out.finish().await.map(|e| e.rows),
             Err(e) => Err(e),
         };
-        if r.is_err() {
-            let _ = std::fs::remove_file(crate::export::partial(&path));
-            let _ = std::fs::remove_file(&path);
+        if r.is_ok() {
+            unfinished.0 = None;
         }
         r
     }

@@ -1,6 +1,6 @@
 //! PostgreSQL and MySQL through the real stdio server (qurry-mcp): a read can't lock rows or lift its time limit (#261), a
 //! cancelled or abandoned call stops on the server and at most 4 calls run at once on a data source (#263), and nothing a read
-//! does stays on the pooled connection (#265).
+//! does stays on the pooled connection (#265); a cancelled execute stops before its COMMIT (#263 review).
 //! QURRY_TEST_PG=host:port:user:db QURRY_TEST_MY=host:port:user:password:db cargo test -p qurry-mcp --test guard_cancel -- --ignored --nocapture
 //! Own objects: schema qurry_mcp_load (PostgreSQL), tables and a function named qurry_mcp_load_* (MySQL). MySQL 5.7 runs it too.
 
@@ -23,8 +23,9 @@ struct Mcp {
 }
 
 impl Mcp {
-    fn start(home: &std::path::Path, config: &std::path::Path) -> Mcp {
+    fn start(home: &std::path::Path, config: &std::path::Path, args: &[&str]) -> Mcp {
         let mut child = Command::new(env!("CARGO_BIN_EXE_qurry-mcp"))
+            .args(args)
             .arg("--config-dir")
             .arg(config)
             .env("HOME", home)
@@ -61,6 +62,11 @@ impl Mcp {
     /// A query on the test source, not waited for
     fn query(&mut self, sql: &str) -> u64 {
         self.send("tools/call", json!({ "name": "query", "arguments": { "data_source": SOURCE, "sql": sql } }))
+    }
+
+    /// An execute on the test source, not waited for
+    fn execute(&mut self, statements: &[String]) -> u64 {
+        self.send("tools/call", json!({ "name": "execute", "arguments": { "data_source": SOURCE, "statements": statements } }))
     }
 
     fn cancel(&mut self, id: u64) {
@@ -201,7 +207,7 @@ async fn checks(kind: DbKind) {
     };
     let started = Duration::from_secs(15);
     let stops = Duration::from_secs(4);
-    let mut m = Mcp::start(&dir, &config);
+    let mut m = Mcp::start(&dir, &config, &[]);
     assert!(!m.call("select 1").0);
 
     // #261, #265: refused before anything is sent
@@ -302,7 +308,7 @@ async fn checks(kind: DbKind) {
     // #263: the host stops the server (SIGTERM)
     #[cfg(unix)]
     {
-        let mut m = Mcp::start(&dir, &config);
+        let mut m = Mcp::start(&dir, &config, &[]);
         m.query(&s.slow);
         until(s.running, 1, started).await.expect("the statement runs");
         let t = Instant::now();
@@ -329,4 +335,83 @@ async fn pg_guard_cancel_and_turns() {
 #[ignore]
 async fn mysql_guard_cancel_and_turns() {
     checks(DbKind::Mysql).await;
+}
+
+/// #263 review: an execute (--allow-write) the client cancels before its COMMIT stops on the server, rolls back and lets go of
+/// the rows it locked at once (it used to run on to its end, the rows locked meanwhile)
+async fn cancelled_write(kind: DbKind) {
+    let Some(server) = qurry_core::testenv::server(kind) else { return };
+    let dir = std::env::temp_dir().join(format!("qurry-mcp-write-{kind:?}-{}-{}", std::process::id(), std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()));
+    let config = dir.join("config");
+    let st = qurry_core::open_state(Some(config.clone())).unwrap();
+    let mut cfg = server.cfg;
+    (cfg.id, cfg.name, cfg.options.mcp) = ("write".into(), SOURCE.into(), Some("write".into()));
+    st.save_connection(cfg, server.password, None).await.unwrap();
+    let run = |q: &str| st.run_query("write".into(), q.into(), None, None);
+    let count = async |q: &str| qurry_core::guard::impact_count(&run(q).await.unwrap_or_else(|e| panic!("{q}: {e}"))).unwrap_or_else(|| panic!("{q}"));
+    let pg = kind == DbKind::Postgres;
+    for q in ["drop table if exists qurry_mcp_write_d", "drop table if exists qurry_mcp_write_w", "create table qurry_mcp_write_d (n int primary key)", "create table qurry_mcp_write_w (n int primary key)"] {
+        run(q).await.unwrap_or_else(|e| panic!("{q}: {e}"));
+    }
+    for t in ["qurry_mcp_write_d", "qurry_mcp_write_w"] {
+        run(&format!("insert into {t} values (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)")).await.unwrap();
+    }
+    let names: Vec<String> = (0..11).map(|i| format!("t{i}")).collect();
+    let from: Vec<String> = names.iter().map(|t| format!("qurry_mcp_write_d {t}")).collect();
+    let sum: Vec<String> = names.iter().map(|t| format!("{t}.n")).collect();
+    let slow = format!("update qurry_mcp_write_w set n = n where n = 2 and 0 < (select count(*) as qurry_mcp_slow from {} where {} < 0)", from.join(", "), sum.join(" + "));
+    let (running, held) = match pg {
+        true => (
+            "select count(*) from pg_stat_activity where state = 'active' and query like '%as qurry_mcp_slow from%' and pid <> pg_backend_pid()",
+            "select count(*) from pg_locks l join pg_class c on c.oid = l.relation where c.relname = 'qurry_mcp_write_w' and l.pid <> pg_backend_pid()",
+        ),
+        false => (
+            "select count(*) from information_schema.processlist where info like '%as qurry_mcp_slow from%' and id <> connection_id()",
+            "select count(*) from information_schema.innodb_trx where trx_mysql_thread_id <> connection_id()",
+        ),
+    };
+    let until = async |q: &str, want: i64, wait: Duration| {
+        let t = Instant::now();
+        while t.elapsed() < wait {
+            if count(q).await == want {
+                return Some(t.elapsed());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        None
+    };
+    let mut m = Mcp::start(&dir, &config, &["--allow-write"]);
+    let id = m.execute(&["update qurry_mcp_write_w set n = n + 100 where n = 1".into(), slow]);
+    until(running, 1, Duration::from_secs(15)).await.expect("the statement runs");
+    assert!(count(held).await > 0, "the first item's row is locked");
+    let t = Instant::now();
+    m.cancel(id);
+    let took = until(running, 0, Duration::from_secs(4)).await.unwrap_or_else(|| panic!("still running {:?} after notifications/cancelled", t.elapsed()));
+    until(held, 0, Duration::from_secs(4)).await.unwrap_or_else(|| panic!("rows still locked {:?} after notifications/cancelled", t.elapsed()));
+    println!("{kind:?}: after notifications/cancelled the execute ran on for {took:?}");
+    assert_eq!(count("select count(*) from qurry_mcp_write_w where n = 101").await, 0, "rolled back");
+    assert!(m.reply(id, Duration::from_millis(500)).is_none(), "a cancelled request gets no answer");
+    // The server writes on
+    let id = m.execute(&["update qurry_mcp_write_w set n = n + 100 where n = 1".into()]);
+    let (err, t) = m.reply(id, Duration::from_secs(20)).expect("answered");
+    assert!(!err, "{t}");
+    assert_eq!(count("select count(*) from qurry_mcp_write_w where n = 101").await, 1);
+    drop(m);
+    for q in ["drop table qurry_mcp_write_d", "drop table qurry_mcp_write_w"] {
+        run(q).await.unwrap();
+    }
+    st.disconnect("write".into()).await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+#[ignore]
+async fn pg_cancelled_write_stops() {
+    cancelled_write(DbKind::Postgres).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn mysql_cancelled_write_stops() {
+    cancelled_write(DbKind::Mysql).await;
 }
