@@ -118,6 +118,11 @@ mod tests {
     async fn quit_cancels_on(kind: DbKind) {
         let Some(crate::testenv::Server { mut cfg, password }) = crate::testenv::server(kind) else { return };
         (cfg.id, cfg.name) = ("d".into(), "quit".into());
+        // Other tests run on the same server meanwhile: the probe counts this test's connections only (PostgreSQL: by their
+        // application name; MySQL: by qurry_quit in each statement's text)
+        if kind == DbKind::Postgres {
+            cfg.options.startup_script = "set application_name = 'qurry_quit'".into();
+        }
         let (_dir, st) = state();
         st.save_connection(cfg, password, None).await.unwrap();
         let my = kind == DbKind::Mysql;
@@ -126,11 +131,11 @@ mod tests {
         q("create table qurry_quit (n int primary key)", None).await.unwrap();
         let digits = "(select 0 d union all select 1 union all select 2 union all select 3 union all select 4 union all select 5 union all select 6 union all select 7 union all select 8 union all select 9)";
         q(&format!("insert into qurry_quit select a.d * 100 + b.d * 10 + c.d + 1 from {digits} a, {digits} b, {digits} c"), None).await.unwrap();
-        let sleep = if my { "select sleep(60)" } else { "select pg_sleep(60)" };
+        let sleep = if my { "select sleep(60) /* qurry_quit */" } else { "select pg_sleep(60)" };
         // A console's PostgreSQL statement shows as its cursor's FETCH; a count runs in MySQL's prepared protocol (Execute)
         let probe = match my {
-            true => "select count(*) from information_schema.processlist where (info like '%sleep(60)%' or info like 'SELECT count(*) FROM (%' or info like '%qurry_quit_mcp%') and info not like '%processlist%'",
-            false => "select count(*) from pg_stat_activity where state = 'active' and (query like 'FETCH %' or query like 'SELECT count(*) FROM (%' or query like '%qurry_quit_mcp%') and pid <> pg_backend_pid()",
+            true => "select count(*) from information_schema.processlist where (info like '%sleep(60)%' or info like 'SELECT count(*) FROM (%' or info like '%qurry_quit_mcp%') and info like '%qurry_quit%' and info not like '%processlist%'",
+            false => "select count(*) from pg_stat_activity where state = 'active' and (query like 'FETCH %' or query like 'SELECT count(*) FROM (%' or query like '%qurry_quit_mcp%') and application_name = 'qurry_quit' and pid <> pg_backend_pid()",
         };
         let running = || async {
             let r = q(probe, None).await.unwrap();

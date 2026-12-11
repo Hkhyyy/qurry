@@ -48,8 +48,9 @@ pub(super) const SESSION_RELEASE: std::time::Duration = session::CURSOR_IDLE;
 
 /// Console sessions unused for SESSION_RELEASE give their connection back (#268: 20 consoles held 20 connections for as long as
 /// they were open), when the tab's next statement can't tell: no transaction or cursor open, nothing ran in it that a new
-/// connection lacks (SessionEntry::bound), and its result with more rows can be reopened (reopen_refused), as after a
-/// reconnect. The next statement opens a session again (new_session), in Manual when the tab is, in the schema it had picked. A
+/// connection lacks (SessionEntry::bound) nor did a function leave anything in it (Session::holds_state), and its result with
+/// more rows can be reopened (reopen_refused), as after a
+/// reconnect. The next statement opens a session again (new_session), in Manual when the tab is, in the schema it had picked (once). A
 /// picked schema's connection is closed, not pooled: the pool's connections keep their own
 pub(super) async fn release_idle(state: &AppState) {
     let idle: Vec<_> = {
@@ -62,6 +63,14 @@ pub(super) async fn release_idle(state: &AppState) {
         let Ok(mut s) = sess.try_lock() else { continue };
         let Some(_held) = Housekept::hold(&flag, &s) else { continue };
         if !matches!(*s, Session::Pg(_) | Session::My(_)) || s.holds_cursor() || !state.reopens(&tab, &mut s).await {
+            continue;
+        }
+        // A function a read called may have left something in it (a setting, a lock, a temporary table) that the text didn't
+        // show: asked once, and one that holds anything, or can't say, keeps its connection from now on
+        if !matches!(tokio::time::timeout(SESSION_PING, s.holds_state()).await, Ok(false)) {
+            if let Some(e) = state.sessions.read().await.get(&tab).filter(|e| std::sync::Arc::ptr_eq(&e.session, &sess)) {
+                e.bound.store(true, SeqCst);
+            }
             continue;
         }
         let schema = match picked {
@@ -259,6 +268,11 @@ pub(super) async fn new_session(state: &AppState, id: &str, tab_id: &str, stale:
         drop(all);
         s.discard().await;
         return Ok(first);
+    }
+    // Set once: a schema the user picks later is the session's, and a session closed another way (Disconnect) opens in the
+    // default one, as it did before release_idle
+    if schema.is_some() {
+        state.released.lock().unwrap().remove(tab_id);
     }
     let entry = SessionEntry { conn_id: id.to_string(), pid: s.backend_id(), session: std::sync::Arc::new(tokio::sync::Mutex::new(s)), used: std::sync::Mutex::new(std::time::SystemTime::now()), housekept: Default::default(), changed: Default::default(), bound: Default::default(), picked: schema.is_some().into() };
     let arc = entry.session.clone();
@@ -1112,7 +1126,22 @@ mod tests {
         st.rollback_tx("m".into()).await.unwrap();
         assert!(q("update qurry_manual_read set t = 'y' where id = 1", "m").await.unwrap().in_transaction, "a change opens it");
         st.rollback_tx("m".into()).await.unwrap();
+        if !my {
+            // A SELECT that only calls a function (which may set something for the transaction) opens it, as a change does
+            q("create or replace function qurry_local_tenant() returns int language plpgsql as $$ begin perform set_config('app.tenant', '42', true); return 1; end $$", "ddl").await.unwrap();
+            assert!(q("select qurry_local_tenant()", "m").await.unwrap().in_transaction, "a function's SELECT opens it");
+            assert_eq!(q("select current_setting('app.tenant', true)", "m").await.unwrap().rows[0][0], Value::from("42"), "what it set for the transaction is there");
+            st.rollback_tx("m".into()).await.unwrap();
+            q("drop function qurry_local_tenant", "ddl").await.unwrap();
+        }
         if my {
+            // FLUSH TABLES … WITH READ LOCK takes table locks as LOCK TABLES does, which START TRANSACTION would release
+            q("flush tables qurry_manual_read with read lock", "m").await.unwrap();
+            assert!(q("select count(*) from qurry_manual_read", "m").await.unwrap().in_transaction);
+            q("set session lock_wait_timeout = 1", "w").await.unwrap();
+            assert!(q("insert into qurry_manual_read values (9999, 'x')", "w").await.is_err(), "still locked");
+            q("unlock tables", "m").await.unwrap();
+            st.rollback_tx("m".into()).await.unwrap();
             // START TRANSACTION would release the table lock: the read opens the user's transaction, as autocommit=0 does
             q("lock tables qurry_manual_read write", "m").await.unwrap();
             assert!(q("select count(*) from qurry_manual_read", "m").await.unwrap().in_transaction);
@@ -1145,6 +1174,15 @@ mod tests {
         manual_read_holds_nothing(crate::store::DbKind::Mysql).await;
     }
 
+    /// MySQL 5.7 doesn't instrument user locks by default, so a console there keeps its connection (MySession::holds_state): the
+    /// test server's are turned on
+    async fn see_user_locks(st: &AppState, kind: crate::store::DbKind) {
+        if kind == crate::store::DbKind::Mysql {
+            let on = "update performance_schema.setup_instruments set enabled = 'YES' where name = 'wait/lock/metadata/sql/mdl'";
+            st.run_query("d".into(), on.into(), None, None).await.unwrap();
+        }
+    }
+
     /// #268: consoles left unused give their connection back (each held one until its tab closed), and the tab can't tell: its
     /// result loads its next rows, its picked schema and Manual mode are there again. A console with a transaction open, or in
     /// which anything but reads ran (a SET, a change), keeps its connection
@@ -1154,6 +1192,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let st = crate::open_state(Some(dir.path().to_path_buf())).unwrap();
         st.save_connection(ConnectionConfig { id: "d".into(), name: "dev".into(), ..cfg }, password, None).await.unwrap();
+        see_user_locks(&st, kind).await;
         let q = |sql: &str, tab: &str| st.run_query("d".into(), sql.into(), None, Some(tab.into()));
         // A table by its bare name in another schema (MySQL: database), which only a console that picked it finds
         let other = "qurry_idle_other";
@@ -1269,6 +1308,168 @@ mod tests {
     #[ignore]
     async fn idle_consoles_give_their_connection_back_mysql() {
         idle_consoles_give_their_connection_back(crate::store::DbKind::Mysql).await;
+    }
+
+    /// #268 review: a SELECT of a function that sets session state (a setting, a variable, an advisory or user lock, a temporary
+    /// table) reads as a plain read, so the console used to give its connection back with that state in it: the tab lost it and
+    /// the next tab or table load got it. The server is asked before: such a console keeps its connection, one that only read
+    /// gives it back (a startup script's SET is the session's own)
+    async fn function_state_keeps_the_connection(kind: crate::store::DbKind) {
+        let Some(crate::testenv::Server { mut cfg, password }) = crate::testenv::server(kind) else { return };
+        let my = kind == crate::store::DbKind::Mysql;
+        if !my {
+            cfg.options.startup_script = "set work_mem = '8MB'".into();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::open_state(Some(dir.path().to_path_buf())).unwrap();
+        st.save_connection(ConnectionConfig { id: "d".into(), name: "dev".into(), ..cfg }, password, None).await.unwrap();
+        let q = |sql: &str, tab: &str| st.run_query("d".into(), sql.into(), None, Some(tab.into()));
+        let one = async |sql: &str, tab: &str| q(sql, tab).await.unwrap().rows[0][0].to_string().trim_matches('"').to_string();
+        let setup: &[&str] = match my {
+            true => &[
+                "drop function if exists qurry_fs_var",
+                "create function qurry_fs_var() returns int deterministic no sql begin set @qurry_fs = 42; return 1; end",
+                "drop function if exists qurry_fs_lock",
+                "create function qurry_fs_lock() returns int deterministic no sql return get_lock('qurry_fs', 0)",
+            ],
+            false => &[
+                "create or replace function qurry_fs_var() returns int language plpgsql as $$ begin perform set_config('app.tenant', '42', false); return 1; end $$",
+                "create or replace function qurry_fs_lock() returns int language plpgsql as $$ begin perform pg_advisory_lock(4242); return 1; end $$",
+                "create or replace function qurry_fs_temp() returns int language plpgsql as $$ begin create temp table if not exists qurry_fs_t (id int); return 1; end $$",
+            ],
+        };
+        for sql in setup {
+            q(sql, "setup").await.unwrap();
+        }
+        st.close_session("setup".into()).await.unwrap();
+        see_user_locks(&st, kind).await;
+        let mut tabs = vec![("plain", "select 1"), ("var", "select qurry_fs_var()"), ("lock", "select qurry_fs_lock()")];
+        if !my {
+            tabs.push(("temp", "select qurry_fs_temp()"));
+        }
+        for (t, sql) in &tabs {
+            q(sql, t).await.unwrap();
+        }
+        let long = session::CURSOR_IDLE + std::time::Duration::from_secs(1);
+        for e in st.sessions.read().await.values() {
+            *e.used.lock().unwrap() -= long;
+        }
+        housekeeping(&st).await;
+        let mut left: Vec<String> = st.sessions.read().await.keys().cloned().collect();
+        left.sort();
+        let mut want: Vec<&str> = tabs.iter().map(|(t, _)| *t).filter(|t| *t != "plain").collect();
+        want.sort();
+        assert_eq!(left, want, "only the console that just read gave its connection back");
+        assert_eq!(one(if my { "select @qurry_fs" } else { "select current_setting('app.tenant', true)" }, "var").await, "42", "the setting is still the tab's");
+        let pid = st.sessions.read().await.get("lock").unwrap().pid;
+        let holder = match my {
+            true => "select is_used_lock('qurry_fs')".to_string(),
+            false => "select pid from pg_locks where locktype = 'advisory' and objid = 4242 and granted".to_string(),
+        };
+        assert_eq!(one(&holder, "plain").await, pid.to_string(), "the lock is held by the tab that took it");
+        let open: Vec<String> = st.sessions.read().await.keys().cloned().collect();
+        for t in open {
+            st.close_session(t).await.unwrap();
+        }
+        for f in ["qurry_fs_var", "qurry_fs_lock", "qurry_fs_temp"].into_iter().take(if my { 2 } else { 3 }) {
+            st.run_query("d".into(), format!("drop function {f}"), None, None).await.unwrap();
+        }
+    }
+
+    /// QURRY_TEST_PG=… cargo test -p qurry-core function_state_keeps -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn function_state_keeps_the_connection_pg() {
+        function_state_keeps_the_connection(crate::store::DbKind::Postgres).await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn function_state_keeps_the_connection_mysql() {
+        function_state_keeps_the_connection(crate::store::DbKind::Mysql).await;
+    }
+
+    /// #268 review: the schema a console had when it gave its connection back is set on its next session once, not again on a
+    /// later one: after the user picked another schema and the session closed another way (Disconnect), the tab is in the
+    /// default schema, as a console that never gave its connection back is
+    async fn released_schema_is_set_once(kind: crate::store::DbKind) {
+        let Some(crate::testenv::Server { cfg, password }) = crate::testenv::server(kind) else { return };
+        let my = kind == crate::store::DbKind::Mysql;
+        let default = cfg.database.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::open_state(Some(dir.path().to_path_buf())).unwrap();
+        st.save_connection(ConnectionConfig { id: "d".into(), name: "dev".into(), ..cfg }, password, None).await.unwrap();
+        see_user_locks(&st, kind).await;
+        let q = |sql: &str, tab: &str| st.run_query("d".into(), sql.into(), None, Some(tab.into()));
+        let other = "qurry_once_other";
+        q(&if my { format!("create database if not exists {other}") } else { format!("create schema if not exists {other}") }, "setup").await.unwrap();
+        st.close_session("setup".into()).await.unwrap();
+        let (pick_other, pick_default) = match my {
+            true => (format!("use {other}"), format!("use {default}")),
+            false => (format!("set search_path to {other}, public"), "set search_path to public".to_string()),
+        };
+        let current = async || q(if my { "select database()" } else { "select current_schema()" }, "s").await.unwrap().rows[0][0].clone();
+        let release = async || {
+            for e in st.sessions.read().await.values() {
+                *e.used.lock().unwrap() -= session::CURSOR_IDLE + std::time::Duration::from_secs(1);
+            }
+            housekeeping(&st).await;
+            assert!(!st.sessions.read().await.contains_key("s"), "released");
+        };
+        let home = Value::from(if my { default.as_str() } else { "public" });
+        // A read first: MySQL answers a DATABASE() prepared before the USE with the database it was prepared in
+        q("select 1", "s").await.unwrap();
+        q(&pick_other, "s").await.unwrap();
+        release().await;
+        assert_eq!(current().await, Value::from(other), "set again on the next session");
+        q(&pick_default, "s").await.unwrap();
+        st.disconnect("d".into()).await.unwrap();
+        assert_eq!(current().await, home, "the schema picked last, not the one set again before it");
+        // Released, then disconnected: as a console that kept its connection, the default schema
+        q(&pick_other, "s").await.unwrap();
+        release().await;
+        st.disconnect("d".into()).await.unwrap();
+        assert_eq!(current().await, home);
+        st.close_session("s".into()).await.unwrap();
+        st.run_query("d".into(), if my { format!("drop database {other}") } else { format!("drop schema {other}") }, None, None).await.unwrap();
+    }
+
+    /// QURRY_TEST_PG=… cargo test -p qurry-core released_schema_is_set_once -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn released_schema_is_set_once_pg() {
+        released_schema_is_set_once(crate::store::DbKind::Postgres).await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn released_schema_is_set_once_mysql() {
+        released_schema_is_set_once(crate::store::DbKind::Mysql).await;
+    }
+
+    /// #242 review: with whole values (Long values 0) a console SELECT whose first rows have a column read as the server's text
+    /// (an interval) was declared again through the wrap, so what it did outside the transaction happened twice (a sequence
+    /// advanced by 2). One that isn't a plain read runs once, its values filled in as the server prints them; a plain read is
+    /// still wrapped. QURRY_TEST_PG=… cargo test -p qurry-core whole_values_run_a_select_once -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn whole_values_run_a_select_once() {
+        let Some(crate::testenv::Server { cfg, password }) = crate::testenv::pg() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = crate::open_state(Some(dir.path().to_path_buf())).unwrap();
+        st.save_connection(ConnectionConfig { id: "d".into(), name: "dev".into(), ..cfg }, password, None).await.unwrap();
+        st.cut_grids = true;
+        st.store.set_grid_cut_chars(0).unwrap();
+        let q = |sql: &str, tab: &str| st.run_query("d".into(), sql.into(), None, Some(tab.into()));
+        q("drop sequence if exists qurry_once_seq", "t").await.unwrap();
+        q("create sequence qurry_once_seq", "t").await.unwrap();
+        let r = q("select nextval('qurry_once_seq') as n, interval '1 day 2 hours' as i", "t").await.unwrap();
+        assert_eq!(r.rows[0], [Value::from(1), Value::from("1 day 02:00:00")]);
+        assert_eq!(q("select last_value from qurry_once_seq", "t").await.unwrap().rows[0][0], Value::from(1), "nextval ran once");
+        let r = q("select g, interval '1 hour' * g as i from generate_series(1, 3) g", "t").await.unwrap();
+        assert_eq!(r.rows[2], [Value::from(3), Value::from("03:00:00")]);
+        q("drop sequence qurry_once_seq", "t").await.unwrap();
+        st.close_session("t".into()).await.unwrap();
     }
 
     /// #268: a source's default database is one pool under both its ids (`id` and `id::<default>` were two pools, each with its

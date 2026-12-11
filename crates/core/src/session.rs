@@ -69,7 +69,17 @@ pub struct PgSession {
     /// The statement the cursor is of has such a column: declared through the wrap, whatever the cut (rewrap). With its text,
     /// so the next run of it is declared so at once
     text_wrap: Option<String>,
+    /// The settings set in the session when it opened (SESSION_SETTINGS: the startup script's, the Time zone option's), which
+    /// holds_state compares with. None: the server couldn't say (a PostgreSQL-compatible one without pg_settings)
+    settings: Option<String>,
 }
+
+/// The session's settings with source `session` (SET, set_config(…, false)), but the schema (picked again: app::release_idle)
+const SESSION_SETTINGS: &str = "coalesce((select string_agg(name || '=' || setting, E'\\n' order by name) from pg_catalog.pg_settings where source = 'session' and name <> 'search_path'), '')";
+
+/// A custom setting (`app.tenant`) isn't in pg_settings: the names a function of the database sets (`set_config('app.tenant', …)`,
+/// `SET app.tenant …`) are read from their bodies, and one with a value in the session counts (PgSession::holds_state)
+const CUSTOM_SET: &str = r"(?:set_config\s*\(\s*'|\mset\s+(?:session\s+)?)([a-z_][a-z0-9_$]*\.[a-z0-9_$.]+)";
 
 /// How a cursor wrapped by cut_projection reads a column
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -337,6 +347,12 @@ pub(crate) fn plain_read(sql: &str, kind: crate::store::DbKind) -> bool {
     !tx && crate::guard::is_read(sql, kind) && !crate::guard::locks_rows(sql, kind)
 }
 
+/// A read that runs before Manual mode's transaction opens, in one of its own (PgSession::reading_first): a plain read, but not a
+/// SELECT that only calls functions (guard::calls_only), which may leave something for the transaction
+pub(crate) fn reads_first(sql: &str, kind: crate::store::DbKind) -> bool {
+    plain_read(sql, kind) && !crate::guard::calls_only(sql, kind)
+}
+
 /// A read run outside the console's transaction (PgSession::reading_first) runs in a read-only one, so a function in it that
 /// writes can't commit by itself: the server refuses it (PostgreSQL 25006, MySQL 1792), and the error says how to run it
 pub(crate) fn read_first_refused(e: AppError) -> AppError {
@@ -373,8 +389,30 @@ fn strip_trailing_semicolon(sql: &str) -> &str {
 impl PgSession {
     pub async fn open(pool: &PgPool) -> AppResult<Self> {
         let mut conn = pool.acquire().await?;
-        let pid: i32 = sqlx::query_scalar("select pg_backend_pid()").fetch_one(&mut *conn).await?;
-        Ok(Self { conn, pid, cursor_open: false, cursor_sql: String::new(), columns: Vec::new(), origins: Vec::new(), manual: false, in_tx: false, changed: false, cursor_used: std::time::SystemTime::now(), idle_closed: false, fetched: 0, zone: None, zone_set: false, abandoned: false, cut: 0, cut_cols: Vec::new(), cut_at: 0, reread: false, restore_path: None, probing: false, text_wrap: None })
+        // The settings in the same round trip; a server that can't answer them still opens the session
+        let (pid, settings) = match sqlx::query(&format!("select pg_backend_pid(), {SESSION_SETTINGS}")).persistent(false).fetch_one(&mut *conn).await {
+            Ok(r) => (r.try_get::<i32, _>(0)?, r.try_get::<String, _>(1).ok()),
+            Err(sqlx::Error::Database(_)) => (sqlx::query_scalar("select pg_backend_pid()").fetch_one(&mut *conn).await?, None),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Self { conn, pid, cursor_open: false, cursor_sql: String::new(), columns: Vec::new(), origins: Vec::new(), manual: false, in_tx: false, changed: false, cursor_used: std::time::SystemTime::now(), idle_closed: false, fetched: 0, zone: None, zone_set: false, abandoned: false, cut: 0, cut_cols: Vec::new(), cut_at: 0, reread: false, restore_path: None, probing: false, text_wrap: None, settings })
+    }
+
+    /// Session::holds_state, in one round trip: a setting changed since it opened (a custom one set: CUSTOM_SET), an advisory
+    /// lock, a temporary table, LISTEN, a cursor or an SQL-level prepared statement
+    async fn holds_state(&mut self) -> bool {
+        let Some(settings) = &self.settings else { return true };
+        let sql = format!(
+            "select {SESSION_SETTINGS} <> $1 \
+             or exists (select from pg_catalog.pg_locks where pid = pg_catalog.pg_backend_pid() and locktype = 'advisory') \
+             or exists (select from pg_catalog.pg_class where relnamespace = pg_catalog.pg_my_temp_schema()) \
+             or exists (select from pg_catalog.pg_listening_channels()) \
+             or exists (select from pg_catalog.pg_cursors where name <> '') \
+             or exists (select from pg_catalog.pg_prepared_statements where from_sql) \
+             or exists (select from (select distinct m[1] as n from pg_catalog.pg_proc p, pg_catalog.regexp_matches(p.prosrc, $2, 'gi') m where p.oid >= 16384) c \
+                        where coalesce(pg_catalog.current_setting(c.n, true), '') <> '')"
+        );
+        sqlx::query_scalar(&sql).bind(settings).bind(CUSTOM_SET).persistent(false).fetch_one(&mut *self.conn).await.unwrap_or(true)
     }
 
     /// keep-alive: so idle session connections are not dropped
@@ -521,7 +559,7 @@ impl PgSession {
             self.changed = false;
         }
         // A plain read doesn't open the Manual transaction (reading_first)
-        let read_first = self.reading_first() && plain_read(sql, crate::store::DbKind::Postgres);
+        let read_first = self.reading_first() && reads_first(sql, crate::store::DbKind::Postgres);
         // Before (its own rows, e.g. `select set_config('TimeZone', …), now()`, read it anew) and after (a SET has no rows)
         let (sets, ends) = zone_change(sql);
         if sets || (ends && self.zone_set) {
@@ -617,7 +655,8 @@ impl PgSession {
     /// The cursor, declared as the statement is, read a column that needs the server's text: what it opened is rolled back (with
     /// whatever the first rows' functions did) and the statement declared again through the wrap, to be read from where the
     /// cursor began (its start, or after the rows read before a reopen).
-    /// The price of no describe before every whole-value read: this statement's first rows are read twice, this once
+    /// The price of no describe before every whole-value read: this statement's first rows are read twice, this once. Only a
+    /// plain read (fetch_chunk)
     async fn rewrap(&mut self) -> AppResult<()> {
         let query = if self.fetched == 0 { strip_trailing_semicolon(&self.cursor_sql).to_string() } else { self.after_fetched() };
         self.rollback().await;
@@ -831,8 +870,13 @@ impl PgSession {
     /// and what db::pg_values says of them
     async fn fetch_chunk(&mut self, n: usize) -> AppResult<(Vec<Vec<Value>>, Option<String>)> {
         let mut rows = self.fetch_rows(n).await?;
-        // The first rows of a statement declared as it is: a column with no decoder here has the statement declared again
-        if std::mem::take(&mut self.probing) && rows.first().is_some_and(|r| cut_projection("", &pg_columns(r), 0).is_some()) {
+        // The first rows of a statement declared as it is: a column with no decoder here has the statement declared again. Only a
+        // plain read: what another did outside the transaction (nextval, dblink_exec, a session lock) would happen twice, so its
+        // values are asked of the server as a RETURNING's are (pg_values)
+        if std::mem::take(&mut self.probing)
+            && plain_read(&self.cursor_sql, crate::store::DbKind::Postgres)
+            && rows.first().is_some_and(|r| cut_projection("", &pg_columns(r), 0).is_some())
+        {
             self.rewrap().await?;
             rows = self.fetch_rows(n).await?;
         }
@@ -1096,6 +1140,15 @@ impl Session {
             Session::Redis(_) | Session::Plugin(_) => {}
         }
         Ok(())
+    }
+    /// Whether the session holds something a new connection lacks that its statements' text didn't show (app::release_idle,
+    /// #268): what a function called by a read left. true when the server can't say
+    pub(crate) async fn holds_state(&mut self) -> bool {
+        match self {
+            Session::Pg(s) => s.holds_state().await,
+            Session::My(s) => s.holds_state().await,
+            Session::Redis(_) | Session::Plugin(_) => true,
+        }
     }
     /// Whether a server-side cursor is open in it (PostgreSQL; a MySQL result's pages are statements of their own)
     pub(crate) fn holds_cursor(&self) -> bool {

@@ -240,6 +240,9 @@ async fn close_all(state: &AppState, id: &str, lost: Option<&str>, dead: bool) -
         }
         !gone
     });
+    // The schemas of its consoles that gave their connection back (release_idle): their next session opens in the default one, as
+    // those whose session was closed here
+    state.released.lock().unwrap().retain(|_, (c, _)| !belongs(c, id));
     let removed: Vec<Pool> = {
         let mut pools = state.pools.write().await;
         let keys: Vec<String> = pools.keys().filter(|k| belongs(k, id)).cloned().collect();
