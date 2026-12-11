@@ -1201,9 +1201,28 @@ pub fn is_read(sql: &str, kind: DbKind) -> bool {
                 !args.is_empty() && crate::redis_cmd::is_read_command(&up(0), &up(1))
             });
     }
+    reads(sql, kind, side_effect_call)
+}
+
+/// Calls that only wait or read the server's files: a statement whose only side effects are these changes no data
+fn waits_or_reads(name: &str) -> bool {
+    ["sleep", "benchmark", "load_file", "pg_stat_file", "pg_logdir_ls"].contains(&name) || ["pg_sleep", "pg_read_", "pg_ls_"].iter().any(|p| name.starts_with(p))
+}
+
+/// Whether stopping a run of it may roll back a change (the quit question, #262): it isn't a read, not counting calls that only
+/// wait or read files (select pg_sleep(60) changes nothing)
+pub fn changes_data(sql: &str, kind: DbKind) -> bool {
+    if kind == DbKind::Redis {
+        return !is_read(sql, kind);
+    }
+    !reads(sql, kind, |w| side_effect_call(w) && !waits_or_reads(w))
+}
+
+/// is_read with `effect` saying which calls make a statement more than a read
+fn reads(sql: &str, kind: DbKind, effect: fn(&str) -> bool) -> bool {
     let pieces = statements(sql, kind);
     // Each statement as the server splits them, and the whole text read at once (where another quote rule ends the strings)
-    let read = |sc: Scan| read_one(sc, kind);
+    let read = |sc: Scan| read_one(sc, kind, effect);
     !pieces.is_empty() && pieces.iter().all(|p| every_reading(p, kind, read)) && every_reading(sql, kind, read)
 }
 
@@ -1212,7 +1231,7 @@ fn statements(sql: &str, kind: DbKind) -> Vec<&str> {
     crate::sql::split_statements(sql, kind).into_iter().map(|(a, b)| &sql[a..b]).filter(|p| !crate::sql::is_comment_only(p, kind)).collect()
 }
 
-fn read_one(sc: Scan, kind: DbKind) -> bool {
+fn read_one(sc: Scan, kind: DbKind, effect: fn(&str) -> bool) -> bool {
     let call = |i: usize| sc.toks.get(i + 1).is_some_and(|n| n.text == "(");
     // The first word of each statement in this reading: under another quote rule a `;` can end a string early and start one
     let mut firsts = vec![];
@@ -1235,7 +1254,7 @@ fn read_one(sc: Scan, kind: DbKind) -> bool {
             t.word
                 && (["insert", "update", "delete", "merge"].contains(&w)
                     || (!t.quoted && w == "into")
-                    || (call(i) && (side_effect_call(w) || WRITE_FUNCS.contains(&w))))
+                    || (call(i) && (effect(w) || WRITE_FUNCS.contains(&w))))
         })
 }
 
@@ -2311,6 +2330,18 @@ mod tests {
         assert!(is_read("select 1; /* a /* nested */ note */ ;", Postgres) && rollback_undoes("delete from t where a = 1; -- done", Postgres));
         assert!(!is_read("select 1; 'x'", Postgres));
         assert!(!is_read("select 1; /*!40101 delete from t */", Mysql));
+    }
+
+    /// The quit question (#262): a sleep or a file read changes no data, though it isn't a read for MCP; a change, a sequence or a
+    /// lock does
+    #[test]
+    fn changes_data_leaves_out_waits_and_file_reads() {
+        for (s, k) in [("select pg_sleep(300)", Postgres), ("select pg_sleep_for('5 min')", Postgres), ("select pg_read_file('f')", Postgres), ("select 1", Postgres), ("select sleep(300)", Mysql), ("select benchmark(1000, sha2('x', 256))", Mysql), ("GET k", DbKind::Redis)] {
+            assert!(!changes_data(s, k), "{s}");
+        }
+        for (s, k) in [("update t set a = 1 where pg_sleep(30) is not null", Postgres), ("select nextval('s'), pg_sleep(1)", Postgres), ("select pg_advisory_lock(1)", Postgres), ("select 1; delete from t", Postgres), ("select sleep(1) into @x", Mysql), ("SET k v", DbKind::Redis)] {
+            assert!(changes_data(s, k), "{s}");
+        }
     }
 
     /// Explain Analyse's rollback undoes table writes, not sequences, other servers, files or session locks

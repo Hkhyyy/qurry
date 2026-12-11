@@ -410,13 +410,13 @@ export const PendingChangesInTransaction: S = {
     />
   ),
 };
-/** Quitting while statements run (#262, features/workspaces/quit): one line, Cancel · Quit, focus on Cancel; the app then cancels
- *  them on the servers as it ends */
+/** Quitting while statements run (#262, features/workspaces/quit): one line, Cancel · Quit (focused: stopping a read changes
+ *  nothing); the app then cancels them on the servers as it ends */
 export const QuitStatementsRunning: S = {
   parameters: { layout: "fullscreen" },
   render: () => <OpenConfirm message="2 statements are still running: quitting stops them." okLabel="Quit" />,
 };
-/** A run that isn't a plain read: what stopping it does, and Quit in red */
+/** A run that may change data: what stopping it does, Quit in red and the focus on Cancel */
 export const QuitStatementsRunningWrite: S = {
   parameters: { layout: "fullscreen" },
   render: () => <OpenConfirm message="1 statement is still running: quitting stops it. It may change data: what it has done so far is rolled back." okLabel="Quit" danger />,

@@ -315,6 +315,7 @@ const api = {
   /** Databases the server keeps for itself (qurry_shared::kind::system_databases) */
   systemDatabases: (kind: DbKind): string[] => wasm.systemDatabases(kind),
   isRead: (sql: string, kind: DbKind): boolean => wasm.isRead(sql, kind),
+  changesData: (sql: string, kind: DbKind): boolean => wasm.changesData(sql, kind),
   isDdl: (sql: string, kind: DbKind): boolean => wasm.isDdl(sql, kind),
   unsafeStatement: (sql: string, kind: DbKind): string | undefined => wasm.unsafeStatement(sql, kind),
   askedStatements: (stmts: string[], kind: DbKind, explain: boolean): string[] => wasm.askedStatements(stmts, kind, explain),

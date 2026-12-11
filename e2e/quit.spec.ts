@@ -12,7 +12,7 @@ async function install(page: Page) {
   await restart(page).click();
 }
 
-test("quitting while a statement runs asks: Cancel keeps it running, Quit goes on", async ({ page }) => {
+test("quitting while a statement runs asks: Escape keeps it running, Quit goes on", async ({ page }) => {
   await openApp(page);
   await openConsole(page);
   await typeSql(page, "select pg_sleep(30)");
@@ -21,10 +21,12 @@ test("quitting while a statement runs asks: Cancel keeps it running, Quit goes o
   await install(page);
   const quit = question(page);
   await expect(quit).toContainText("1 statement is still running: quitting stops it.");
+  // A sleep changes no data: nothing to roll back
+  await expect(quit).not.toContainText("change data");
   await expect(quit.getByRole("button")).toHaveText(["Cancel", "Quit"]);
-  // Cancel has the focus: Enter quits nothing
-  await expect(quit.getByRole("button", { name: "Cancel" })).toBeFocused();
-  await page.keyboard.press("Enter");
+  // Stopping a read changes nothing: Quit isn't a danger button and has the focus; Escape keeps the statement running
+  await expect(quit.getByRole("button", { name: "Quit", exact: true })).toBeFocused();
+  await page.keyboard.press("Escape");
   await expect(quit).toHaveCount(0);
   await expect(restart(page)).toBeEnabled();
   // Again, and Quit: the install goes on (the mock's fails, as it can't restart)
@@ -42,7 +44,10 @@ test("a running statement that isn't a plain read says what stopping it does; on
   const quit = question(page);
   await expect(quit).toContainText("1 statement is still running: quitting stops it. It may change data: what it has done so far is rolled back.");
   await expect(quit.getByRole("button")).toHaveText(["Cancel", "Quit"]);
-  await quit.getByRole("button", { name: "Cancel" }).click();
+  // A change: Cancel has the focus, so Enter quits nothing
+  await expect(quit.getByRole("button", { name: "Cancel" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(quit).toHaveCount(0);
 });
 
 test("nothing running: installing asks nothing", async ({ page }) => {
