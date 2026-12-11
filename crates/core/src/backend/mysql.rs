@@ -376,30 +376,28 @@ impl Backend for MySqlPool {
         Ok(n?)
     }
 
-    /// One transaction. prepared: the prepared-statement protocol, which takes exactly one statement (MCP)
+    /// One transaction. prepared: the prepared-statement protocol, which takes exactly one statement (MCP execute). Then, dropped
+    /// before its COMMIT (the client cancelled the call or went away, #263), the statement running is killed on the server and the
+    /// connection closed, so the server rolls back and lets go of the rows at once; a COMMIT once sent runs to its end
+    /// (read_limit::finish)
     async fn execute_batch(&self, statements: &[String], exact_one: bool, prepared: bool, snaps: &[Option<&str>]) -> AppResult<(u64, Snapshots)> {
-        let mut tx = self.begin().await?;
-        let mut affected = 0;
-        let mut shots = Vec::new();
-        for (i, st) in statements.iter().enumerate() {
-            let shot = match snaps.get(i).copied().flatten() {
-                Some(q) => Some(crate::mysql::snapshot_on(&mut tx, q).await),
-                None => None,
-            };
-            // Cancelled · lock wait timeout · deadlock (the server may have rolled back the statements before): nothing is saved (dropping tx rolls back)
-            if let Some(Err(e)) = &shot
-                && crate::audit::stops_change(e)
-            {
-                return Err(crate::audit::stopped(e, false));
-            }
-            let r = if prepared { sqlx::query(st).execute(&mut *tx).await } else { tx.execute(sqlx::raw_sql(st)).await };
-            let n = r.map_err(|e| crate::error::in_statement(e.into(), st))?.rows_affected();
-            crate::session::check_exact_one(st, n, exact_one)?;
-            shots.push(shot.map(|s| (s, n)));
-            affected += n;
+        if !prepared {
+            let mut tx = self.begin().await?;
+            let r = batch_on(&mut tx, statements, exact_one, false, snaps).await?;
+            tx.commit().await?;
+            return Ok(r);
         }
-        tx.commit().await?;
-        Ok((affected, shots))
+        let mut conn = ReadConn::new(self.acquire().await?, crate::db::Pool::My(self.clone()));
+        conn.id = sqlx::query_scalar::<_, u64>("select connection_id()").fetch_one(&mut *conn).await? as i64;
+        conn.execute("START TRANSACTION").await?;
+        // Failed: dropped as well (the server rolls back as the connection closes)
+        let r = batch_on(&mut conn, statements, exact_one, true, snaps).await?;
+        read_limit::finish(async move {
+            conn.execute("COMMIT").await?;
+            conn.keep().await;
+            Ok(r)
+        })
+        .await
     }
 
     // ───── Jobs: migrate.rs · transfer.rs · audit.rs ─────
@@ -469,6 +467,31 @@ impl Backend for MySqlPool {
         let bin = |t: &str| t.contains("blob") || t.contains("binary") || t == "bit" || ["geometry", "point", "linestring", "polygon", "multipoint", "multilinestring", "multipolygon", "geometrycollection"].contains(&t);
         Ok(rows.into_iter().map(|(name, t, pk, generated)| audit::Col { name, pk: pk != 0, generated: generated != 0, binary: bin(&t.to_lowercase()) }).collect())
     }
+}
+
+/// execute_batch's statements in the transaction open on `conn`
+async fn batch_on(conn: &mut sqlx::MySqlConnection, statements: &[String], exact_one: bool, prepared: bool, snaps: &[Option<&str>]) -> AppResult<(u64, Snapshots)> {
+    let mut affected = 0;
+    let mut shots = Vec::new();
+    for (i, st) in statements.iter().enumerate() {
+        let shot = match snaps.get(i).copied().flatten() {
+            Some(q) => Some(crate::mysql::snapshot_on(conn, q).await),
+            None => None,
+        };
+        // Cancelled · lock wait timeout · deadlock (the server may have rolled back the statements before): nothing is saved (the
+        // caller drops the transaction, which rolls back)
+        if let Some(Err(e)) = &shot
+            && crate::audit::stops_change(e)
+        {
+            return Err(crate::audit::stopped(e, false));
+        }
+        let r = if prepared { sqlx::query(st).execute(&mut *conn).await } else { conn.execute(sqlx::raw_sql(st)).await };
+        let n = r.map_err(|e| crate::error::in_statement(e.into(), st))?.rows_affected();
+        crate::session::check_exact_one(st, n, exact_one)?;
+        shots.push(shot.map(|s| (s, n)));
+        affected += n;
+    }
+    Ok((affected, shots))
 }
 
 /// MCP reads and MCP CSV exports: a READ ONLY transaction with a 60-second limit (end_read_only rolls it back). The connection's

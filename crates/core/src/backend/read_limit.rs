@@ -16,7 +16,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(63);
 const STOP_AGAIN: Duration = Duration::from_millis(250);
 const STOP_WITHIN: Duration = Duration::from_secs(2);
 
-/// The cancels under way (stop), for `stopped`
+/// The cancels under way (stop) and the steps `finish` runs, for `stopped`
 static STOPPING: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>> = std::sync::Mutex::new(Vec::new());
 
 /// A pooled connection for one MCP read. Unless the read ended and its transaction was rolled back (`keep`), dropping it closes
@@ -84,7 +84,23 @@ fn stop(pool: Pool, id: i64) {
     all.push(task);
 }
 
-/// Wait until the cancels of the reads dropped so far were sent (each within STOP_WITHIN): before an MCP server exits
+/// Run `step` to its end even if the caller is dropped meanwhile (an MCP execute's COMMIT: cut off half-way, nobody would know
+/// whether it committed). `stopped` waits for it too, so an MCP server that exits lets it end
+pub(crate) async fn finish<T: Send + 'static>(step: impl Future<Output = AppResult<T>> + Send + 'static) -> AppResult<T> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let _ = tx.send(step.await);
+    });
+    {
+        let mut all = STOPPING.lock().unwrap();
+        all.retain(|t| !t.is_finished());
+        all.push(task);
+    }
+    rx.await.unwrap_or_else(|_| Err(AppError::Msg("The commit stopped before it ended".into())))
+}
+
+/// Wait until the cancels of the reads dropped so far were sent (each within STOP_WITHIN), and the steps `finish` runs ended:
+/// before an MCP server exits
 pub async fn stopped() {
     let all = std::mem::take(&mut *STOPPING.lock().unwrap());
     for t in all {
