@@ -167,8 +167,10 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         assert_eq!(running().await, want, "the statements run on the server");
-        // The MCP client cancelled its call: the read's ReadConn is dropped and stops its statement
+        // The MCP client cancelled its call: the read's ReadConn is dropped and stops its statement. The MCP server waits for its
+        // calls to end before cancel_running (qurry-mcp's main); so does the test, else the drop may come after it
         mcp.abort();
+        let _ = mcp.await;
 
         let t = std::time::Instant::now();
         assert_eq!(st.cancel_running().await, 3);
