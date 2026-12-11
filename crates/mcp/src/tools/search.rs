@@ -48,7 +48,7 @@ impl Server {
             out["failed"] = json!(r.failed.iter().map(|(t, why)| json!({ "table": t, "error": why })).collect::<Vec<_>>());
         }
         if !r.skipped.is_empty() {
-            out["skipped_big"] = json!({ "tables": r.skipped.iter().map(|(t, rows)| json!({ "table": t, "rows_estimated": rows })).collect::<Vec<_>>(), "note": format!("Over {FTS_MAX_ROWS} rows (estimated): not searched. Name one in tables to search it (a sequential scan), or use query with a condition an index can use") });
+            out["skipped_big"] = json!({ "tables": r.skipped.iter().map(|(t, rows)| json!({ "table": t, "rows_estimated": rows })).collect::<Vec<_>>(), "note": format!("Over {FTS_MAX_ROWS} rows (estimated), or of unknown size (rows_estimated null: a view, a table never analyzed): not searched. Name one in tables to search it (a sequential scan), or use query with a condition an index can use") });
         }
         if !r.not_searched.is_empty() {
             out["not_searched"] = json!({ "tables": r.not_searched, "note": format!("Not reached: one call searches at most {FTS_MAX_TABLES} tables in {FTS_BUDGET_SECS} s, the smallest first. Call again with these in schemas or tables") });

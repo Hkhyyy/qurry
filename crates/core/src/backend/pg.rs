@@ -419,10 +419,15 @@ impl Backend for PgPool {
     async fn full_text_search(&self, r: &FtsRequest, limits: &crate::meta::FtsLimits) -> AppResult<crate::meta::FtsReport> {
         use crate::meta::{FTS_TX_TABLES, FTS_TX_TIME, FtsTable, fts_plan, fts_time_left};
         use sqlx::Executor;
-        // Target tables · columns and type class (S=string, N=number), with the rows the last ANALYZE counted (a view has none)
+        // Target tables · columns and type class (S=string, N=number), with the rows the last ANALYZE counted: none for a view or a
+        // table never analyzed (-1 since PostgreSQL 14), the sum of its partitions' for a partitioned table (its own is -1, #264)
         let rows: Vec<(String, String, String, String, f64)> = sqlx::query_as(
             "select n.nspname::text, c.relname::text, a.attname::text, t.typcategory::text, \
-                    case when c.relkind in ('r','m') then c.reltuples::float8 else -1 end \
+                    case when c.relkind in ('r','m') then c.reltuples::float8 \
+                         when c.relkind = 'p' then (with recursive part(oid) as (select c.oid union all select i.inhrelid from pg_inherits i join part on i.inhparent = part.oid) \
+                                                    select case when bool_or(p.reltuples < 0) then -1 else coalesce(sum(p.reltuples::float8), 0) end \
+                                                    from part join pg_class p on p.oid = part.oid where p.relkind in ('r','m')) \
+                         else -1 end \
              from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace \
              join pg_type t on t.oid = a.atttypid \
              where c.relkind in ('r','p','v','m') and not c.relispartition and a.attnum > 0 and not a.attisdropped \
