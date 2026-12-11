@@ -20,8 +20,10 @@ pub struct Grid {
     /// Server cursor session (console) — scrolling to the end loads more
     pub more_session: Option<String>,
     pub loading_more: bool,
-    /// Loading more failed, why and how to run it again (App::fetch_more): wrapped on the grid's last lines, no more loads until it runs again
+    /// Loading more failed, why (App::fetch_more): one line on the grid's last row, no more loads until it runs again
     pub more_error: Option<String>,
+    /// The key that runs it again, a hint after `more_error` (App::more_again; empty = no hint)
+    pub more_key: String,
     /// Tells grids apart: a load-more answer only goes to the grid it was asked for (a run replaces the grid)
     pub id: u64,
     /// All rows counted (App::count_rows, the GUI's + on the row count): under way, or the total; a run replaces the grid and with it this
@@ -186,7 +188,7 @@ pub enum RowCount {
 
 impl Grid {
     pub fn new(result: QueryResult) -> Self {
-        let mut g = Grid { result, row: 0, col: 0, row_off: 0, col_off: 0, more_session: None, loading_more: false, more_error: None, count: None, id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), edits: BTreeMap::new(), deleted: BTreeSet::new(), added: 0, widths: vec![], user_widths: ColumnWidths::new(), before_fit: ColumnWidths::new(), frac: vec![], page: 10, body: Rect::default(), col_x: vec![], hbar: Rect::default(), header: Rect::default(), max_off: usize::MAX, sort: None, anchor: None, marked: BTreeSet::new(), shown: None, orig: vec![], cut: BTreeSet::new(), reading: false, unread: None, layout: ColumnLayout::default(), layout_unsaved: false, view: ColumnView { view: vec![], pinned: 0, hidden: 0 } };
+        let mut g = Grid { result, row: 0, col: 0, row_off: 0, col_off: 0, more_session: None, loading_more: false, more_error: None, more_key: String::new(), count: None, id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), edits: BTreeMap::new(), deleted: BTreeSet::new(), added: 0, widths: vec![], user_widths: ColumnWidths::new(), before_fit: ColumnWidths::new(), frac: vec![], page: 10, body: Rect::default(), col_x: vec![], hbar: Rect::default(), header: Rect::default(), max_off: usize::MAX, sort: None, anchor: None, marked: BTreeSet::new(), shown: None, orig: vec![], cut: BTreeSet::new(), reading: false, unread: None, layout: ColumnLayout::default(), layout_unsaved: false, view: ColumnView { view: vec![], pinned: 0, hidden: 0 } };
         g.set_layout(ColumnLayout::default());
         g.cut = g.result.cut.iter().map(|&[r, c]| (r, c)).collect();
         g.compute_widths();
@@ -867,12 +869,14 @@ impl Grid {
         let mut inner = block.inner(area);
         f.render_widget(block, area);
         // Why no more rows came, in the grid so it stays in sight (the status line is overwritten by the next message): one line on
-        // its last row, the rest behind i (Error Details, #240)
+        // its last row, the rest behind i (Error Details, #240), then the key that runs it again (#244)
         if let Some(e) = &self.more_error
             && inner.height > 3
         {
             inner.height -= 1;
-            f.render_widget(ratatui::widgets::Paragraph::new(crate::kit::error_line(e, Some("i"), &[], inner.width)), Rect { y: inner.y + inner.height, height: 1, ..inner });
+            let again = [(self.more_key.as_str(), "run again")];
+            let keys = if self.more_key.is_empty() { &[][..] } else { &again[..] };
+            f.render_widget(ratatui::widgets::Paragraph::new(crate::kit::error_line(e, Some("i"), keys, inner.width)), Rect { y: inner.y + inner.height, height: 1, ..inner });
         }
         if inner.height < 2 || self.visible_cols() == 0 {
             return;

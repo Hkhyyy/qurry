@@ -18,6 +18,19 @@ const REDIS_MCP_MAX_STATEMENTS: usize = 100;
 /// Max size of an MCP CSV export
 const EXPORT_MAX_BYTES: u64 = 512 << 20;
 
+/// An MCP CSV export's file (export_path made it empty) until the export ends: dropped before, it and the partial file the rows
+/// went to are deleted
+struct Unfinished(Option<std::path::PathBuf>);
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(crate::export::partial(&p));
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
 /// Statements run in one transaction (execute_batch): rows changed, and a warning when they committed but their result couldn't be logged
 #[derive(Debug, Serialize)]
 pub struct BatchResult {
@@ -46,20 +59,21 @@ impl AppState {
 
     /// Read-only query result to CSV (MCP). Same rules as run_read_only for checking and running (the full result also runs in a READ ONLY transaction)
     pub async fn export_csv_read_only(&self, id: String, sql: String, path: std::path::PathBuf) -> AppResult<u64> {
+        // On failure, and when the call is dropped half-way (the MCP client cancelled it or went away), the files are deleted
+        let mut unfinished = Unfinished(Some(path.clone()));
         let kind = self.kind_of(&id)?;
         if let Some(why) = crate::guard::read_only_violation(&sql, kind, true) {
             return Err(AppError::Msg(why));
         }
         let pool = checked_pool(self, &id).await?;
-        // Same time limit as run_read_only, plus a file size limit (so it does not fill the disk). On failure, delete the partial file
+        // Same time limit as run_read_only, plus a file size limit (so it does not fill the disk)
         let mut out = crate::transfer::Exporter::csv_file(&path).await?.max_bytes(EXPORT_MAX_BYTES);
         let r = match dispatch!(pool, b => b.export_read_only(&sql, &mut out).await) {
             Ok(()) => out.finish().await.map(|e| e.rows),
             Err(e) => Err(e),
         };
-        if r.is_err() {
-            let _ = std::fs::remove_file(crate::export::partial(&path));
-            let _ = std::fs::remove_file(&path);
+        if r.is_ok() {
+            unfinished.0 = None;
         }
         r
     }
@@ -120,7 +134,8 @@ impl AppState {
             },
             // It ran (and may be committed): a log failure now is a warning, so nobody runs it again
             Ok(mut q) => {
-                let warnings: Vec<String> = ended.into_iter().chain(logged.err().map(|e| e.to_string())).collect();
+                // With what the read said of its values (db::pg_values)
+                let warnings: Vec<String> = q.warning.take().into_iter().chain(ended).chain(logged.err().map(|e| e.to_string())).collect();
                 q.warning = (!warnings.is_empty()).then(|| warnings.join(". "));
                 Ok(q)
             }
@@ -202,6 +217,9 @@ impl AppState {
                 // Whether this (when it ran) or an earlier statement left the session with state a new connection lacks: a startup
                 // script runs before, and the transaction mode is switched, not through here
                 let changed = self.sessions.read().await.get(t).filter(|e| sess.as_ref().is_some_and(|s| std::sync::Arc::ptr_eq(&e.session, s))).and_then(|e| {
+                    // Whether it ran or failed: part of a text run as one statement may have run
+                    e.bound.fetch_or(session::binds_session(sql, cfg.kind), SeqCst);
+                    e.picked.fetch_or(session::picks_any_schema(sql, cfg.kind), SeqCst);
                     let mut c = e.changed.lock().unwrap();
                     if c.is_none() && r.is_ok() {
                         *c = session::session_state(sql, cfg.kind);
@@ -554,6 +572,9 @@ impl AppState {
             (Some(sess), Some(t)) => {
                 let mut s = sess.lock().await;
                 let (r, shots) = s.submit(statements, &snaps).await;
+                if let Some(e) = self.sessions.read().await.get(t) {
+                    e.bound.store(true, SeqCst);
+                }
                 // Its statements closed the result's cursor (its next load-more reads it on a connection of its own, load_more). A
                 // result read after them in the transaction: the server says it wrote (Session::tx_wrote); the earlier ones are marked
                 // (submit_edits, changed_after)
@@ -589,16 +610,19 @@ impl AppState {
         Ok(r)
     }
 
-    /// On connect, immediately read (in the background) the objects and columns of the visible DBs to fill the search cache.
+    /// On connect, immediately read (in the background) the objects and columns of the default DB and the DBs already open to fill the search cache.
     /// That way Search Everywhere finds them next time without connecting. Skip DBs filled within the last 10 minutes
     pub async fn warm_search_cache(&self, conn: String) -> AppResult<()> {
         let cfg = self.store.get(&conn)?.ok_or_else(|| AppError::Msg("Data source not found".into()))?;
         if cfg.kind == store::DbKind::Redis || self.store.is_temporary(&conn) {
             return Ok(());
         }
+        // The default database and the ones opened so far: reading another would log in to a database nobody asked for (#268:
+        // Enter on a source with 4 databases was 13 logins). Theirs is filled when they are opened (object_index, completion_meta)
         let def = crate::sql::default_db(&cfg);
-        let mut dbs = if cfg.options.single_db { vec![] } else { visible_dbs(&cfg, self.list_databases(conn.clone()).await.unwrap_or_default(), &def) };
+        let mut dbs: Vec<String> = self.pools.read().await.keys().filter(|k| belongs(k, &conn)).filter_map(|k| split_target(k).1.map(String::from)).collect();
         dbs.retain(|d| d != &def);
+        dbs.sort();
         dbs.insert(0, def);
         dbs.retain(|d| !d.is_empty());
         dbs.truncate(8);
@@ -625,6 +649,12 @@ impl AppState {
         with_pool(self, &id, |p| async move { crate::meta::full_text_search(&p, req).await }).await
     }
 
+    /// A search held to `limits` (MCP), with what became of each table in its scope
+    pub async fn full_text_search_within(&self, id: String, req: crate::meta::FtsRequest, limits: crate::meta::FtsLimits) -> AppResult<crate::meta::FtsReport> {
+        let (req, limits) = (&req, &limits);
+        with_pool(self, &id, |p| async move { crate::meta::full_text_search_within(&p, req, limits).await }).await
+    }
+
     pub async fn redis_scan(&self, id: String, cursor: String, pattern: String, count: usize, type_filter: Option<String>) -> AppResult<crate::redisdb::ScanPage> {
         crate::redisdb::scan_page(&redis_pool(self, &id).await?, &cursor, &pattern, count, type_filter.as_deref()).await
     }
@@ -642,8 +672,9 @@ impl AppState {
         crate::redisdb::key_names(&redis_pool(self, &id).await?, &prefix, max.min(200)).await
     }
 
-    pub async fn redis_key(&self, id: String, key: String, limit: Option<usize>) -> AppResult<crate::redisdb::KeyDetail> {
-        crate::redisdb::key_detail(&redis_pool(self, &id).await?, &key, limit.unwrap_or(1000)).await
+    /// The Redis browser's read of a key (redisdb::key_detail): `whole` reads a long string all of it, not its preview
+    pub async fn redis_key(&self, id: String, key: String, limit: Option<usize>, whole: bool) -> AppResult<crate::redisdb::KeyDetail> {
+        crate::redisdb::key_detail(&redis_pool(self, &id).await?, &key, limit.unwrap_or(1000), whole).await
     }
 
     /// Terminal: one line as is, like redis-cli
@@ -1000,8 +1031,10 @@ mod tests {
         let r = st.fetch_more("b".into(), None, Some(500)).await.unwrap();
         assert_eq!((r.rows.len(), first(&r), r.truncated), (200, Some(1001), false));
 
-        // A result read in a Manual-mode transaction: not reopened (its transaction ended with the old connection)
+        // A result read in a Manual-mode transaction (BEGIN first: a plain read alone opens none, #267): not reopened (its
+        // transaction ended with the old connection)
         st.set_tx_mode("d".into(), "m".into(), true).await.unwrap();
+        q("begin", "m").await.unwrap();
         assert!(q(full, "m").await.unwrap().truncated);
         st.disconnect("d".into()).await.unwrap();
         // the console's own lost-transaction notice (#110) comes first, once

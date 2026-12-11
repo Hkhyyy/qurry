@@ -9,7 +9,7 @@ use crate::erd::Erd;
 use crate::error::{AppError, AppResult};
 use crate::fake::TableShape;
 use crate::hints::{Hint, HintReq};
-use crate::meta::{CompletionTable, FtsHit, FtsRequest, IndexEntry, SchemaInfo, SchemaObjects, TableDetail, TableStructure};
+use crate::meta::{CompletionTable, FtsRequest, IndexEntry, SchemaInfo, SchemaObjects, TableDetail, TableStructure};
 use crate::migrate::Model;
 use crate::session::Session;
 use crate::store::ConnectionConfig;
@@ -19,8 +19,11 @@ pub mod db;
 pub(crate) mod mysql;
 pub mod mysql_db;
 pub(crate) mod pg;
+pub(crate) mod pg_text;
 pub(crate) mod plugin;
+pub(crate) mod read_limit;
 pub(crate) mod redis;
+pub mod redis_paged;
 pub mod redis_read;
 pub mod redisdb;
 
@@ -69,7 +72,7 @@ pub(crate) trait Backend {
         unsupported("Go to Database Object", self)
     }
 
-    async fn full_text_search(&self, _r: &FtsRequest) -> AppResult<Vec<FtsHit>> {
+    async fn full_text_search(&self, _r: &FtsRequest, _limits: &crate::meta::FtsLimits) -> AppResult<crate::meta::FtsReport> {
         unsupported("Full-text search", self)
     }
 
@@ -263,7 +266,7 @@ mod tests {
             msg(b.object_ddl("s", "t", "table").await),
             msg(b.completion_meta().await),
             msg(b.object_index().await),
-            msg(b.full_text_search(&fts).await),
+            msg(b.full_text_search(&fts, &Default::default()).await),
             msg(b.column_hints(&req).await),
             msg(b.erd(&["s".into()]).await),
             msg(b.table_def("s", "t").await),

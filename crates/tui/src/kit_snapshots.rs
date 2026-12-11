@@ -263,18 +263,18 @@ fn screens(h: &mut Harness, scenes: &mut Vec<Value>) {
     h.app.color = crate::theme::ColorMode::NoColor;
     scenes.push(app_scene(h, "Grid: loading more, NO_COLOR", "NO_COLOR=1: the same bar and words", 120, 26));
     h.app.color = crate::theme::ColorMode::TrueColor;
-    // Loading more failed (#157): the reason wraps on the grid's last lines with the key that runs the result's statement again
-    let why = "Couldn't load more rows (F5 in the grid runs it again): the data source reconnected and the old session had a setting (it ran SET). Run the query again to load more rows. A new connection doesn't have it.";
+    // Loading more failed (#157): the reason is one line on the grid's last row, then the key that runs the result's statement again
+    let why = "Couldn't load more rows: the data source reconnected and the old session had a setting (it ran SET). Run the query again to load more rows. A new connection doesn't have it.";
     if let Some(g) = h.app.grid_mut() {
-        (g.loading_more, g.more_error) = (false, Some(why.into()));
+        (g.loading_more, g.more_error, g.more_key) = (false, Some(why.into()), "F5".into());
     }
     let status = std::mem::replace(&mut h.app.status, why.into());
     h.app.focus = crate::app::Focus::Grid;
-    scenes.push(app_scene(h, "Console: load more failed", "A load of more rows that failed keeps its reason on the grid's last lines, wrapped (here at 80 columns), with how to go on: the run key in the grid runs the result's statement again, not the editor's", 80, 26));
+    scenes.push(app_scene(h, "Console: load more failed", "A load of more rows that failed keeps its reason in one line on the grid's last row (here at 80 columns), then i for its details, and the run key where the reason leaves room: in the grid it runs the result's statement again, not the editor's", 80, 26));
     (h.app.focus, h.app.status) = (crate::app::Focus::Editor, status);
     // An earlier result of a run that can't load more (#239): the statement that ended its cursor says why at once, and the title
     // has no count key (the same reason holds for counting)
-    let why = "Couldn't load more rows (F5 in the grid runs it again): it was read in a transaction that changed data. Run it again on its own to load more rows. Its cursor ended when the next statement ran (COMMIT). Another connection doesn't see that transaction's changes.";
+    let why = "Couldn't load more rows: it was read in a transaction that changed data. Run it again on its own to load more rows. Its cursor ended when the next statement ran (COMMIT). Another connection doesn't see that transaction's changes.";
     if let Some(g) = h.app.grid_mut() {
         (g.result.truncated, g.more_session, g.more_error) = (true, Some("count".into()), Some(why.into()));
     }
@@ -340,7 +340,7 @@ fn screens(h: &mut Harness, scenes: &mut Vec<Value>) {
     }
     (h.app.color, h.app.themes.theme) = (ColorMode::TrueColor, None);
     if let Some(g) = h.app.grid_mut() {
-        (g.result.truncated, g.more_error) = (true, Some("Couldn't load more rows (F5 in the grid runs it again): Session closed".into()));
+        (g.result.truncated, g.more_error, g.more_key) = (true, Some("Couldn't load more rows: Session closed".into()), "F5".into());
     }
     scenes.push(app_scene(h, "Grid scrollbar: with a failed load-more", "The load-more reason sits on the grid's last line, above the bottom edge, which keeps the whole bar and its range", 120, 22));
     h.app.focus = crate::app::Focus::Editor;
@@ -386,6 +386,17 @@ fn screens(h: &mut Harness, scenes: &mut Vec<Value>) {
     h.app.run_action(crate::app::Action::CloseTab);
     scenes.push(app_scene(h, "Pending changes", "Closing a tab, reloading a table, running again or quitting with unsaved grid edits asks first: s submits them, d discards them, n / Esc keeps everything; one question for every tab it concerns. A console that closes with its transaction open can only discard (a Submit would roll back with it)", 120, 22));
     h.key("Esc");
+    // #262: quitting while a statement runs names it in the same question as the unsaved edit
+    let running = |h: &mut Harness, on: bool| {
+        if let Some(crate::app::TabKind::Console(c)) = h.app.tabs.iter_mut().find(|t| t.id == id).map(|t| &mut t.kind) {
+            (c.running, c.run_writes) = (on, on);
+        }
+    };
+    running(h, true);
+    h.app.run_action(crate::app::Action::Quit);
+    scenes.push(app_scene(h, "Quit: statements running", "Quitting while statements run asks first, in the one question that also names unsaved edits and open transactions; quitting then stops them on the server (within 2 s, even when a server doesn't answer). A run that isn't a plain read says what stopping it does. With no edits or transaction it is a y / n question: \"1 statement is still running: quitting stops it. Quit?\"", 120, 22));
+    h.key("Esc");
+    running(h, false);
     // A join (#102): each table's cells by its own key; the outer side where no row matched says why
     {
         use qurry_core::editable::{ColumnEdit, Editable, JoinEdit, JoinTable};
@@ -413,7 +424,7 @@ fn screens(h: &mut Harness, scenes: &mut Vec<Value>) {
     h.key("a");
     scenes.push(app_scene(h, "Console result: read-only", "An edit key on a result Qurry can't tie to table rows: the status line says why (here the key isn't in the result)", 120, 22));
     // A Production console starts in Manual (#106): its change is pending, and the reminder about a transaction left open
-    let reminder = qurry_shared::errors::tx_idle_reminder("[PROD] shop", 5, true, Some((false, 600)));
+    let reminder = qurry_shared::errors::tx_idle_reminder("[PROD] shop", true, 5, true, Some((false, 600)));
     if let Some(crate::app::TabKind::Console(c)) = h.app.tabs.iter_mut().find(|t| t.id == id).map(|t| &mut t.kind) {
         (c.tx_manual, c.in_tx) = (true, true);
         c.results.show(None);
@@ -912,6 +923,7 @@ async fn redis(h: &mut Harness, scenes: &mut Vec<Value>) {
     }
     scenes.push(app_scene(h, "Redis: key names", "A key argument: names from a bounded SCAN, the key typed out first; ↩ runs the line unless ↑↓ moved to another key, ⇥ picks; a key with spaces goes in quoted", 120, 22));
     h.app.popup = None;
+    redis_big(h, id, scenes);
     redis_loads(h, id, scenes);
     h.app.close_tab_now(h.app.active);
     h.app.tree.children.remove("rd");
@@ -922,6 +934,40 @@ async fn redis(h: &mut Harness, scenes: &mut Vec<Value>) {
     h.redis_tab(&["session:9f2c", "session:a771", "user:41", "user:41:cart", "queue:mail", "rank:daily"]);
     h.app.status.clear();
     h.app.focus = crate::app::Focus::Tree;
+}
+
+/// #269: keys too big to read whole: a long string as a read-only preview with its full size, a collection's first elements, m
+/// loads the whole value or more elements
+fn redis_big(h: &mut Harness, id: u64, scenes: &mut Vec<Value>) {
+    use qurry_core::redisdb::KeyDetail;
+    let show = |h: &mut Harness, key: &str, d: KeyDetail| {
+        if let Some(crate::app::TabKind::Redis(r)) = h.app.tabs.iter_mut().find(|t| t.id == id).map(|t| &mut t.kind) {
+            r.value = crate::app::redis_grid(&d);
+            r.text = d.value.as_str().map(String::from);
+            r.detail = Some((key.into(), d));
+            r.focus_value = true;
+        }
+    };
+    let text = "2026-05-16 report line: orders 1,204 · signups 87 · refunds 3\n".repeat(12);
+    show(h, "prod:report:2026-05", KeyDetail { ty: "string".into(), ttl: -1, length: 20 << 20, memory: None, encoding: None, value: text.into(), truncated: true });
+    h.key("e");
+    scenes.push(app_scene(h, "Redis: long string (preview)", "A string over 64 KB is read as its beginning (GETRANGE), never whole: the title says of how much, m loads the whole value. Until then it is read-only: e / Enter say why on the status line (saving a preview would replace the value with its beginning)", 120, 22));
+    let rows: Vec<Value> = (1..=1000).map(|i| json!([format!("user:{i:06}"), ((i * 37) % 500).to_string()])).collect();
+    show(h, "prod:visits", KeyDetail { ty: "hash".into(), ttl: -1, length: 200_000, memory: None, encoding: None, value: rows.into(), truncated: true });
+    h.app.status.clear();
+    scenes.push(app_scene(h, "Redis: big collection (paged)", "A collection is read in pages (HSCAN / SSCAN, LRANGE / ZRANGE windows, XRANGE COUNT), never whole: the title says how many of how many are shown, m reads five times as many", 120, 22));
+    if let Some(crate::app::TabKind::Redis(r)) = h.app.tabs.iter_mut().find(|t| t.id == id).map(|t| &mut t.kind) {
+        (r.detail, r.value, r.text, r.focus_value) = (None, None, None, false);
+    }
+    // Go to DDL of that hash: its first 10,000 fields, 500 per command, the first line saying so
+    let page = |p: usize| format!("HSET prod:visits {}", (1..=500).map(|i| format!("user:{:06} {}", p * 500 + i, ((p * 500 + i) * 37) % 500)).collect::<Vec<_>>().join(" "));
+    let text = format!("# Only the first 10000 of 200000 fields: this recreates a part of the key.\n# Go to DDL reads at most 10000 elements and 4.0 MB of a key.\n# Copy the whole key with DUMP / RESTORE.\n{}", (0..20).map(page).collect::<Vec<_>>().join("\n"));
+    h.app.push_tab("rd", "db0".into(), "prod:visits [DDL]".into(), crate::app::TabKind::Text(crate::app::TextTab { text, kind: "key".into(), ..Default::default() }));
+    scenes.push(app_scene(h, "Redis: key DDL (big key)", "Go to DDL of a key reads it in pages, and of a big one only its first 10,000 elements or 4 MB: the first lines say so and how to copy the whole key. A string over 4 MB isn't read at all (a cut value would be another value)", 120, 22));
+    h.app.close_tab_now(h.app.active);
+    if let Some(i) = h.app.tab_index(id) {
+        h.app.activate(i);
+    }
 }
 
 /// #220: the Redis tab's loads as a table tab's: Loading… in the key list and the value (the status line with the time and the Cancel

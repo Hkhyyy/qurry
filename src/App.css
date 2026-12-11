@@ -680,6 +680,7 @@ button.tb.danger:hover:not(:disabled) { color: var(--danger); }
 .rd-table tr:hover .rd-del { visibility: visible; }
 .rd-del:hover { color: var(--danger); }
 .rd-more { padding: 6px 8px; color: var(--muted); font-size: 12px; }
+.rd-preview { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 4px 10px; border-bottom: 1px solid var(--border); font-size: 12px; }
 .rd-add { display: flex; gap: 6px; padding: 6px 8px; }
 .rd-add input { flex: 1; font-size: 12px; }
 .rd-add-btn { margin: 6px 8px; font-size: 12px; }

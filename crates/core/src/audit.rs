@@ -1777,7 +1777,7 @@ mod tests {
         let log = |n: usize| st.audit_log(None, String::new(), n).into_iter().map(|e| e.sql).collect::<Vec<_>>();
         run("o", format!("create table {s}.u (a int)")).await.unwrap();
         st.set_tx_mode("d".into(), "o".into(), true).await.unwrap();
-        // A locking read: on Production a plain one ends its transaction (and metadata lock) with it (Session::set_reads_outside_tx)
+        // A locking read: on Production a plain one ends its transaction (and metadata lock) with it (PgSession::reading_first)
         run("o", format!("select * from {s}.u lock in share mode")).await.unwrap();
         assert!(st.tx_state("o".into()).await);
         st.set_tx_mode("d".into(), "m".into(), true).await.unwrap();
@@ -1904,7 +1904,7 @@ mod tests {
 
     /// MySQL Manual: after a locking SELECT (or a failed change) the console counts a transaction as open without knowing the server
     /// has one. A failing SET or DDL after it doesn't claim that changes were committed: there were none. (A plain SELECT on
-    /// Production ends the transaction autocommit=0 opened for it: Session::set_reads_outside_tx)
+    /// Production ends the transaction autocommit=0 opened for it: PgSession::reading_first)
     #[tokio::test]
     #[ignore]
     async fn mysql_guessed_transaction_claims_no_commit() {
@@ -1964,7 +1964,7 @@ mod tests {
         assert!(!st.tx_state("m".into()).await);
         let r = run("m", format!("select v from {s}.t where id = 1")).await.unwrap();
         assert_eq!(serde_json::to_string(&r.rows).unwrap(), "[[99]]");
-        // Production: the read's transaction ended with it (Session::set_reads_outside_tx)
+        // Production: the read's transaction ended with it (PgSession::reading_first)
         assert!(!st.tx_state("m".into()).await);
         st.rollback_tx("m".into()).await.unwrap();
         st.rollback_tx("o".into()).await.unwrap();

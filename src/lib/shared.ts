@@ -284,6 +284,8 @@ const api = {
   sequenceBehind: (kind: DbKind, error: string, schema: string, table: string, filled: string[]): { text: string; sql: string } | undefined => wasm.sequenceBehind(kind, error, schema, table, filled),
   /** What a Production console that starts in Manual mode says the first time (qurry_shared::errors::PRODUCTION_MANUAL) */
   productionManual: (): string => wasm.productionManual(),
+  /** What the first Manual console of a data source that isn't Production says (qurry_shared::errors::MANUAL_READS) */
+  manualReads: (): string => wasm.manualReads(),
   /** The result grid's line when loading more rows failed (qurry_shared::errors::more_rows_failed, the TUI's words) */
   moreRowsFailed: (msg: string): string => wasm.moreRowsFailed(msg),
   /** Where a failed statement's error points in `sql` (the text sent), or undefined when it doesn't say (qurry_shared::errors::error_position) */
@@ -315,6 +317,7 @@ const api = {
   /** Databases the server keeps for itself (qurry_shared::kind::system_databases) */
   systemDatabases: (kind: DbKind): string[] => wasm.systemDatabases(kind),
   isRead: (sql: string, kind: DbKind): boolean => wasm.isRead(sql, kind),
+  changesData: (sql: string, kind: DbKind): boolean => wasm.changesData(sql, kind),
   isDdl: (sql: string, kind: DbKind): boolean => wasm.isDdl(sql, kind),
   unsafeStatement: (sql: string, kind: DbKind): string | undefined => wasm.unsafeStatement(sql, kind),
   askedStatements: (stmts: string[], kind: DbKind, explain: boolean): string[] => wasm.askedStatements(stmts, kind, explain),

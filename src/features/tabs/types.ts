@@ -56,6 +56,8 @@ interface Tab {
   txIdle?: string;
   /** Console: the run in progress, each statement's place followed through edits (lib/resultTabs) */
   pending?: RunStmt[];
+  /** Console: the run in progress has a statement that isn't a plain read (the quit question says what stopping it does, #262) */
+  runWrites?: boolean;
   /** Console: the last value of each user parameter (:name), offered again on the next run; not saved with the workspace */
   params?: Record<string, string>;
   /** Pin Tab */

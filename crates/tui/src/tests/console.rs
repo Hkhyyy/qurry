@@ -741,6 +741,36 @@ async fn production_console_starts_in_manual_and_says_so_once() {
     assert_eq!(h.app.status, "open for 5 min");
 }
 
+/// The first console of a data source that isn't Production to be in Manual says once that a plain SELECT doesn't open the
+/// transaction (#267): one that starts in Manual (the source's Transaction control), and one switched to it
+#[tokio::test]
+async fn a_manual_console_says_once_that_reads_open_no_transaction() {
+    let mut h = Harness::new().await;
+    let src = |id: &str, manual: bool| -> qurry_core::store::ConnectionConfig {
+        let mut c: qurry_core::store::ConnectionConfig = serde_json::from_value(serde_json::json!({
+            "id": id, "name": id, "kind": "postgres", "host": "127.0.0.1", "port": 1, "user": "u", "database": "d"
+        }))
+        .unwrap();
+        c.options.tx_manual = manual;
+        c
+    };
+    h.app.state.store.save(&src("m", true)).unwrap();
+    h.app.state.store.save(&src("a", false)).unwrap();
+    h.app.reload_conns();
+    h.settle().await;
+    let note = qurry_shared::errors::MANUAL_READS;
+    let told = |h: &Harness| console(h).output.iter().filter(|(_, l)| l == note).count();
+    h.app.open_console("m", None, None);
+    assert!(console(&h).tx_manual);
+    assert_eq!((told(&h), h.app.status.as_str()), (1, note));
+    h.app.open_console("m", None, None);
+    assert_eq!(told(&h), 0, "once per data source");
+    // A console in Auto says nothing until it is switched to Manual
+    h.app.open_console("a", None, None);
+    assert_eq!((console(&h).tx_manual, told(&h)), (false, 0));
+    assert!(h.app.tell_manual_reads("a") && !h.app.tell_manual_reads("a"), "the switch tells once");
+}
+
 /// Edit keys on a console result that can't be edited say why in the status line: the backend's reason, the generic text when it
 /// didn't check. In Manual mode it can be edited (Submit runs in the transaction)
 #[tokio::test]
@@ -1198,10 +1228,12 @@ async fn run_key_in_the_grid_after_a_failed_load_runs_the_results_statement() {
     fail_a_load(&mut h);
     h.settle().await;
     let why = console(&h).results.grid().and_then(|g| g.more_error.clone()).expect("the load failed");
-    assert_eq!(why, "Couldn't load more rows (F5 in the grid runs it again): Session closed");
-    // In a narrow grid the reason is one line on the grid's last row, cut with … (#240)
-    let s = h.screen(60, 30);
-    assert!(s.lines().any(|l| l.contains("✗ Couldn't load more rows") && l.contains("…")), "{s}");
+    assert_eq!(why, "Couldn't load more rows: Session closed");
+    // The run key is a hint after the reason (#244); in a grid too narrow for both, the hint gives way and the reason stays
+    let s = h.screen(120, 30);
+    assert!(s.contains("✗ Couldn't load more rows: Session closed  F5 run again"), "{s}");
+    let s = h.screen(80, 30);
+    assert!(s.contains("✗ Couldn't load more rows: Session closed") && !s.contains("run again"), "{s}");
     h.app.focus = crate::app::Focus::Grid;
     SEEN.lock().unwrap().clear();
     h.key("F5");
@@ -1225,8 +1257,8 @@ async fn run_key_in_the_grid_after_a_failed_load_runs_the_results_statement() {
     h.settle().await;
     fail_a_load(&mut h);
     h.settle().await;
-    let why = console(&h).results.grid().and_then(|g| g.more_error.clone()).unwrap_or_default();
-    assert!(why.starts_with("Couldn't load more rows (F9 in the grid runs it again)"), "{why}");
+    let s = h.screen(120, 30);
+    assert!(s.contains("✗ Couldn't load more rows: Session closed  F9 run again"), "{s}");
     h.app.focus = crate::app::Focus::Grid;
     SEEN.lock().unwrap().clear();
     h.key("F9");

@@ -97,6 +97,17 @@ impl AppState {
         .cloned()
     }
 
+    /// Whether the tab's session `s` can go and its result still load more: it has none, or reopening it on a new session isn't
+    /// refused (release_idle; load_more then reopens it as after a reconnect)
+    pub(super) async fn reopens(&self, tab: &str, s: &mut Session) -> bool {
+        if s.more(false).await.is_none() {
+            return true;
+        }
+        let kept = self.more.lock().unwrap().get(tab).and_then(|v| v.iter().rev().find(|k| k.ended.is_none()).cloned());
+        let manual = self.tab_manual.lock().unwrap().get(tab).copied().unwrap_or(false);
+        kept.is_some_and(|k| self.check_read_only(&k.conn_id, &k.more.sql).is_ok() && self.source(&k.conn_id).is_ok_and(|now| reopen_refused(&k, &now, manual).is_none()))
+    }
+
     /// The tab's results after `sql` ran in its session (run_with_undo): it closed the cursor of the result before it, which is then
     /// read again on a connection of its own (load_ended) or says now why it can't be (Paging::ended); `new`, its own result with more
     /// rows, is kept by its run (Paging::result_id). One cut at `limit` rows that can't load more says why (Paging::no_more)

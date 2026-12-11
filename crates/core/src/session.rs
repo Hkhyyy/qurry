@@ -40,8 +40,6 @@ pub struct PgSession {
     pub in_tx: bool,
     /// A change ran in the open transaction (audit::is_change, as MySession::changed)
     changed: bool,
-    /// Production (Session::set_reads_outside_tx): in Manual mode a plain read before the transaction is open runs as in Auto
-    reads_outside_tx: bool,
     /// Last time the cursor was used (closed when unused for long). By the wall clock: an Instant stops while the Mac sleeps
     cursor_used: std::time::SystemTime,
     /// Whether the cursor was closed for being unused (reopened on load more)
@@ -65,7 +63,23 @@ pub struct PgSession {
     /// A connection of its own reading an earlier result again (Session::reread `own`): the search_path to set back before it goes
     /// back to the pool
     restore_path: Option<String>,
+    /// The cursor was declared as the statement is, with nothing known of its columns (whole values: no describe): its first rows
+    /// say whether one needs the server's text (fetch_chunk)
+    probing: bool,
+    /// The statement the cursor is of has such a column: declared through the wrap, whatever the cut (rewrap). With its text,
+    /// so the next run of it is declared so at once
+    text_wrap: Option<String>,
+    /// The settings set in the session when it opened (SESSION_SETTINGS: the startup script's, the Time zone option's), which
+    /// holds_state compares with. None: the server couldn't say (a PostgreSQL-compatible one without pg_settings)
+    settings: Option<String>,
 }
+
+/// The session's settings with source `session` (SET, set_config(…, false)), but the schema (picked again: app::release_idle)
+const SESSION_SETTINGS: &str = "coalesce((select string_agg(name || '=' || setting, E'\\n' order by name) from pg_catalog.pg_settings where source = 'session' and name <> 'search_path'), '')";
+
+/// A custom setting (`app.tenant`) isn't in pg_settings: the names a function of the database sets (`set_config('app.tenant', …)`,
+/// `SET app.tenant …`) are read from their bodies, and one with a value in the session counts (PgSession::holds_state)
+const CUSTOM_SET: &str = r"(?:set_config\s*\(\s*'|\mset\s+(?:session\s+)?)([a-z_][a-z0-9_$]*\.[a-z0-9_$.]+)";
 
 /// How a cursor wrapped by cut_projection reads a column
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -80,29 +94,37 @@ pub(crate) enum CutAs {
     Bytes,
 }
 
-/// The cursor's statement that reads long values cut (#183): `SELECT <proj> FROM (<query>) AS qurry_page(c1, c2, …)`, each column
-/// named as in the query again. The positional names take duplicate and empty ones. columns = the query's (described). None when
-/// cut is 0 or no column needs it
+/// The statement that reads long values cut (#183) and has the server write as text the values db::pg_value has no decoder for
+/// (#242): `SELECT <proj> FROM (<query>) AS qurry_page(c1, c2, …)`, each column named as in the query again. The positional
+/// names take duplicate and empty ones. columns = the query's (described). cut 0: whole values, only the server's text. None
+/// when no column needs either
 pub(crate) fn cut_projection(query: &str, columns: &[ColumnInfo], cut: usize) -> Option<(String, Vec<CutAs>)> {
-    if cut == 0 {
-        return None;
-    }
     let k = cut + 1;
+    let mut wrapped = false;
     let (exprs, how): (Vec<String>, Vec<CutAs>) = columns
         .iter()
         .enumerate()
         .map(|(i, c)| {
             let n = format!("c{}", i + 1);
             let (e, how) = match c.type_name.to_uppercase().as_str() {
-                "TEXT" | "VARCHAR" | "NAME" | "CITEXT" | "XML" => (format!("pg_catalog.left({n}::text, {k})"), CutAs::Text),
-                // char(n), which sqlx names CHAR (the one-byte "char" is "CHAR" in quotes, read as it is): its cast to text drops the
+                // What db::pg_value decodes itself, and shows in its own form (numbers, dates, their arrays); every type when nothing is cut
+                _ if cut == 0 && crate::db::decodes(&c.type_name) => (n, CutAs::Whole),
+                "TEXT" | "VARCHAR" | "NAME" | "XML" => (format!("pg_catalog.left({n}::text, {k})"), CutAs::Text),
+                // An extension's type, known by its name alone: through its output function, never a cast (a cast to text of a
+                // type someone else named citext is their function)
+                "CITEXT" => (format!("CASE WHEN {n} IS DISTINCT FROM NULL THEN pg_catalog.left(pg_catalog.format('%s', {n}), {k}) END"), CutAs::Text),
+                // char(n), which sqlx names CHAR (the one-byte "char" is "CHAR" in quotes, read as any other type below): its cast to text drops the
                 // padding db::pg_value shows, its output function keeps it
                 "CHAR" | "BPCHAR" => (format!("pg_catalog.left(pg_catalog.textin(pg_catalog.bpcharout({n})), {k})"), CutAs::Text),
                 "JSON" | "JSONB" => (format!("pg_catalog.left({n}::text, {k})"), CutAs::Json),
                 "BYTEA" => (format!("pg_catalog.substring({n}, 1, 65)"), CutAs::Bytes),
-                // Arrays too: db::pg_value doesn't show them as PostgreSQL's text form, which the cut would read
-                _ => (n, CutAs::Whole),
+                _ if crate::db::decodes(&c.type_name) => (n, CutAs::Whole),
+                // Any other type (arrays, interval, ranges, composites, …) as the server prints it: format's %s is the type's
+                // output function (a cast to text is not, for inet), and says '' for NULL
+                _ if cut == 0 => (format!("CASE WHEN {n} IS DISTINCT FROM NULL THEN pg_catalog.format('%s', {n}) END"), CutAs::Whole),
+                _ => (format!("CASE WHEN {n} IS DISTINCT FROM NULL THEN pg_catalog.left(pg_catalog.format('%s', {n}), {k}) END"), CutAs::Text),
             };
+            wrapped |= e != format!("c{}", i + 1);
             let named = match c.name.is_empty() {
                 true => e,
                 false => format!("{e} AS {}", crate::sql::quote_ident(crate::store::DbKind::Postgres, &c.name)),
@@ -110,7 +132,7 @@ pub(crate) fn cut_projection(query: &str, columns: &[ColumnInfo], cut: usize) ->
             (named, how)
         })
         .unzip();
-    if how.iter().all(|h| *h == CutAs::Whole) {
+    if !wrapped {
         return None;
     }
     let names = (1..=columns.len()).map(|i| format!("c{i}")).collect::<Vec<_>>().join(", ");
@@ -288,6 +310,25 @@ pub(crate) fn changes_session(sql: &str, kind: crate::store::DbKind) -> bool {
     })
 }
 
+/// Whether the text may leave the session with something a new connection lacks or can't be given again, so a console that ran
+/// it keeps its connection (app::release_idle, #268): anything but a read, transaction control or a schema pick. Wider than
+/// session_state: a row change too (currval, LAST_INSERT_ID(), ROW_COUNT() are the connection's), and a setting that only tunes
+/// (a statement_timeout the user set must not go away)
+pub(crate) fn binds_session(sql: &str, kind: crate::store::DbKind) -> bool {
+    crate::sql::split_statements(sql, kind).into_iter().any(|(a, b)| {
+        let one = &sql[a..b];
+        let s = strip_comments_lead(one);
+        let first = s.split(|c: char| !c.is_alphanumeric() && c != '_').find(|w| !w.is_empty()).unwrap_or("");
+        let tx = ["begin", "start", "commit", "rollback", "end", "abort", "savepoint", "release"].contains(&first);
+        !first.is_empty() && !tx && !picks_schema(one) && (sets_session(one, kind) || !crate::guard::is_read(one, kind))
+    })
+}
+
+/// Whether a statement of the text picks the schema (picks_schema): the tab's next session after app::release_idle gets it again
+pub(crate) fn picks_any_schema(sql: &str, kind: crate::store::DbKind) -> bool {
+    crate::sql::split_statements(sql, kind).into_iter().any(|(a, b)| picks_schema(&sql[a..b]))
+}
+
 /// One statement that only picks the schema (SET / RESET search_path, USE): Session::reopen sets it again, and Manual mode runs it
 /// outside the transaction (PgSession::run_inner), so a Roll back doesn't undo it
 fn picks_schema(sql: &str) -> bool {
@@ -297,8 +338,8 @@ fn picks_schema(sql: &str) -> bool {
     (first == "use" && words.next().is_none()) || (["set", "reset"].contains(&first) && second == "search_path")
 }
 
-/// A read that takes no row locks (guard::is_read: no side-effect call either), and no transaction statement or SET: on Production
-/// it doesn't open Manual mode's transaction (Session::set_reads_outside_tx)
+/// A read that takes no row locks (guard::is_read: no side-effect call either), and no transaction statement or SET: it doesn't
+/// open Manual mode's transaction (PgSession::reading_first)
 pub(crate) fn plain_read(sql: &str, kind: crate::store::DbKind) -> bool {
     let s = strip_comments_lead(sql);
     let word = s.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
@@ -306,7 +347,13 @@ pub(crate) fn plain_read(sql: &str, kind: crate::store::DbKind) -> bool {
     !tx && crate::guard::is_read(sql, kind) && !crate::guard::locks_rows(sql, kind)
 }
 
-/// A read run outside the console's transaction (Session::set_reads_outside_tx) runs in a read-only one, so a function in it that
+/// A read that runs before Manual mode's transaction opens, in one of its own (PgSession::reading_first): a plain read, but not a
+/// SELECT that only calls functions (guard::calls_only), which may leave something for the transaction
+pub(crate) fn reads_first(sql: &str, kind: crate::store::DbKind) -> bool {
+    plain_read(sql, kind) && !crate::guard::calls_only(sql, kind)
+}
+
+/// A read run outside the console's transaction (PgSession::reading_first) runs in a read-only one, so a function in it that
 /// writes can't commit by itself: the server refuses it (PostgreSQL 25006, MySQL 1792), and the error says how to run it
 pub(crate) fn read_first_refused(e: AppError) -> AppError {
     read_only_refused(e, qurry_shared::errors::READ_FIRST_WROTE)
@@ -342,8 +389,30 @@ fn strip_trailing_semicolon(sql: &str) -> &str {
 impl PgSession {
     pub async fn open(pool: &PgPool) -> AppResult<Self> {
         let mut conn = pool.acquire().await?;
-        let pid: i32 = sqlx::query_scalar("select pg_backend_pid()").fetch_one(&mut *conn).await?;
-        Ok(Self { conn, pid, cursor_open: false, cursor_sql: String::new(), columns: Vec::new(), origins: Vec::new(), manual: false, in_tx: false, changed: false, reads_outside_tx: false, cursor_used: std::time::SystemTime::now(), idle_closed: false, fetched: 0, zone: None, zone_set: false, abandoned: false, cut: 0, cut_cols: Vec::new(), cut_at: 0, reread: false, restore_path: None })
+        // The settings in the same round trip; a server that can't answer them still opens the session
+        let (pid, settings) = match sqlx::query(&format!("select pg_backend_pid(), {SESSION_SETTINGS}")).persistent(false).fetch_one(&mut *conn).await {
+            Ok(r) => (r.try_get::<i32, _>(0)?, r.try_get::<String, _>(1).ok()),
+            Err(sqlx::Error::Database(_)) => (sqlx::query_scalar("select pg_backend_pid()").fetch_one(&mut *conn).await?, None),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Self { conn, pid, cursor_open: false, cursor_sql: String::new(), columns: Vec::new(), origins: Vec::new(), manual: false, in_tx: false, changed: false, cursor_used: std::time::SystemTime::now(), idle_closed: false, fetched: 0, zone: None, zone_set: false, abandoned: false, cut: 0, cut_cols: Vec::new(), cut_at: 0, reread: false, restore_path: None, probing: false, text_wrap: None, settings })
+    }
+
+    /// Session::holds_state, in one round trip: a setting changed since it opened (a custom one set: CUSTOM_SET), an advisory
+    /// lock, a temporary table, LISTEN, a cursor or an SQL-level prepared statement
+    async fn holds_state(&mut self) -> bool {
+        let Some(settings) = &self.settings else { return true };
+        let sql = format!(
+            "select {SESSION_SETTINGS} <> $1 \
+             or exists (select from pg_catalog.pg_locks where pid = pg_catalog.pg_backend_pid() and locktype = 'advisory') \
+             or exists (select from pg_catalog.pg_class where relnamespace = pg_catalog.pg_my_temp_schema()) \
+             or exists (select from pg_catalog.pg_listening_channels()) \
+             or exists (select from pg_catalog.pg_cursors where name <> '') \
+             or exists (select from pg_catalog.pg_prepared_statements where from_sql) \
+             or exists (select from (select distinct m[1] as n from pg_catalog.pg_proc p, pg_catalog.regexp_matches(p.prosrc, $2, 'gi') m where p.oid >= 16384) c \
+                        where coalesce(pg_catalog.current_setting(c.n, true), '') <> '')"
+        );
+        sqlx::query_scalar(&sql).bind(settings).bind(CUSTOM_SET).persistent(false).fetch_one(&mut *self.conn).await.unwrap_or(true)
     }
 
     /// keep-alive: so idle session connections are not dropped
@@ -352,8 +421,8 @@ impl PgSession {
     }
 
     /// Whether a user-opened transaction exists (Manual mode once a statement opened it, or BEGIN run directly in Auto). The cursor
-    /// then only uses savepoints and never ends the user's transaction with COMMIT/ROLLBACK. A read that runs before it (Production,
-    /// reads_outside_tx) has a cursor transaction of its own, as in Auto
+    /// then only uses savepoints and never ends the user's transaction with COMMIT/ROLLBACK. A read that runs before it
+    /// (reading_first) has a cursor transaction of its own, as in Auto
     fn user_tx(&self) -> bool {
         self.in_tx
     }
@@ -367,7 +436,8 @@ impl PgSession {
         }
     }
 
-    /// In Auto mode, close cursors unused for long and end the transaction (Manual is left alone since it is the user's transaction).
+    /// Close a cursor unused for long and end its transaction: in Auto mode, and that of a read run before Manual mode's
+    /// transaction opened (reading_first). A cursor in the user's transaction is left alone.
     /// Within 5s, like the keep-alive ping: through a tunnel that stopped forwarding it would wait forever, holding the session
     /// and housekeeping (keep-alive and auto-disconnect of every source). → whether it closed one; None when the close didn't
     /// answer in time (the session is then given up: app::housekeeping)
@@ -488,8 +558,8 @@ impl PgSession {
         if !self.in_tx {
             self.changed = false;
         }
-        // Production: a plain read doesn't open the Manual transaction (Session::set_reads_outside_tx)
-        let read_first = self.reading_first() && plain_read(sql, crate::store::DbKind::Postgres);
+        // A plain read doesn't open the Manual transaction (reading_first)
+        let read_first = self.reading_first() && reads_first(sql, crate::store::DbKind::Postgres);
         // Before (its own rows, e.g. `select set_config('TimeZone', …), now()`, read it anew) and after (a SET has no rows)
         let (sets, ends) = zone_change(sql);
         if sets || (ends && self.zone_set) {
@@ -510,10 +580,13 @@ impl PgSession {
         if read_first { r.map_err(read_first_refused) } else { r }
     }
 
-    /// Manual mode on Production with no transaction open yet: a plain read runs in a read-only transaction of its own
-    /// (Session::set_reads_outside_tx)
+    /// Manual mode with no transaction open yet (#106 on Production, #267 everywhere): a plain read (plain_read) runs as in Auto,
+    /// in a read-only transaction of its own that ends with it (its cursor's after CURSOR_IDLE), and the transaction opens at the
+    /// first other statement. So a forgotten SELECT holds no snapshot (VACUUM) or table locks (an ALTER TABLE would wait behind
+    /// them, and every query behind it) until someone commits, and nothing shows as pending; a change still stays pending until
+    /// Commit / Roll back. A BEGIN typed first opens the transaction as before, for reads that must see one snapshot
     fn reading_first(&self) -> bool {
-        self.manual && !self.in_tx && self.reads_outside_tx
+        self.manual && !self.in_tx
     }
 
     async fn run_inner(&mut self, sql: &str, limit: usize, read_first: bool) -> AppResult<QueryResult> {
@@ -532,6 +605,7 @@ impl PgSession {
         }
         if is_select_like(sql) {
             self.columns.clear();
+            self.text_wrap = self.text_wrap.take().filter(|t| t == sql);
             match self.declare(strip_trailing_semicolon(sql)).await {
                 Ok(_) => {
                     self.cursor_sql = sql.to_string();
@@ -564,13 +638,35 @@ impl PgSession {
 
     /// Short transaction for the cursor. Inside a user transaction (Manual, or BEGIN run directly in Auto), protected by a savepoint;
     /// a read before Manual mode's transaction opens (reading_first) can't write. With a cut (Session::set_cut) long values are read
-    /// cut (declare_cut). An error leaves the cursor's transaction or savepoint open, for the caller to roll back
+    /// cut and the values db::pg_value has no decoder for as the server's text (declare_cut); so is a statement known to have
+    /// such values (text_wrap). Else it is declared as it is, in one round trip, and its first rows tell (probing). An error
+    /// leaves the cursor's transaction or savepoint open, for the caller to roll back
     async fn declare(&mut self, query: &str) -> AppResult<()> {
         self.cut_cols.clear();
-        if self.cut > 0 {
+        self.probing = false;
+        if self.cut > 0 || self.text_wrap.is_some() {
             return self.declare_cut(query).await;
         }
-        Ok(self.declare_as(query, false).await?)
+        self.declare_as(query, false).await?;
+        self.probing = true;
+        Ok(())
+    }
+
+    /// The cursor, declared as the statement is, read a column that needs the server's text: what it opened is rolled back (with
+    /// whatever the first rows' functions did) and the statement declared again through the wrap, to be read from where the
+    /// cursor began (its start, or after the rows read before a reopen).
+    /// The price of no describe before every whole-value read: this statement's first rows are read twice, this once. Only a
+    /// plain read (fetch_chunk)
+    async fn rewrap(&mut self) -> AppResult<()> {
+        let query = if self.fetched == 0 { strip_trailing_semicolon(&self.cursor_sql).to_string() } else { self.after_fetched() };
+        self.rollback().await;
+        self.text_wrap = Some(self.cursor_sql.clone());
+        self.columns.clear();
+        if let Err(e) = self.declare(&query).await {
+            self.rollback().await;
+            return Err(self.refused(e));
+        }
+        Ok(())
     }
 
     /// The statement that opens the cursor's transaction, or its savepoint in the user's
@@ -588,7 +684,7 @@ impl PgSession {
     /// cut_projection; one that can't be described or wrapped (several statements, a data-modifying WITH, …) is declared as it is.
     /// In the user's transaction under the savepoint first: a statement that fails to parse would abort it.
     /// Round trips before the first FETCH: the describe, sqlx's Close of it, the DECLARE (and the SAVEPOINT first in the user's
-    /// transaction), against one DECLARE without the cut
+    /// transaction)
     async fn declare_cut(&mut self, query: &str) -> AppResult<()> {
         let opened = self.user_tx();
         if opened {
@@ -627,17 +723,9 @@ impl PgSession {
         }
     }
 
-    /// The statement's columns as the server describes it now. sqlx's prepare keeps a named statement in the connection's cache and
-    /// answers a text it holds from there: the cache is emptied before (a text described on a 0-row result before an ALTER TABLE
-    /// would come back with its old columns) and after (so it holds nothing between runs, and the clear before costs no round
-    /// trip). sqlx has no public way to close one statement: the clear drops every statement cached on this session's connection
+    /// The statement's columns as the server describes it now (pg_text::describe_fresh)
     async fn describe_fresh<'q>(&mut self, query: &'q str) -> AppResult<sqlx::postgres::PgStatement<'q>> {
-        sqlx::Connection::clear_cached_statements(&mut *self.conn).await?;
-        let st = (&mut *self.conn).prepare(query).await;
-        let cleared = sqlx::Connection::clear_cached_statements(&mut *self.conn).await;
-        let st = st?;
-        cleared?;
-        Ok(st)
+        Ok(crate::backend::pg_text::describe_fresh(&mut self.conn, query).await?)
     }
 
     /// DECLARE the cursor, in its transaction (cursor_tx) unless that is open already
@@ -658,7 +746,8 @@ impl PgSession {
         if self.zone.is_none() && zone_change(sql) == (false, false) {
             self.zone = crate::db::pg_zone(&mut self.conn).await;
         }
-        run_direct_on(&mut self.conn, sql, limit, start, &mut self.zone).await
+        let tx = self.in_tx;
+        run_direct_on(&mut self.conn, sql, limit, start, &mut self.zone, tx).await
     }
 
     /// A change with its undo snapshot right before it, in one transaction (Session::run_with_snapshot)
@@ -759,9 +848,10 @@ impl PgSession {
         // Chunks until `limit` rows are in or their values reach db::PAGE_BYTES (#194): a page stopped early has more to load.
         // One FETCH when the described columns bound the row size and the whole page fits at that size
         let mut budget = crate::db::PageBudget::new(crate::db::row_bound(&self.columns, &self.cut_cols, self.cut_at, fixed_bytes));
-        let (mut data, mut done) = (Vec::new(), false);
+        let (mut data, mut done, mut warning) = (Vec::new(), false, None);
         while let Some(n) = budget.next(limit - data.len()) {
-            let chunk = self.fetch_chunk(n).await?;
+            let (chunk, note) = self.fetch_chunk(n).await?;
+            warning = warning.or(note);
             budget.add(&chunk);
             done = chunk.len() < n;
             data.extend(chunk);
@@ -773,18 +863,23 @@ impl PgSession {
         if done {
             self.close_cursor().await;
         }
-        Ok(QueryResult { cut, ..query_result(self.columns.clone(), data, 0, !done, start, true) })
+        Ok(QueryResult { cut, warning, ..query_result(self.columns.clone(), data, 0, !done, start, true) })
     }
 
-    /// The next `n` rows of the open cursor, decoded (the columns read from the first ones, or described when there are none)
-    async fn fetch_chunk(&mut self, n: usize) -> AppResult<Vec<Vec<Value>>> {
-        let rows: Vec<PgRow> = match sqlx::query(&format!("FETCH {n} FROM {CURSOR}")).persistent(false).fetch_all(&mut *self.conn).await {
-            Ok(r) => r,
-            Err(e) => {
-                self.rollback().await;
-                return Err(self.refused(e.into()));
-            }
-        };
+    /// The next `n` rows of the open cursor, decoded (the columns read from the first ones, or described when there are none),
+    /// and what db::pg_values says of them
+    async fn fetch_chunk(&mut self, n: usize) -> AppResult<(Vec<Vec<Value>>, Option<String>)> {
+        let mut rows = self.fetch_rows(n).await?;
+        // The first rows of a statement declared as it is: a column with no decoder here has the statement declared again. Only a
+        // plain read: what another did outside the transaction (nextval, dblink_exec, a session lock) would happen twice, so its
+        // values are asked of the server as a RETURNING's are (pg_values)
+        if std::mem::take(&mut self.probing)
+            && plain_read(&self.cursor_sql, crate::store::DbKind::Postgres)
+            && rows.first().is_some_and(|r| cut_projection("", &pg_columns(r), 0).is_some())
+        {
+            self.rewrap().await?;
+            rows = self.fetch_rows(n).await?;
+        }
         if self.columns.is_empty() {
             (self.columns, self.origins) = match rows.first() {
                 Some(r) => (pg_columns(r), pg_origins(r.columns())),
@@ -798,17 +893,43 @@ impl PgSession {
             };
         }
         self.fetched += rows.len();
-        Ok(pg_values(&mut self.conn, &self.columns, &rows, &mut self.zone).await)
+        // The cursor's transaction, or the user's, is open
+        Ok(pg_values(&mut self.conn, &self.columns, &rows, &mut self.zone, true).await)
+    }
+
+    /// The next `n` rows of the open cursor
+    async fn fetch_rows(&mut self, n: usize) -> AppResult<Vec<PgRow>> {
+        match sqlx::query(&format!("FETCH {n} FROM {CURSOR}")).persistent(false).fetch_all(&mut *self.conn).await {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                self.rollback().await;
+                Err(self.refused(e.into()))
+            }
+        }
     }
 
     /// A read of whole values (AppState::fetch_values): under a savepoint while a transaction is open in the session (the user's, or
-    /// the cursor's own), so a read that fails never aborts it nor closes the open cursor
+    /// the cursor's own), so a read that fails never aborts it nor closes the open cursor. Once more when the connection's
+    /// statement cache was out of date (pg_text::stale)
     async fn read_values(&mut self, sql: &str) -> AppResult<QueryResult> {
+        let r = self.read_values_once(sql).await;
+        if r.as_ref().is_err_and(crate::backend::pg_text::stale_app) {
+            sqlx::Connection::clear_cached_statements(&mut *self.conn).await?;
+            return self.read_values_once(sql).await;
+        }
+        r
+    }
+
+    async fn read_values_once(&mut self, sql: &str) -> AppResult<QueryResult> {
         let tx = self.in_tx || self.cursor_open;
         if tx {
             self.conn.execute(VALUES_SAVEPOINT[0]).await?;
         }
-        let r = run_direct_on(&mut self.conn, sql, usize::MAX, Instant::now(), &mut self.zone).await;
+        // The server writes the values db::pg_value has no decoder for (an array cut in the grid), as the page's wrap does
+        let r = match crate::backend::pg_text::wrap(&mut self.conn, sql, tx, None).await {
+            Ok(wrapped) => run_direct_on(&mut self.conn, wrapped.sql(sql), usize::MAX, Instant::now(), &mut self.zone, tx).await,
+            Err(e) => Err(e.into()),
+        };
         if tx {
             end_savepoint(&mut self.conn, &VALUES_SAVEPOINT[1..], r.is_ok()).await?;
         }
@@ -816,8 +937,9 @@ impl PgSession {
     }
 }
 
-/// Run a statement on the connection (no cursor). `zone`: the session's time zone, read here when unknown (db::pg_values)
-async fn run_direct_on(conn: &mut PgConnection, sql: &str, limit: usize, start: Instant, zone: &mut Option<crate::zone::Zone>) -> AppResult<QueryResult> {
+/// Run a statement on the connection (no cursor). `zone`: the session's time zone, read here when unknown; `tx`: a transaction
+/// is open on it (db::pg_values)
+async fn run_direct_on(conn: &mut PgConnection, sql: &str, limit: usize, start: Instant, zone: &mut Option<crate::zone::Zone>, tx: bool) -> AppResult<QueryResult> {
     let mut columns = Vec::new();
     let mut rows: Vec<PgRow> = Vec::new();
     let mut affected = 0u64;
@@ -846,21 +968,21 @@ async fn run_direct_on(conn: &mut PgConnection, sql: &str, limit: usize, start: 
             }
         }
     }
-    let rows = pg_values(conn, &columns, &rows, zone).await;
-    Ok(query_result(columns, rows, affected, truncated, start, has_rs))
+    let (rows, warning) = pg_values(conn, &columns, &rows, zone, tx).await;
+    Ok(QueryResult { warning, ..query_result(columns, rows, affected, truncated, start, has_rs) })
 }
 
 /// Undo snapshot inside the open transaction, under a savepoint: if it fails, the transaction carries on as it was (PostgreSQL would abort it)
 pub(crate) async fn pg_snapshot(conn: &mut PgConnection, sql: &str) -> AppResult<QueryResult> {
     conn.execute("SAVEPOINT qurry_snap").await?;
-    let mut r = run_direct_on(conn, sql, crate::audit::UNDO_MAX_ROWS + 1, Instant::now(), &mut None).await;
+    let mut r = run_direct_on(conn, sql, crate::audit::UNDO_MAX_ROWS + 1, Instant::now(), &mut None, true).await;
     // A row lock needs the UPDATE privilege: a role with only SELECT and DELETE gets the snapshot without the lock (as before rows were locked)
     if let Err(AppError::Db(sqlx::Error::Database(e))) = &r
         && e.code().as_deref() == Some("42501")
         && let Some(plain) = crate::audit::pg_unlocked(sql)
     {
         conn.execute(SNAP_SAVEPOINT[0]).await?;
-        r = run_direct_on(conn, &plain, crate::audit::UNDO_MAX_ROWS + 1, Instant::now(), &mut None).await;
+        r = run_direct_on(conn, &plain, crate::audit::UNDO_MAX_ROWS + 1, Instant::now(), &mut None, true).await;
     }
     end_savepoint(conn, &SNAP_SAVEPOINT, r.is_ok()).await?;
     r
@@ -998,13 +1120,39 @@ impl Session {
             Session::Redis(_) | Session::Plugin(_) => None,
         }?;
         if schema {
-            m.schema = match self {
-                Session::Pg(s) => sqlx::query_scalar("select current_setting('search_path')").persistent(false).fetch_one(&mut *s.conn).await.ok(),
-                Session::My(s) => s.database().await,
-                _ => None,
-            };
+            m.schema = self.schema().await;
         }
         Some(m)
+    }
+    /// The console's schema: PostgreSQL search_path, MySQL database() ("" when none is selected). None: it couldn't be read
+    pub(crate) async fn schema(&mut self) -> Option<String> {
+        match self {
+            Session::Pg(s) => sqlx::query_scalar("select current_setting('search_path')").persistent(false).fetch_one(&mut *s.conn).await.ok(),
+            Session::My(s) => s.database().await,
+            _ => None,
+        }
+    }
+    /// Pick `schema` (Session::schema of the tab's session before this one: app::release_idle) on this new session
+    pub(crate) async fn set_schema(&mut self, schema: &str) -> AppResult<()> {
+        match self {
+            Session::Pg(s) => sqlx::query("select pg_catalog.set_config('search_path', $1, false)").bind(schema).persistent(false).execute(&mut *s.conn).await.map(|_| ())?,
+            Session::My(s) => s.use_database(schema).await?,
+            Session::Redis(_) | Session::Plugin(_) => {}
+        }
+        Ok(())
+    }
+    /// Whether the session holds something a new connection lacks that its statements' text didn't show (app::release_idle,
+    /// #268): what a function called by a read left. true when the server can't say
+    pub(crate) async fn holds_state(&mut self) -> bool {
+        match self {
+            Session::Pg(s) => s.holds_state().await,
+            Session::My(s) => s.holds_state().await,
+            Session::Redis(_) | Session::Plugin(_) => true,
+        }
+    }
+    /// Whether a server-side cursor is open in it (PostgreSQL; a MySQL result's pages are statements of their own)
+    pub(crate) fn holds_cursor(&self) -> bool {
+        matches!(self, Session::Pg(s) if s.cursor_open)
     }
     /// Whether the open transaction wrote anything, as the server says (#239): PostgreSQL gives a transaction an id at its first
     /// write (txid_current_if_assigned, 12+), MySQL counts the rows it changed (information_schema.innodb_trx, which needs the
@@ -1086,17 +1234,6 @@ impl Session {
             Session::Pg(s) => s.in_tx && s.changed,
             Session::My(s) => s.in_tx && s.changed,
             Session::Redis(_) | Session::Plugin(_) => false,
-        }
-    }
-    /// Production (#106 review): in Manual mode, a plain read (plain_read) run while no transaction is open runs as in Auto, in a
-    /// transaction of its own that ends with it, and the transaction opens at the first other statement. So reading a production
-    /// server holds no snapshot or table locks (an ALTER TABLE would wait behind them, and every query behind it), and nothing
-    /// shows as pending; a change still stays pending until Commit / Roll back. A BEGIN typed first opens it as before
-    pub fn set_reads_outside_tx(&mut self, on: bool) {
-        match self {
-            Session::Pg(s) => s.reads_outside_tx = on,
-            Session::My(s) => s.reads_outside_tx = on,
-            Session::Redis(_) | Session::Plugin(_) => {}
         }
     }
     /// How the last statement ended the open MySQL transaction by itself (MySession::ended)
@@ -1192,6 +1329,43 @@ mod tests {
     use serde_json::Value;
     use crate::db::{connect, Pool};
 
+    /// #268: what keeps a console's connection when it sits unused (app::release_idle): anything that may leave the session with
+    /// something a new connection lacks; reads, transaction control and a schema pick don't
+    #[test]
+    fn what_binds_a_console_to_its_connection() {
+        use crate::store::DbKind::{Mysql, Postgres};
+        for (sql, kind) in [
+            ("select * from t order by id", Postgres),
+            ("-- a note\nselect 1; select 2", Postgres),
+            ("begin; select 1; commit", Postgres),
+            ("start transaction", Mysql),
+            ("set search_path to s, public", Postgres),
+            ("use shop", Mysql),
+            ("show tables", Mysql),
+            ("explain select 1", Postgres),
+        ] {
+            assert!(!binds_session(sql, kind), "{sql}");
+        }
+        for (sql, kind) in [
+            ("set statement_timeout = '7s'", Postgres),
+            ("select set_config('app.user', 'x', false)", Postgres),
+            ("select pg_advisory_lock(1)", Postgres),
+            ("select nextval('s')", Postgres),
+            ("insert into t values (1)", Postgres),
+            ("create temp table x (a int)", Postgres),
+            ("listen events", Postgres),
+            ("prepare p as select 1", Postgres),
+            ("select 1; set work_mem = '1GB'", Postgres),
+            ("select get_lock('a', 1)", Mysql),
+            ("select @v := 1", Mysql),
+            ("lock tables t read", Mysql),
+            ("call p()", Mysql),
+        ] {
+            assert!(binds_session(sql, kind), "{sql}");
+        }
+        assert!(picks_any_schema("select 1; set search_path to s", Postgres) && !picks_any_schema("select 1", Postgres));
+    }
+
     /// MCP execute path: the server refuses two statements in one prepared item (nothing runs)
     #[tokio::test]
     #[ignore]
@@ -1261,7 +1435,8 @@ mod tests {
         s.set_manual(true).await.unwrap();
         let r = s.run(&qurry_shared::sql::search_path_sql("qurry_switch_s"), 500).await.unwrap();
         assert!(!r.in_transaction && !s.in_tx);
-        assert!(s.run("select 1", 500).await.unwrap().in_transaction, "the next statement opens the transaction");
+        assert!(!s.run("select 1", 500).await.unwrap().in_transaction, "a plain read opens none either (#267)");
+        assert!(s.run("create temp table qurry_switch_t (a int)", 500).await.unwrap().in_transaction, "the next change opens the transaction");
         s.rollback_tx().await.unwrap();
         assert_eq!(s.run("select current_schema()", 500).await.unwrap().rows[0][0], Value::from("qurry_switch_s"));
         // Another SET still opens it
@@ -1308,27 +1483,36 @@ mod tests {
     }
 
     /// The wrap per described type (#183): text types and JSON / XML read their first cut + 1 characters, bytea its first 65 bytes,
-    /// arrays and every other type as they are; each column named as in the query again
+    /// what db::pg_value decodes itself as it is, and any other type (arrays, interval, …) the first cut + 1 characters of the
+    /// server's text (#242), a NULL kept; each column named as in the query again
     #[test]
     fn cut_projection_per_type() {
         let c = cols(&[
             ("t", "TEXT"), ("v", "VARCHAR"), ("b", "BPCHAR"), ("j", "JSON"), ("jb", "JSONB"), ("x", "XML"), ("by", "BYTEA"),
             ("arr", "TEXT[]"), ("i", "INT4"), ("ts", "TIMESTAMPTZ"), ("u", "UUID"), ("ci", "citext"), ("c", "CHAR"), ("q", "\"CHAR\""),
+            ("da", "DATE[]"), ("iv", "INTERVAL"), ("vec", "vector"),
         ]);
         let (sql, how) = cut_projection("select * from t -- tail", &c, 64).unwrap();
         assert_eq!(
             sql,
             "SELECT pg_catalog.left(c1::text, 65) AS t, pg_catalog.left(c2::text, 65) AS v, \
              pg_catalog.left(pg_catalog.textin(pg_catalog.bpcharout(c3)), 65) AS b, pg_catalog.left(c4::text, 65) AS j, \
-             pg_catalog.left(c5::text, 65) AS jb, pg_catalog.left(c6::text, 65) AS x, pg_catalog.substring(c7, 1, 65) AS \"by\", c8 AS arr, \
-             c9 AS i, c10 AS ts, c11 AS u, pg_catalog.left(c12::text, 65) AS ci, pg_catalog.left(pg_catalog.textin(pg_catalog.bpcharout(c13)), 65) AS c, \
-             c14 AS q FROM (\nselect * from t -- tail\n) AS qurry_page(c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14)"
+             pg_catalog.left(c5::text, 65) AS jb, pg_catalog.left(c6::text, 65) AS x, pg_catalog.substring(c7, 1, 65) AS \"by\", \
+             CASE WHEN c8 IS DISTINCT FROM NULL THEN pg_catalog.left(pg_catalog.format('%s', c8), 65) END AS arr, c9 AS i, c10 AS ts, c11 AS u, \
+             CASE WHEN c12 IS DISTINCT FROM NULL THEN pg_catalog.left(pg_catalog.format('%s', c12), 65) END AS ci, pg_catalog.left(pg_catalog.textin(pg_catalog.bpcharout(c13)), 65) AS c, \
+             CASE WHEN c14 IS DISTINCT FROM NULL THEN pg_catalog.left(pg_catalog.format('%s', c14), 65) END AS q, c15 AS da, \
+             CASE WHEN c16 IS DISTINCT FROM NULL THEN pg_catalog.left(pg_catalog.format('%s', c16), 65) END AS iv, c17 AS vec \
+             FROM (\nselect * from t -- tail\n) AS qurry_page(c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15, c16, c17)"
         );
         use CutAs::*;
-        assert_eq!(how, [Text, Text, Text, Json, Json, Text, Bytes, Whole, Whole, Whole, Whole, Text, Text, Whole]);
-        // Nothing to cut: no wrap. Cut 0: nothing built
+        assert_eq!(how, [Text, Text, Text, Json, Json, Text, Bytes, Text, Whole, Whole, Whole, Text, Text, Text, Whole, Text, Whole]);
+        // Nothing to cut: no wrap. Cut 0: whole values, only the server's text of the types with no decoder
         assert_eq!(cut_projection("select 1", &cols(&[("i", "INT4"), ("u", "UUID")]), 64), None);
-        assert_eq!(cut_projection("select * from t", &c, 0), None);
+        assert_eq!(cut_projection("select * from t", &c[..7], 0), None);
+        let (sql, how) = cut_projection("q", &c[5..9], 0).unwrap();
+        assert_eq!(sql, "SELECT c1 AS x, c2 AS \"by\", CASE WHEN c3 IS DISTINCT FROM NULL THEN pg_catalog.format('%s', c3) END AS arr, c4 AS i FROM (\nq\n) AS qurry_page(c1, c2, c3, c4)");
+        assert_eq!(how, [Whole; 4]);
+        assert_eq!(cut_projection("q", &cols(&[("ci", "citext"), ("x", "xml")]), 0), None);
     }
 
     /// Duplicate names (a join's two ids) and an empty one go through the positional names; quoted names stay quoted
@@ -1556,7 +1740,7 @@ mod tests {
         }
     }
 
-    /// Cut at 64: the long text / JSON / XML cells come back cut to 64 characters and flagged; every other cell, every type, and the
+    /// Cut at 64: the long text / JSON / XML / array cells come back cut to 64 characters and flagged; every other cell, every type, and the
     /// columns, origins and editability are what the cursor reads without the cut. QURRY_TEST_PG=… cargo test -p qurry-core pg_cut_ -- --ignored
     #[tokio::test]
     #[ignore]
@@ -1577,8 +1761,8 @@ mod tests {
         assert_eq!((o64, &e64), (o0, &e0));
         assert!(matches!(e64, Some(crate::editable::Editable::Table(_))), "{e64:?}");
         assert!(whole.cut.is_empty());
-        // Row 2: t, v, j, jb, x (bytea shows its 64 bytes and … either way; arrays are read whole)
-        assert_eq!(cut.cut, [[1, 1], [1, 2], [1, 4], [1, 5], [1, 6]]);
+        // Row 2: t, v, j, jb, x and the two arrays, cut in the server's text (bytea shows its 64 bytes and … either way)
+        assert_eq!(cut.cut, [[1, 1], [1, 2], [1, 4], [1, 5], [1, 6], [1, 8], [1, 16]]);
         for (r, row) in whole.rows.iter().enumerate() {
             for (c, v) in row.iter().enumerate() {
                 if cut.cut.contains(&[r, c]) {

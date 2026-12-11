@@ -212,13 +212,117 @@ pub struct FtsHit {
     pub result: crate::db::QueryResult,
 }
 
+/// What bounds a search nobody watches (MCP's full_text_search, #264). The apps' search has none: a person picked its scope
+#[derive(Debug, Default, Clone)]
+pub struct FtsLimits {
+    /// The whole search's time: tables not reached by then are FtsReport::not_searched
+    pub budget: Option<std::time::Duration>,
+    /// A table the catalog estimates above this many rows, or whose size it doesn't know (a view, a table never analyzed), is left
+    /// out (FtsReport::skipped) unless FtsRequest::tables names it
+    pub max_rows: Option<u64>,
+    /// At most this many tables are searched, the smallest first; the rest are FtsReport::not_searched
+    pub max_tables: Option<usize>,
+}
+
+/// A search's hits and what became of every other table in its scope: a table is in `hits`, was searched without a match,
+/// or is in one of the lists (as schema.table), never silently left out
+#[derive(Debug, Default, Serialize)]
+pub struct FtsReport {
+    pub hits: Vec<FtsHit>,
+    /// Tables searched to their end or to their row limit, with or without a match
+    pub searched: usize,
+    /// Tables whose statement hit FTS_TABLE_TIMEOUT: they may hold matches
+    pub timed_out: Vec<String>,
+    /// Tables whose statement failed otherwise (no privilege, a view that errors), with the server's reason
+    pub failed: Vec<(String, String)>,
+    /// Tables over FtsLimits::max_rows, with the catalog's row estimate (None: it has none, #264: a view over a big table is a scan
+    /// of it)
+    pub skipped: Vec<(String, Option<u64>)>,
+    /// Tables the search didn't get to: past FtsLimits::max_tables, or FtsLimits::budget ran out
+    pub not_searched: Vec<String>,
+}
+
+/// One table of a search: the conditions on its columns, and the rows the catalog estimates it has (None: a view, a table
+/// never analyzed; a partitioned table's is its partitions')
+pub(crate) struct FtsTable {
+    pub schema: String,
+    pub table: String,
+    pub conds: Vec<String>,
+    pub rows: Option<u64>,
+}
+
+impl FtsTable {
+    pub(crate) fn name(&self) -> String {
+        format!("{}.{}", self.schema, self.table)
+    }
+}
+
+/// A table's statement may run this long
+pub const FTS_TABLE_TIMEOUT_SECS: u64 = 15;
+pub(crate) const FTS_TABLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(FTS_TABLE_TIMEOUT_SECS);
+/// A search's read-only transaction is ended and begun again after this many tables or this long, whichever is first: the
+/// tables it read stay locked against ALTER / DROP until it ends, and such a statement waiting makes everyone else wait
+pub(crate) const FTS_TX_TABLES: usize = 50;
+pub(crate) const FTS_TX_TIME: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The tables to search, in order, and the report with the ones left out by `limits` already in it. With limits the smallest
+/// tables come first (one of unknown size last), so the budget and the table cap spend themselves on the most tables
+pub(crate) fn fts_plan(r: &FtsRequest, limits: &FtsLimits, tables: Vec<FtsTable>) -> (Vec<FtsTable>, FtsReport) {
+    let mut report = FtsReport::default();
+    let named = |t: &FtsTable| r.tables.iter().any(|(s, n)| *s == t.schema && *n == t.table);
+    let mut search = Vec::new();
+    for t in tables.into_iter().filter(|t| !t.conds.is_empty()) {
+        match (t.rows, limits.max_rows) {
+            (rows, Some(max)) if rows.is_none_or(|n| n > max) && !named(&t) => report.skipped.push((t.name(), rows)),
+            _ => search.push(t),
+        }
+    }
+    if limits.budget.is_some() || limits.max_tables.is_some() {
+        search.sort_by_key(|t| t.rows.unwrap_or(u64::MAX));
+    }
+    if let Some(max) = limits.max_tables.filter(|m| search.len() > *m) {
+        report.not_searched = search.split_off(max).iter().map(FtsTable::name).collect();
+    }
+    (search, report)
+}
+
+/// How long the next table's statement may run, None when `limits.budget` is spent (`started` = when the search began). In
+/// whole seconds, at least one: the time limit set on the connection then changes at most once a second near the end
+pub(crate) fn fts_time_left(limits: &FtsLimits, started: std::time::Instant) -> Option<std::time::Duration> {
+    match limits.budget {
+        None => Some(FTS_TABLE_TIMEOUT),
+        Some(b) => b.checked_sub(started.elapsed()).filter(|d| d.as_millis() > 0).map(|d| std::time::Duration::from_secs(d.as_secs().max(1)).min(FTS_TABLE_TIMEOUT)),
+    }
+}
+
+/// The apps' search: every table in the scope, the hits alone
 pub async fn full_text_search(pool: &Pool, r: &FtsRequest) -> AppResult<Vec<FtsHit>> {
-    dispatch!(pool, b => b.full_text_search(r).await)
+    Ok(full_text_search_within(pool, r, &FtsLimits::default()).await?.hits)
+}
+
+/// A search held to `limits`, with what became of each table
+pub async fn full_text_search_within(pool: &Pool, r: &FtsRequest, limits: &FtsLimits) -> AppResult<FtsReport> {
+    dispatch!(pool, b => b.full_text_search(r, limits).await)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With a row limit (MCP), a table whose size isn't known (a view, never analyzed) is skipped as a big one unless named
+    /// (#264 review: it was searched, so a view over a billion rows was a scan of them); without one (the apps) it is searched
+    #[test]
+    fn fts_plan_skips_unknown_sizes_under_a_row_limit() {
+        let t = |name: &str, rows: Option<u64>| FtsTable { schema: "s".into(), table: name.into(), conds: vec!["c".into()], rows };
+        let tables = || vec![t("small", Some(5)), t("big", Some(500)), t("view", None), t("named_view", None)];
+        let r: FtsRequest = serde_json::from_value(serde_json::json!({ "text": "x", "mode": "contains", "matchCase": false, "columns": "text", "schemas": ["s"], "tables": [["s", "named_view"]], "limit": 1 })).unwrap();
+        let names = |v: &[FtsTable]| v.iter().map(|t| t.table.clone()).collect::<Vec<_>>();
+        let (search, report) = fts_plan(&r, &FtsLimits { max_rows: Some(100), ..Default::default() }, tables());
+        assert_eq!(names(&search), ["small", "named_view"]);
+        assert_eq!(report.skipped, [("s.big".to_string(), Some(500)), ("s.view".to_string(), None)]);
+        let (search, report) = fts_plan(&r, &FtsLimits::default(), tables());
+        assert_eq!((search.len(), report.skipped.len()), (4, 0));
+    }
 
     #[tokio::test]
     #[ignore]

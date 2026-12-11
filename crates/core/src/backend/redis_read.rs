@@ -1,6 +1,6 @@
 //! What MCP reads from Redis (#224): one byte budget per read, measured on the server before it runs (STRLEN, HSTRLEN, MEMORY
 //! USAGE), and each value in the answer cut to VALUE_MAX, with values that aren't UTF-8 as base64. The app's own reads
-//! (console, value viewer) are redisdb's and aren't limited here
+//! of a key (the browser, Go to DDL) use the same limits in pages (redis_paged, #269); what a person types in the console isn't limited
 use crate::db::QueryResult;
 use crate::error::{AppError, AppResult};
 use crate::redisdb::{element_count, memory_usage, per_key, value_size, RedisConn};
@@ -17,7 +17,7 @@ pub const VALUE_MAX: usize = 64 << 10;
 const EXACT_ELEMENTS: i64 = 10_000;
 const MEMORY_SAMPLES: u32 = 1000;
 
-fn mb(n: i64) -> String {
+pub(crate) fn mb(n: i64) -> String {
     format!("{:.1} MB", n as f64 / (1 << 20) as f64)
 }
 
@@ -285,6 +285,22 @@ async fn slowlog(m: &RedisConn, args: &[Vec<u8>], limit: usize) -> AppResult<Que
     Ok(crate::redisdb::table(&["id", "time", "duration_us", "command", "client", "client_name"], rows, limit, start))
 }
 
+/// An MCP query's answer from a database that isn't measured before it is read (PostgreSQL, MySQL, a driver), held to the
+/// same bounds (#242: arrays come whole as text, 500 rows of int[10000] were 49 MB of JSON): text cells over VALUE_MAX cut and
+/// listed in `cut`, then at most READ_MAX_BYTES of values in all, or an error that says how to narrow the query
+pub fn bound_answer(r: &mut QueryResult) -> AppResult<()> {
+    cut_cells(r);
+    let bytes: usize = r.rows.iter().map(|row| crate::db::row_bytes(row)).sum();
+    if bytes as i64 > READ_MAX_BYTES {
+        return Err(AppError::Msg(format!(
+            "The result's values are about {} — at most {} per MCP query; ask for fewer rows (limit) or columns, or for part of the long values (e.g. left(col::text, 1000))",
+            mb(bytes as i64),
+            mb(READ_MAX_BYTES)
+        )));
+    }
+    Ok(())
+}
+
 /// An MCP query's answer: text cells over VALUE_MAX cut there (at a character boundary), their [row, column] in `cut`
 fn cut_cells(r: &mut QueryResult) {
     for (i, row) in r.rows.iter_mut().enumerate() {
@@ -304,7 +320,7 @@ fn cut_cells(r: &mut QueryResult) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -336,6 +352,18 @@ mod tests {
         assert!(key_arg(None, Some("not base64!")).is_err() && key_arg(Some("a"), Some("YQ==")).is_err() && key_arg(None, None).is_err());
     }
 
+    /// A PostgreSQL / MySQL answer: long values cut and listed, and refused past READ_MAX_BYTES of values with what to do
+    #[test]
+    fn answers_are_bounded() {
+        let result = |rows| crate::db::query_result(vec![], rows, 0, false, std::time::Instant::now(), true);
+        let mut r = result(vec![vec![json!(1), json!("x".repeat(VALUE_MAX + 9))]; 60]);
+        bound_answer(&mut r).unwrap();
+        assert_eq!((r.cut.len(), r.rows[59][1].as_str().unwrap().len()), (60, VALUE_MAX));
+        let mut r = result(vec![vec![json!("x".repeat(VALUE_MAX))]; 65]);
+        let e = bound_answer(&mut r).unwrap_err().to_string();
+        assert!(e.starts_with("The result's values are about 4.1 MB — at most 4.0 MB per MCP query; ask for fewer rows"), "{e}");
+    }
+
     #[test]
     fn long_cells_are_cut_and_listed() {
         let mut r = crate::db::query_result(vec![], vec![vec![json!(1), json!("x".repeat(VALUE_MAX + 1))], vec![json!("ok"), json!("€".repeat(VALUE_MAX))]], 0, false, std::time::Instant::now(), true);
@@ -346,7 +374,7 @@ mod tests {
     }
 
     /// A source on QURRY_TEST_REDIS (host:port), saved in a new config folder
-    async fn state(db: &str) -> Option<(std::sync::Arc<crate::app::AppState>, RedisConn)> {
+    pub(crate) async fn state(db: &str) -> Option<(std::sync::Arc<crate::app::AppState>, RedisConn)> {
         let addr = crate::testenv::var("QURRY_TEST_REDIS")?;
         let (host, port) = addr.rsplit_once(':').expect("QURRY_TEST_REDIS=host:port");
         let cfg: crate::store::ConnectionConfig = serde_json::from_value(json!({ "id": "rd", "name": "rd", "kind": "redis", "host": host, "port": port.parse::<u16>().unwrap(), "user": "", "database": db })).unwrap();

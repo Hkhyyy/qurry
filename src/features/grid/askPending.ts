@@ -39,13 +39,14 @@ export function pendingItems(tabs: Tab[]): PendingItem[] {
 
 const changes = (n: number) => `${n} pending change${n === 1 ? "" : "s"}`;
 
-/** The question's words: what isn't saved, then (when `rollback` consoles close) that their transactions roll back */
-export function pendingText(items: PendingItem[], verb: string, submit: boolean, rollback: number): string {
+/** The question's words: what isn't saved, then (when `rollback` consoles close) that their transactions roll back, then `also`
+ *  (quitting: the statements still running, features/workspaces/quit.ts) */
+export function pendingText(items: PendingItem[], verb: string, submit: boolean, rollback: number, also = ""): string {
   const n = items.reduce((s, x) => s + x.n, 0);
   const them = n === 1 ? "it" : "them";
   const lead = `${changes(n)} ${n === 1 ? "is" : "are"} not saved to the database. ${submit ? `Submit or discard ${them}` : `Discard ${them}`} before ${verb}?`;
-  if (!rollback) return lead;
-  return `${lead}\n\n${rollback === 1 ? "A console has" : `${rollback} consoles have`} uncommitted changes: ${verb} rolls them back.`;
+  const tx = rollback ? `${rollback === 1 ? "A console has" : `${rollback} consoles have`} uncommitted changes: ${verb} rolls them back.` : "";
+  return [lead, tx, also].filter(Boolean).join("\n\n");
 }
 
 /** Where a result's edits go */
@@ -63,6 +64,8 @@ function now(x: PendingItem): PendingItem | null {
   return tab && result && sameRun(result, x.result) ? { ...x, tab, result, n: pendingCount(result) } : null;
 }
 
+type PendingOpts = { close?: { rollback: Tab[] }; reload?: boolean; also?: string };
+
 /** A question (and its Submit) at a time: another one (⌘q over ⌘w's question, a second ⌘w while the first one saves) waits for it,
  *  then asks only about what is still pending, so nothing is submitted twice */
 let asking: Promise<unknown> = Promise.resolve();
@@ -72,20 +75,21 @@ let asking: Promise<unknown> = Promise.resolve();
  * before, e.g. about an open transaction), "go" once they are submitted or discarded, "stop" on Cancel or when a Submit fails (said
  * in a notice; the ones saved before it show their rows again). `close`: the tabs close, with these consoles' transactions rolled
  * back: a console's edits that would run in such a transaction are rolled back with it, so Submit leaves them out and the question
- * says so. `reload`: the results stay open, so Submit shows their rows again before going on
+ * says so. `reload`: the results stay open, so Submit shows their rows again before going on.
+ * `also`: said in the same question (pendingText)
  */
-export function settlePending(items: PendingItem[], verb: string, opts: { close?: { rollback: Tab[] }; reload?: boolean } = {}): Promise<"none" | "go" | "stop"> {
+export function settlePending(items: PendingItem[], verb: string, opts: PendingOpts = {}): Promise<"none" | "go" | "stop"> {
   if (!items.length) return Promise.resolve("none");
   const turn = asking.then(() => settle(items.flatMap((x) => now(x) ?? []).filter((x) => x.n > 0), verb, opts));
   asking = turn.catch(() => {});
   return turn;
 }
 
-async function settle(items: PendingItem[], verb: string, { close, reload }: { close?: { rollback: Tab[] }; reload?: boolean }): Promise<"none" | "go" | "stop"> {
+async function settle(items: PendingItem[], verb: string, { close, reload, also }: PendingOpts): Promise<"none" | "go" | "stop"> {
   if (!items.length) return "none";
   const rolledBack = (x: PendingItem) => !!close && x.tab.kind === "console" && (x.tab.txManual || x.tab.inTx);
   const toSubmit = deps ? items.filter((x) => !rolledBack(x)) : [];
-  const message = pendingText(items, verb, toSubmit.length > 0, close?.rollback.length ?? 0);
+  const message = pendingText(items, verb, toSubmit.length > 0, close?.rollback.length ?? 0, also);
   const several = new Set(items.map((x) => x.tab.id)).size > 1;
   const detail = several ? items.map((x) => (rolledBack(x) ? { text: x.tab.title, value: `${changes(x.n)} · rolled back`, tone: "warn" as const } : { text: x.tab.title, value: changes(x.n) })) : undefined;
   const title = "Pending changes";

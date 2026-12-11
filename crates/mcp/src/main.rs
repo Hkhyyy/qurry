@@ -3,21 +3,88 @@
 //! Read-only by default: PG/MySQL run a single statement inside a READ ONLY transaction, Redis allows read commands only.
 //! `--allow-write` adds the `execute` tool (Read-only and Production Data Sources still never take it).
 //! MCP exposure is set per Data Source (Options › MCP: Off / Read / Read & write — store::McpAccess). Hidden sources are not listed and cannot be connected to.
+//!
+//! A call stops when the client cancels it (notifications/cancelled), closes stdin or stops the server (SIGTERM, SIGINT, SIGHUP):
+//! its future is dropped, and a read running on PostgreSQL or MySQL is cancelled on the server (qurry_core's read_limit). At most
+//! SOURCE_CALLS calls run at once on one data source (Server::turn).
 mod mask;
 mod tools;
 
 use qurry_core::app::AppState;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
 
 const SERVER_NAME: &str = "qurry";
 const PROTOCOLS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+/// After stdin closed, how long the calls still running may take to answer (a script that pipes its requests in and reads the
+/// answers) before they are cancelled like any other call of a client that went away
+const STDIN_CLOSED_GRACE: Duration = Duration::from_secs(2);
+/// How long the server takes to stop its calls before it exits: their statements' cancels (qurry_core's read_limit sends them
+/// within 2 s) and the answers being written
+const STOP_WITHIN: Duration = Duration::from_secs(3);
 
 struct Server {
     state: Arc<AppState>,
     allow_write: bool,
+    /// Data source id → the turns of the calls on it (Server::turn)
+    turns: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
+}
+
+/// The calls under way: the request's id as JSON (`#n` for a message without one) → the call's own number and the sender whose
+/// drop stops it
+type Running = Arc<std::sync::Mutex<HashMap<String, (u64, oneshot::Sender<()>)>>>;
+
+/// A call starts under `key`: its number (`end` takes it) and what says it was stopped
+fn start(running: &Running, key: &str, n: u64) -> oneshot::Receiver<()> {
+    let (stop, stopped) = oneshot::channel();
+    running.lock().unwrap().insert(key.to_string(), (n, stop));
+    stopped
+}
+
+/// Call `n` ended: it leaves the map, unless a later request took its id (a client may send the id again once it has the answer)
+fn end(running: &Running, key: &str, n: u64) {
+    let mut all = running.lock().unwrap();
+    if all.get(key).is_some_and(|(m, _)| *m == n) {
+        all.remove(key);
+    }
+}
+
+/// One line from the client: a request, a notification or a batch of them
+async fn answer(server: Arc<Server>, msg: Result<Value, serde_json::Error>) -> Option<Value> {
+    match msg {
+        Ok(Value::Array(batch)) => {
+            let mut v = vec![];
+            for m in batch {
+                if let Some(r) = handle(server.clone(), m).await {
+                    v.push(r);
+                }
+            }
+            if v.is_empty() { None } else { Some(Value::Array(v)) }
+        }
+        Ok(m) => handle(server, m).await,
+        Err(e) => Some(json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": format!("Parse error: {e}") } })),
+    }
+}
+
+/// The signal that stops the server (an MCP host stopping it, the terminal closing), as its number
+async fn stop_signal() -> i32 {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let kinds = [SignalKind::terminate(), SignalKind::interrupt(), SignalKind::hangup()];
+        if let (Ok(mut term), Ok(mut int), Ok(mut hup)) = (signal(kinds[0]), signal(kinds[1]), signal(kinds[2])) {
+            return tokio::select! {
+                _ = term.recv() => kinds[0].as_raw_value(),
+                _ = int.recv() => kinds[1].as_raw_value(),
+                _ = hup.recv() => kinds[2].as_raw_value(),
+            };
+        }
+    }
+    std::future::pending().await
 }
 
 async fn handle(server: Arc<Server>, msg: Value) -> Option<Value> {
@@ -80,12 +147,11 @@ async fn main() -> std::io::Result<()> {
     qurry_core::logfile::init("mcp", dir.as_deref());
     let mut state = qurry_core::open_state(dir).map_err(|e| std::io::Error::other(e.to_string()))?;
     state.mcp = true;
-    // AWS SSM tunnels run the aws CLI: stop it when the host stops this server or it panics
+    // AWS SSM tunnels run the aws CLI: stop it when the host stops this server (below) or it panics
     qurry_core::ssm::kill_on_panic();
     qurry_core::logfile::log_panics();
-    tokio::spawn(qurry_core::ssm::kill_on_signals());
     let state = Arc::new(state);
-    let server = Arc::new(Server { state: state.clone(), allow_write: args.iter().any(|a| a == "--allow-write") });
+    let server = Arc::new(Server { state: state.clone(), allow_write: args.iter().any(|a| a == "--allow-write"), turns: Default::default() });
     // keep-alive / auto-disconnect
     {
         let st = state.clone();
@@ -99,39 +165,71 @@ async fn main() -> std::io::Result<()> {
     let out = Arc::new(Mutex::new(tokio::io::stdout()));
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut tasks = tokio::task::JoinSet::new();
-    while let Some(line) = lines.next_line().await? {
-        let line = line.trim().to_string();
+    let running = Running::default();
+    let (mut unnamed, mut calls) = (0u64, 0u64);
+    let signal = stop_signal();
+    tokio::pin!(signal);
+    let signalled = loop {
+        let line = tokio::select! {
+            line = lines.next_line() => line?,
+            code = &mut signal => break Some(code),
+            // Ended calls leave the set as they end
+            Some(_) = tasks.join_next() => continue,
+        };
+        let Some(line) = line else { break None };
+        let line = line.trim();
         if line.is_empty() {
             continue;
         }
-        let server = server.clone();
-        let out = out.clone();
+        let msg = serde_json::from_str::<Value>(line);
+        let field = |k: &str| msg.as_ref().ok().and_then(|m| m.get(k));
+        // The client gave up on a request: stop it, and answer nothing (it reads no answer any more)
+        if field("method").and_then(|m| m.as_str()) == Some("notifications/cancelled") {
+            let id = field("params").and_then(|p| p.get("requestId")).map(|id| id.to_string());
+            running.lock().unwrap().remove(&id.unwrap_or_default());
+            continue;
+        }
+        let key = field("id").map(|id| id.to_string()).unwrap_or_else(|| {
+            unnamed += 1;
+            format!("#{unnamed}")
+        });
+        calls += 1;
+        let n = calls;
+        let stopped = start(&running, &key, n);
+        let (server, out, running) = (server.clone(), out.clone(), running.clone());
         // Handle each request separately (so a long query doesn't block other requests)
         tasks.spawn(async move {
-            let reply = match serde_json::from_str::<Value>(&line) {
-                Ok(Value::Array(batch)) => {
-                    let mut v = vec![];
-                    for m in batch {
-                        if let Some(r) = handle(server.clone(), m).await {
-                            v.push(r);
-                        }
+            tokio::select! {
+                reply = answer(server, msg) => {
+                    if let Some(r) = reply {
+                        let mut o = out.lock().await;
+                        let _ = o.write_all(format!("{r}\n").as_bytes()).await;
+                        let _ = o.flush().await;
                     }
-                    if v.is_empty() { None } else { Some(Value::Array(v)) }
                 }
-                Ok(m) => handle(server, m).await,
-                Err(e) => Some(json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": format!("Parse error: {e}") } })),
-            };
-            if let Some(r) = reply {
-                let mut o = out.lock().await;
-                let _ = o.write_all(format!("{r}\n").as_bytes()).await;
-                let _ = o.flush().await;
+                // Stopped: the call's future is dropped here, never in the middle of writing an answer. An execute's COMMIT, once
+                // sent, still ends (qurry_core's read_limit::finish): only its answer is dropped
+                _ = stopped => {}
             }
+            end(&running, &key, n);
         });
+    };
+    if signalled.is_none() {
+        let _ = tokio::time::timeout(STDIN_CLOSED_GRACE, async { while tasks.join_next().await.is_some() {} }).await;
     }
-    // Even if stdin closes, finish sending in-flight responses
-    while tasks.join_next().await.is_some() {}
+    // Nobody reads the answers any more: stop the calls, and wait for their statements' cancels to reach the servers (the apps'
+    // quit, AppState::cancel_running)
+    running.lock().unwrap().clear();
+    let _ = tokio::time::timeout(STOP_WITHIN, async {
+        while tasks.join_next().await.is_some() {}
+        state.cancel_running().await;
+    })
+    .await;
     qurry_core::ssm::kill_all();
-    Ok(())
+    match signalled {
+        Some(code) => std::process::exit(128 + code),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -141,6 +239,21 @@ mod tests {
     use crate::tools::MAX_ROWS;
     use qurry_core::explain::explain_sql;
     use qurry_core::store::DbKind;
+
+    /// A request that ended leaves the map without stopping a later one the client sent with the same id once it had the answer
+    /// (it used to remove whatever was under the id, and the later call stopped with no answer)
+    #[test]
+    fn an_ended_call_leaves_a_reused_id_running() {
+        let running = Running::default();
+        let mut first = start(&running, "1", 1);
+        let mut second = start(&running, "1", 2);
+        assert!(first.try_recv().is_err(), "the first one's sender was replaced");
+        end(&running, "1", 1);
+        assert_eq!(second.try_recv(), Err(oneshot::error::TryRecvError::Empty), "the second call still runs");
+        end(&running, "1", 2);
+        assert!(running.lock().unwrap().is_empty());
+        assert_eq!(second.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+    }
 
     #[tokio::test]
     async fn new_tools_are_listed_read_only() {
@@ -242,6 +355,58 @@ mod tests {
         }
 
         run("drop schema qurry_mcp cascade").await.unwrap();
+        server.state.disconnect("pg".into()).await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `query` on PostgreSQL (#242 review): values with no decoder come as the server's text, read inside the READ ONLY
+    /// transaction without running a domain's CHECK (it would take an advisory lock); a value over 64 KB is cut and listed, and
+    /// an answer over 4 MB of values is refused with what to do. QURRY_TEST_PG=host:port:user:db cargo test -p qurry-mcp pg_query_text_is_bounded -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn pg_query_text_is_bounded_and_runs_no_user_code() {
+        let Some(pg) = qurry_core::testenv::var("QURRY_TEST_PG") else { return };
+        let pg: Vec<&str> = pg.split(':').collect();
+        let mut c = source("pg", "Demo PG", Some("read"), false).config;
+        (c.host, c.port, c.user, c.database) = (pg[0].into(), pg[1].parse().unwrap(), pg[2].into(), pg[3].into());
+        let (server, dir) = server_with(&[]);
+        server.state.save_connection(c, None, None).await.unwrap();
+        let server = Arc::new(server);
+        let st = server.state.clone();
+        let run = |q: &str| st.run_query("pg".into(), q.into(), None, None);
+        for q in [
+            "drop schema if exists qurry_mcpev cascade",
+            "create schema qurry_mcpev",
+            "create function qurry_mcpev.chk(int) returns bool language plpgsql as $$ begin perform pg_catalog.pg_advisory_lock_shared(4243, $1); return true; end $$",
+            "create domain qurry_mcpev.d as int check (qurry_mcpev.chk(value))",
+            "create table qurry_mcpev.t (id int primary key, ds qurry_mcpev.d[], iv interval)",
+            "insert into qurry_mcpev.t values (1, '{1,2,3}', '1 day 02:00:00')",
+        ] {
+            run(q).await.unwrap();
+        }
+        // The insert's own CHECK locked on its connection: a new pool
+        st.disconnect("pg".into()).await.unwrap();
+        let call = |name: &'static str, a: Value| {
+            let s = server.clone();
+            async move { handle(s, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": a } })).await.unwrap()["result"].clone() }
+        };
+        let query = |sql: &'static str| call("query", json!({ "data_source": "Demo PG", "sql": sql, "limit": 1000 }));
+        let answer = |r: &Value| serde_json::from_str::<Value>(r["content"][0]["text"].as_str().unwrap_or_default()).unwrap_or_default();
+
+        let r = query("select * from qurry_mcpev.t").await;
+        assert_eq!(r["isError"], json!(false), "{r}");
+        assert_eq!(answer(&r)["rows"], json!([[1, "{1,2,3}", "1 day 02:00:00"]]));
+        let locks = run("select count(*) from pg_locks where locktype = 'advisory' and classid = 4243").await.unwrap();
+        assert_eq!(locks.rows[0][0], json!(0), "the domain's CHECK ran");
+
+        let long = answer(&query("select 1, array(select generate_series(1, 30000))").await);
+        assert_eq!((long["cut"].clone(), long["rows"][0][1].as_str().map(str::len)), (json!([[0, 1]]), Some(64 << 10)));
+        let big = query("select repeat('x', 60000) from generate_series(1, 100)").await;
+        assert_eq!(big["isError"], json!(true), "{big}");
+        let said = big["content"][0]["text"].as_str().unwrap();
+        assert!(said.starts_with("The result's values are about 5.7 MB — at most 4.0 MB per MCP query; ask for fewer rows"), "{said}");
+
+        run("drop schema qurry_mcpev cascade").await.unwrap();
         server.state.disconnect("pg".into()).await.unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }

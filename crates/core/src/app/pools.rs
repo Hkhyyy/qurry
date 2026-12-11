@@ -240,6 +240,9 @@ async fn close_all(state: &AppState, id: &str, lost: Option<&str>, dead: bool) -
         }
         !gone
     });
+    // The schemas of its consoles that gave their connection back (release_idle): their next session opens in the default one, as
+    // those whose session was closed here
+    state.released.lock().unwrap().retain(|_, (c, _)| !belongs(c, id));
     let removed: Vec<Pool> = {
         let mut pools = state.pools.write().await;
         let keys: Vec<String> = pools.keys().filter(|k| belongs(k, id)).cloned().collect();
@@ -403,6 +406,17 @@ async fn open_pool(state: &AppState, id: &str, mut stale: Option<u64>) -> AppRes
     {
         return Ok(p);
     }
+    // The default database under its other id: one pool for both (alias)
+    if none_open
+        && tunnel_alive(state, base).await != Some(false)
+        && let Some(other) = alias(&state.source(id)?, id)
+    {
+        let mut pools = state.pools.write().await;
+        if let Some(p) = pools.get(&other).cloned() {
+            pools.insert(id.to_string(), p.clone());
+            return Ok(p);
+        }
+    }
     let redis = state.source(id)?.kind == store::DbKind::Redis;
     if redis && split_target(id).1.is_some() {
         return redis_db(state, id, stale).await;
@@ -491,6 +505,21 @@ async fn redis_db(state: &AppState, id: &str, stale: Option<u64>) -> AppResult<P
     let n = crate::redisdb::db_index(db.unwrap_or_default());
     let pool = Pool::Redis(m.on_db(n).await?, n);
     keep_pool(state, &c, g, id, port, pool).await
+}
+
+/// The other id of the database `id` connects to: a PostgreSQL or MySQL source's default database is reached as `id` and as
+/// `id::<default>` (the tree, and a console or the search cache), which were two pools and two sets of logins (#268). Both ids
+/// hold the same pool (open_pool, keep_pool); a disconnect closes it under both (close_all takes the source's id)
+fn alias(cfg: &ConnectionConfig, id: &str) -> Option<String> {
+    if !matches!(cfg.kind, store::DbKind::Postgres | store::DbKind::Mysql) {
+        return None;
+    }
+    let (base, db) = split_target(id);
+    let def = crate::sql::default_db(cfg);
+    match db {
+        Some(d) => (d == def).then(|| base.to_string()),
+        None => (!def.is_empty()).then(|| format!("{base}::{def}")),
+    }
 }
 
 /// The settings a connect to `id` (a source, or one of its databases) uses
@@ -918,10 +947,18 @@ async fn keep_pool(state: &AppState, c: &Connecting, generation: u64, id: &str, 
             None => true,
         };
         if c.generation.load(SeqCst) == generation && tunnel_open {
-            pools.insert(id.to_string(), pool.clone());
+            // Opened under its other id meanwhile (alias): that pool for both, and this one closes below
+            let first = state.source(id).ok().and_then(|cfg| alias(&cfg, id)).and_then(|other| pools.get(&other).cloned());
+            let kept = first.clone().unwrap_or_else(|| pool.clone());
+            pools.insert(id.to_string(), kept.clone());
             // Fresh: no check before its next use (settle)
             c.settled(state.wakes());
-            return Ok(pool);
+            if first.is_none() {
+                return Ok(kept);
+            }
+            drop(pools);
+            pool.close().await;
+            return Ok(kept);
         }
     }
     pool.close().await;

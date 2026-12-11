@@ -15,8 +15,14 @@ mod sources;
 
 use dba::report_ids;
 use query::result_json;
+use search::{FTS_BUDGET_SECS, FTS_MAX_ROWS, FTS_MAX_TABLES};
 
 pub(crate) const MAX_ROWS: usize = 1000;
+/// Calls that run at once on one data source; the others wait their turn. Each holds a connection and runs statements there, so
+/// this is also how many connections a client's calls open on it (#263: 40 calls at once used to open 32 and fail the rest)
+pub(crate) const SOURCE_CALLS: usize = 4;
+/// How long a call waits for its turn before it says the data source is busy
+const TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn tool(name: &str, desc: &str, props: Value, required: &[&str], read_only: bool) -> Value {
     json!({
@@ -69,7 +75,7 @@ impl Server {
             ),
             tool(
                 "search_objects",
-                "Fuzzy search database objects by name (Go to Database Object). Searches the default database of each data source, or the given one. Redis: keys whose name contains the query in any case (SCAN MATCH over up to 100,000 keys per database; notes says when it stopped before the end).",
+                "Fuzzy search database objects by name (Go to Database Object). Without data_source, searches the default database of each data source; with it, the given database or the ones its tree shows (at most 8). Redis: keys whose name contains the query in any case (SCAN MATCH over up to 100,000 keys per database; notes says when it stopped before the end).",
                 json!({
                     "query": { "type": "string", "description": "Name or fragment, e.g. 'usr_pay' or 'public.orders'" },
                     "data_source": { "type": "string", "description": "Limit to one data source (default: all)" },
@@ -81,7 +87,7 @@ impl Server {
             ),
             tool(
                 "query",
-                &format!("Run a read-only query and return rows. PostgreSQL/MySQL: a single SELECT/WITH/SHOW/EXPLAIN statement executed in a READ ONLY transaction. Redis: a read command line (e.g. 'HGETALL user:1', 'SCAN 0 MATCH user:* COUNT 100'); one command reads at most {} MB (measured on the server before it runs; read big strings in parts with GETRANGE) and {} elements, and values over {} KB come back cut, listed in cut as [row, column]; SLOWLOG GET shows each command with its key only, and on a Production data source it and CLIENT LIST answer only if a person allowed admin reports there.", READ_MAX_BYTES >> 20, qurry_core::guard::REDIS_STRICT_MAX, VALUE_MAX >> 10),
+                &format!("Run a read-only query and return rows. Values over {2} KB come back cut, listed in cut as [row, column], and an answer holds at most {0} MB of values (ask for fewer rows or columns, or left(col::text, n)). PostgreSQL/MySQL: a single SELECT/WITH/SHOW/EXPLAIN statement executed in a READ ONLY transaction. Redis: a read command line (e.g. 'HGETALL user:1', 'SCAN 0 MATCH user:* COUNT 100'); one command reads at most {} MB (measured on the server before it runs; read big strings in parts with GETRANGE) and {} elements, and values over {} KB come back cut, listed in cut as [row, column]; SLOWLOG GET shows each command with its key only, and on a Production data source it and CLIENT LIST answer only if a person allowed admin reports there.", READ_MAX_BYTES >> 20, qurry_core::guard::REDIS_STRICT_MAX, VALUE_MAX >> 10),
                 ds_props(json!({ "sql": { "type": "string" }, "limit": { "type": "integer", "description": "max rows, default 100, max 1000" } })),
                 &["data_source", "sql"],
                 true,
@@ -112,10 +118,11 @@ impl Server {
             ),
             tool(
                 "full_text_search",
-                "Find rows containing a value across all tables of the given schemas (DataGrip Full-text Search).",
+                &format!("Find rows containing a value across the tables of the given schemas (DataGrip Full-text Search): one sequential scan per table. One call takes at most {FTS_BUDGET_SECS} s and searches at most {FTS_MAX_TABLES} tables, the smallest first; a table estimated above {FTS_MAX_ROWS} rows, or whose size isn't known (a view, a table never analyzed), is searched only when named in tables. The answer has hits and, when not every table was searched to its end, timed_out, failed, skipped_big and not_searched (schema.table): narrow schemas or name tables to cover those."),
                 ds_props(json!({
                     "text": { "type": "string" },
-                    "schemas": { "type": "array", "items": { "type": "string" }, "description": "default: all user schemas" },
+                    "schemas": { "type": "array", "items": { "type": "string" }, "description": "default: all user schemas (none when tables is given)" },
+                    "tables": { "type": "array", "items": { "type": "string" }, "description": "schema.table to search whatever its size, besides schemas" },
                     "mode": { "type": "string", "enum": ["contains", "starts", "ends", "matches", "like"], "description": "default contains" },
                     "match_case": { "type": "boolean" },
                     "columns": { "type": "string", "enum": ["text", "numeric", "all"], "description": "default text" },
@@ -272,8 +279,23 @@ impl Server {
         }
     }
 
+    /// The call's turn on the data source it names (SOURCE_CALLS at once), held until the call ends. None: it names none, or one
+    /// it can't use (the tool says so itself)
+    async fn turn(&self, a: &Value) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, String> {
+        let Ok((id, ..)) = self.resolve(a).await else { return Ok(None) };
+        let turns = self.turns.lock().unwrap().entry(id).or_insert_with(|| std::sync::Arc::new(tokio::sync::Semaphore::new(SOURCE_CALLS))).clone();
+        match tokio::time::timeout(TURN_WAIT, turns.acquire_owned()).await {
+            Ok(turn) => Ok(turn.ok()),
+            Err(_) => Err(format!(
+                "This data source is busy: {SOURCE_CALLS} of this server's calls are running on it, and this one waited {} s for its turn. Wait for them to end or cancel them, then call again.",
+                TURN_WAIT.as_secs()
+            )),
+        }
+    }
+
     /// A tool's answer as MCP content items: one for every tool, except explain on PostgreSQL (the plan, then its analysis)
     pub(crate) async fn contents(&self, name: &str, a: &Value) -> Result<Vec<Value>, String> {
+        let _turn = self.turn(a).await?;
         match name {
             "explain" => self.explain(a).await,
             _ => Ok(vec![self.call(name, a).await?]),
@@ -332,12 +354,16 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn server_with(sources: &[ConnectionView]) -> (Server, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("qurry-mcp-test-{}-{}", std::process::id(), std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()));
+        // A folder of its own per call: tests run at once, and the clock alone can give two of them one name (one test's
+        // remove_dir_all then pulls the other's folder away)
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("qurry-mcp-test-{}-{n}-{}", std::process::id(), std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()));
         let state = qurry_core::open_state(Some(dir.clone())).unwrap();
         for s in sources {
             state.store.save(&s.config).unwrap();
         }
-        (Server { state: Arc::new(state), allow_write: false }, dir)
+        (Server { state: Arc::new(state), allow_write: false, turns: Default::default() }, dir)
     }
 
     #[test]
