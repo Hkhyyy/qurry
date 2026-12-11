@@ -337,6 +337,12 @@ pub(crate) fn plain_read(sql: &str, kind: crate::store::DbKind) -> bool {
     !tx && crate::guard::is_read(sql, kind) && !crate::guard::locks_rows(sql, kind)
 }
 
+/// A read that runs before Manual mode's transaction opens, in one of its own (PgSession::reading_first): a plain read, but not a
+/// SELECT that only calls functions (guard::calls_only), which may leave something for the transaction
+pub(crate) fn reads_first(sql: &str, kind: crate::store::DbKind) -> bool {
+    plain_read(sql, kind) && !crate::guard::calls_only(sql, kind)
+}
+
 /// A read run outside the console's transaction (PgSession::reading_first) runs in a read-only one, so a function in it that
 /// writes can't commit by itself: the server refuses it (PostgreSQL 25006, MySQL 1792), and the error says how to run it
 pub(crate) fn read_first_refused(e: AppError) -> AppError {
@@ -521,7 +527,7 @@ impl PgSession {
             self.changed = false;
         }
         // A plain read doesn't open the Manual transaction (reading_first)
-        let read_first = self.reading_first() && plain_read(sql, crate::store::DbKind::Postgres);
+        let read_first = self.reading_first() && reads_first(sql, crate::store::DbKind::Postgres);
         // Before (its own rows, e.g. `select set_config('TimeZone', …), now()`, read it anew) and after (a SET has no rows)
         let (sets, ends) = zone_change(sql);
         if sets || (ends && self.zone_set) {

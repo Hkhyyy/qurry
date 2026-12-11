@@ -1112,7 +1112,22 @@ mod tests {
         st.rollback_tx("m".into()).await.unwrap();
         assert!(q("update qurry_manual_read set t = 'y' where id = 1", "m").await.unwrap().in_transaction, "a change opens it");
         st.rollback_tx("m".into()).await.unwrap();
+        if !my {
+            // A SELECT that only calls a function (which may set something for the transaction) opens it, as a change does
+            q("create or replace function qurry_local_tenant() returns int language plpgsql as $$ begin perform set_config('app.tenant', '42', true); return 1; end $$", "ddl").await.unwrap();
+            assert!(q("select qurry_local_tenant()", "m").await.unwrap().in_transaction, "a function's SELECT opens it");
+            assert_eq!(q("select current_setting('app.tenant', true)", "m").await.unwrap().rows[0][0], Value::from("42"), "what it set for the transaction is there");
+            st.rollback_tx("m".into()).await.unwrap();
+            q("drop function qurry_local_tenant", "ddl").await.unwrap();
+        }
         if my {
+            // FLUSH TABLES … WITH READ LOCK takes table locks as LOCK TABLES does, which START TRANSACTION would release
+            q("flush tables qurry_manual_read with read lock", "m").await.unwrap();
+            assert!(q("select count(*) from qurry_manual_read", "m").await.unwrap().in_transaction);
+            q("set session lock_wait_timeout = 1", "w").await.unwrap();
+            assert!(q("insert into qurry_manual_read values (9999, 'x')", "w").await.is_err(), "still locked");
+            q("unlock tables", "m").await.unwrap();
+            st.rollback_tx("m".into()).await.unwrap();
             // START TRANSACTION would release the table lock: the read opens the user's transaction, as autocommit=0 does
             q("lock tables qurry_manual_read write", "m").await.unwrap();
             assert!(q("select count(*) from qurry_manual_read", "m").await.unwrap().in_transaction);

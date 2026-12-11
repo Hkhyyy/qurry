@@ -301,6 +301,12 @@ fn ends_in_procedure(s: &str) -> bool {
     ["call", "execute"].contains(&first) || is_compound(s)
 }
 
+/// FLUSH TABLES t … WITH READ LOCK or FOR EXPORT (s = strip_comments_lead(sql)): table locks, held until UNLOCK TABLES, which a
+/// START TRANSACTION releases as it does LOCK TABLES' (MySession::locked)
+fn takes_table_locks(s: &str) -> bool {
+    s.starts_with("flush table") && (s.contains("read lock") || s.contains("for export"))
+}
+
 /// Statements that change rows (s = strip_comments_lead(sql))
 fn changes_rows(s: &str) -> bool {
     let first = first_word(s);
@@ -322,7 +328,7 @@ pub struct MySession {
     /// A change ran in the open transaction (audit::is_change, as the Production log has it): a transaction opened by BEGIN or
     /// guessed after a SELECT in Manual mode has none, so ending it saves nothing
     pub changed: bool,
-    /// LOCK TABLES ran and no UNLOCK TABLES since: a read's own transaction (reading_first) would release the table locks, as any
+    /// LOCK TABLES (or a FLUSH TABLES that locks them: takes_table_locks) ran and no UNLOCK TABLES since: a read's own transaction (reading_first) would release the table locks, as any
     /// START TRANSACTION does, so reads open the user's transaction, as autocommit=0 does
     locked: bool,
     /// The last statement that wasn't another SET was a SET TRANSACTION (the next transaction's isolation level or access mode): a
@@ -519,9 +525,9 @@ impl MySession {
     pub async fn run(&mut self, sql: &str, limit: usize) -> AppResult<QueryResult> {
         // autocommit=0 opens a transaction for a plain read too; it runs in a read-only one of its own instead, ended with it, as
         // in Auto (reading_first). Read-only: a function in it that writes is refused, not committed
-        let read_first = self.reading_first() && crate::session::plain_read(sql, crate::store::DbKind::Mysql) && self.begin_read().await;
+        let read_first = self.reading_first() && crate::session::reads_first(sql, crate::store::DbKind::Mysql) && self.begin_read().await;
         let lead = strip_comments_lead(sql);
-        self.locked = (self.locked || lead.starts_with("lock table")) && !lead.starts_with("unlock table");
+        self.locked = (self.locked || lead.starts_with("lock table") || takes_table_locks(&lead)) && !lead.starts_with("unlock table");
         self.level_set = lead.starts_with("set transaction") || (self.level_set && lead.starts_with("set"));
         let mut r = self.run_inner(sql, limit).await;
         if !read_first {

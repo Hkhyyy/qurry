@@ -1267,6 +1267,20 @@ pub fn locks_rows(sql: &str, kind: DbKind) -> bool {
     })
 }
 
+/// Whether a SELECT only calls functions, with no FROM (`select app.set_tenant(42)`): what the function leaves for the rest of
+/// the transaction can't be seen (a `set_config(…, true)` the next statement relies on), so Manual mode doesn't run it in a
+/// transaction of its own (#267). Under every quote reading, like locks_rows
+pub fn calls_only(sql: &str, kind: DbKind) -> bool {
+    // Words before a parenthesis that aren't a function's name
+    const SYNTAX: &[&str] = &["select", "distinct", "all", "and", "or", "not", "in", "is", "as", "when", "then", "else", "any", "some"];
+    !every_reading(sql, kind, |sc| {
+        let unquoted = |w: &str| sc.toks.iter().any(|t| t.word && !t.quoted && t.depth == 0 && t.text == w);
+        let first = sc.toks.iter().find(|t| t.word).is_some_and(|t| !t.quoted && t.text == "select");
+        let call = sc.toks.windows(2).any(|w| w[0].word && !SYNTAX.contains(&w[0].text.as_str()) && !w[1].word && w[1].text == "(");
+        !(first && call && !unquoted("from"))
+    })
+}
+
 /// Export Data's All rows runs the result's statement again to the end: only a plain read may (#241), as a result is read again on
 /// reopen: no change, no side effect, no row lock
 pub fn reruns_as_read(sql: &str, kind: DbKind) -> bool {
@@ -2275,6 +2289,30 @@ mod tests {
         }
         // A backslash: the clause outside a string under another quote rule counts
         assert!(locks_rows(r"select 'a\' for share --'", Postgres));
+    }
+
+    #[test]
+    fn calls_only_is_a_select_of_functions_without_from() {
+        for (s, kind) in [
+            ("select app.set_tenant(42)", Postgres),
+            ("SELECT f(1), g()", Postgres),
+            ("select \"F\"(1)", Postgres),
+            ("select f((select max(id) from t))", Postgres),
+            ("select my_func(1)", Mysql),
+        ] {
+            assert!(calls_only(s, kind), "{s}");
+        }
+        for (s, kind) in [
+            ("select * from t", Postgres),
+            ("select f(id) from t", Postgres),
+            ("select 1", Postgres),
+            ("select (1 + 2) as x", Postgres),
+            ("select 'f(1)' -- g()", Postgres),
+            ("with x as (select f(1)) select * from x", Postgres),
+            ("select count(*) FROM t", Mysql),
+        ] {
+            assert!(!calls_only(s, kind), "{s}");
+        }
     }
 
     /// SELECT … INTO creates a table (PostgreSQL · SQL Server) or writes a file on the MySQL server: not a read
