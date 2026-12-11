@@ -338,10 +338,23 @@ async fn open_with(aws: &Path, path: Option<OsString>, ssm: &SsmConfig, host: &s
     }
     #[cfg(unix)]
     cmd.process_group(0);
-    let mut child = cmd.spawn().map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => cli_missing(),
-        _ => AppError::Msg(format!("Couldn't run the AWS CLI ({}): {e}", aws.display())),
-    })?;
+    // "Text file busy": a file just written (the tests' fake CLI) can't run while a process forked meanwhile still holds it open for
+    // writing; that ends at once, so try again shortly
+    let mut busy = 0;
+    let mut child = loop {
+        match cmd.spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && busy < 10 => {
+                busy += 1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            r => {
+                break r.map_err(|e| match e.kind() {
+                    std::io::ErrorKind::NotFound => cli_missing(),
+                    _ => AppError::Msg(format!("Couldn't run the AWS CLI ({}): {e}", aws.display())),
+                })?;
+            }
+        }
+    };
     // Read the output for as long as the CLI runs (the plugin writes a line per connection; a full pipe would stop it)
     let tail = Arc::new(Mutex::new(String::new()));
     let heard = ender.heard.clone();
@@ -769,11 +782,13 @@ pub(crate) mod tests {
     /// and the session is ended on the AWS side
     #[tokio::test]
     async fn a_session_stuck_at_starting_says_so_and_is_terminated() {
-        let (dir, t) = open_fake("stuck", "db.internal", 5432, Duration::from_secs(2)).await;
+        // Long enough for the fake CLI to say "Starting session" on a loaded machine (with 2 s it sometimes hadn't yet, and the
+        // error was the one for a session that never started)
+        let (dir, t) = open_fake("stuck", "db.internal", 5432, Duration::from_secs(5)).await;
         let e = t.err().unwrap().to_string();
         assert_eq!(
             e,
-            "The AWS SSM session to i-0123456789abcdef0 started, but its data channel didn't open within 2s. Check the instance's SSM agent: it may have too many open sessions (they time out on their own)."
+            "The AWS SSM session to i-0123456789abcdef0 started, but its data channel didn't open within 5s. Check the instance's SSM agent: it may have too many open sessions (they time out on their own)."
         );
         gone(dir.path()).await;
         assert_eq!(terminated(dir.path()).await, [TERMINATED]);

@@ -279,6 +279,15 @@ async fn checks(kind: DbKind) {
     // At once: in two samples in a row (MySQL's process list isn't one snapshot: a statement that ends and the next one that
     // starts can both be in it)
     let (mut peak, mut last, mut conns) = (0, 0, 0);
+    // What the server showed when the most connections were open: said when a bound below fails (#274)
+    let list = match pg {
+        true => "select pid, state, application_name, left(coalesce(query, ''), 60) from pg_stat_activity where backend_type = 'client backend' and pid <> pg_backend_pid()",
+        false => "select id, command, time, coalesce(state, ''), left(coalesce(info, ''), 60) from information_schema.processlist where id <> connection_id() and user <> 'event_scheduler'",
+    };
+    let (mut seen, mut before_list) = (String::new(), String::new());
+    if let Ok(r) = run(list).await {
+        before_list = format!("{:?}", r.rows);
+    }
     let mut left = ids.clone();
     let t = Instant::now();
     while !left.is_empty() {
@@ -286,7 +295,13 @@ async fn checks(kind: DbKind) {
         let now = count(s.running).await;
         peak = peak.max(now.min(last));
         last = now;
-        conns = conns.max(count(s.connections).await - before);
+        let open = count(s.connections).await - before;
+        if (open > conns || now > 4)
+            && let Ok(r) = run(list).await
+        {
+            seen = format!("{now} running, {open} more: {:?}", r.rows);
+        }
+        conns = conns.max(open);
         left.retain(|id| match m.reply(*id, Duration::ZERO) {
             Some((err, t)) => {
                 assert!(!err, "{t}");
@@ -297,10 +312,10 @@ async fn checks(kind: DbKind) {
     }
     println!("{kind:?} {version}: 20 calls at once: {peak} statements running at once, {conns} more connections, all answered in {:?}", t.elapsed());
     // 4 at once; on a loaded CI runner one more shows in two samples in a row now and then (#274), never the 20 of before
-    assert!((1..=5).contains(&peak), "{peak} statements at once");
+    assert!((1..=5).contains(&peak), "{peak} statements at once; before {before_list}; at the most {seen}");
     // The server's 4, and what this test's own pool and the MCP server's housekeeping opened meanwhile (20 calls used to open 19
     // more)
-    assert!(conns <= 8, "{conns} more connections");
+    assert!(conns <= 8, "{conns} more connections; before {before_list}; at the most {seen}");
 
     // #263: the client goes away (stdin closes): the call is cancelled and the server exits
     m.query(&s.slow);
