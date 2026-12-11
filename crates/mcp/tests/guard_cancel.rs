@@ -168,8 +168,9 @@ async fn checks(kind: DbKind) {
     let mut cfg = server.cfg;
     (cfg.id, cfg.name, cfg.options.mcp) = ("load".into(), SOURCE.into(), Some("read".into()));
     st.save_connection(cfg, server.password, None).await.unwrap();
-    // The test's own connection: the fixture, and what the server says is running
-    let run = |q: &str| st.run_query("load".into(), q.into(), None, None);
+    // The test's own connection: the fixture, and what the server says is running. A console session, so one connection: the
+    // pool would open more for samples in quick succession, and the server would count them as the MCP server's (#274)
+    let run = |q: &str| st.run_query("load".into(), q.into(), None, Some("probe".into()));
     let count = async |q: &str| qurry_core::guard::impact_count(&run(q).await.unwrap_or_else(|e| panic!("{q}: {e}"))).unwrap_or_else(|| panic!("{q}"));
     let s = sql(kind);
     let pg = kind == DbKind::Postgres;
@@ -311,11 +312,9 @@ async fn checks(kind: DbKind) {
         });
     }
     println!("{kind:?} {version}: 20 calls at once: {peak} statements running at once, {conns} more connections, all answered in {:?}", t.elapsed());
-    // 4 at once; on a loaded CI runner one more shows in two samples in a row now and then (#274), never the 20 of before
-    assert!((1..=5).contains(&peak), "{peak} statements at once; before {before_list}; at the most {seen}");
-    // The server's 4, and what this test's own pool and the MCP server's housekeeping opened meanwhile (20 calls used to open 19
-    // more)
-    assert!(conns <= 8, "{conns} more connections; before {before_list}; at the most {seen}");
+    assert!((1..=4).contains(&peak), "{peak} statements at once; before {before_list}; at the most {seen}");
+    // The MCP server's 4, and a couple it may open meanwhile (20 calls used to open 19 more)
+    assert!(conns <= 6, "{conns} more connections; before {before_list}; at the most {seen}");
 
     // #263: the client goes away (stdin closes): the call is cancelled and the server exits
     m.query(&s.slow);
@@ -369,7 +368,8 @@ async fn cancelled_write(kind: DbKind) {
     let mut cfg = server.cfg;
     (cfg.id, cfg.name, cfg.options.mcp) = ("write".into(), SOURCE.into(), Some("write".into()));
     st.save_connection(cfg, server.password, None).await.unwrap();
-    let run = |q: &str| st.run_query("write".into(), q.into(), None, None);
+    // One connection for the test's own statements, as in checks
+    let run = |q: &str| st.run_query("write".into(), q.into(), None, Some("probe".into()));
     let count = async |q: &str| qurry_core::guard::impact_count(&run(q).await.unwrap_or_else(|e| panic!("{q}: {e}"))).unwrap_or_else(|| panic!("{q}"));
     let pg = kind == DbKind::Postgres;
     for q in ["drop table if exists qurry_mcp_write_d", "drop table if exists qurry_mcp_write_w", "create table qurry_mcp_write_d (n int primary key)", "create table qurry_mcp_write_w (n int primary key)"] {
