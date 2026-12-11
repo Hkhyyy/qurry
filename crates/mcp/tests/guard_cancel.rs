@@ -156,7 +156,11 @@ fn sql(kind: DbKind) -> Sql {
     }
 }
 
+/// The tests of this file count the statements and connections on their server: they run one at a time
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn checks(kind: DbKind) {
+    let _one = ONE_AT_A_TIME.lock().await;
     let Some(server) = qurry_core::testenv::server(kind) else { return };
     let dir = std::env::temp_dir().join(format!("qurry-mcp-load-{kind:?}-{}-{}", std::process::id(), std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()));
     let config = dir.join("config");
@@ -340,6 +344,7 @@ async fn mysql_guard_cancel_and_turns() {
 /// #263 review: an execute (--allow-write) the client cancels before its COMMIT stops on the server, rolls back and lets go of
 /// the rows it locked at once (it used to run on to its end, the rows locked meanwhile)
 async fn cancelled_write(kind: DbKind) {
+    let _one = ONE_AT_A_TIME.lock().await;
     let Some(server) = qurry_core::testenv::server(kind) else { return };
     let dir = std::env::temp_dir().join(format!("qurry-mcp-write-{kind:?}-{}-{}", std::process::id(), std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()));
     let config = dir.join("config");
