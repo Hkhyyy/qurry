@@ -26,6 +26,23 @@ pub fn redis_grid(d: &KeyDetail) -> Option<Grid> {
     Some(Grid::new(result))
 }
 
+/// Elements of a collection the value panel reads first (m reads more)
+const REDIS_PAGE: usize = 1000;
+
+/// What the value panel's title says of a value shown in part (#269), with the key that loads the rest; None when all of it is shown
+pub(crate) fn redis_part(d: &KeyDetail, shown: usize) -> Option<String> {
+    if !d.truncated {
+        return None;
+    }
+    Some(match d.ty.as_str() {
+        "string" => format!("preview of {:.1} MB · m whole value", d.length as f64 / (1 << 20) as f64),
+        _ => format!("{shown} of {} items · m more", d.length),
+    })
+}
+
+/// Why a previewed string can't be edited (the GUI's ⓘ)
+pub(crate) const REDIS_PREVIEW_READ_ONLY: &str = "Read-only preview: saving it would replace the value with its beginning. Press m to load the whole value first";
+
 impl App {
     /// The data source's Redis tab (one per source): opened, or switched to `db` (and `key`)
     pub fn open_redis(&mut self, conn: &str, db: String, key: Option<String>) {
@@ -220,8 +237,23 @@ impl App {
         }
     }
 
-    /// A key's value, Loading… in the value panel meanwhile (a newer pick's answer wins)
+    /// A key's value, Loading… in the value panel meanwhile (a newer pick's answer wins): a collection's first REDIS_PAGE
+    /// elements, a long string as its preview (#269)
     pub fn redis_load_key(&mut self, id: u64, key: String) {
+        self.redis_load(id, key, REDIS_PAGE, false)
+    }
+
+    /// m in the value panel, on a value shown in part: a previewed string whole, a collection's elements five times as many (the
+    /// GUI's Load whole value and Load more)
+    pub fn redis_load_more(&mut self, id: u64) {
+        let Some(TabKind::Redis(r)) = self.tab_mut(id).map(|t| &mut t.kind) else { return };
+        let Some((key, d)) = r.detail.as_ref().filter(|(_, d)| d.truncated) else { return };
+        let (key, string) = (key.clone(), d.ty == "string");
+        let shown = r.value.as_ref().map_or(0, |g| g.rows());
+        self.redis_load(id, key, if string { REDIS_PAGE } else { shown.max(REDIS_PAGE) * 5 }, string)
+    }
+
+    fn redis_load(&mut self, id: u64, key: String, limit: usize, whole: bool) {
         let Some(t) = self.tab_mut(id) else { return };
         let target = t.target.clone();
         if let TabKind::Redis(r) = &mut t.kind {
@@ -229,7 +261,7 @@ impl App {
         }
         let st = self.state.clone();
         let (k2, asked) = (key.clone(), target.clone());
-        self.spawn_wait(&target.clone(), WaitFor::Redis(id), async move { st.redis_key(target, k2, Some(1000)).await.map_err(app_err) }, move |a, res, seen| {
+        self.spawn_wait(&target.clone(), WaitFor::Redis(id), async move { st.redis_key(target, k2, Some(limit), whole).await.map_err(app_err) }, move |a, res, seen| {
             // A key of the database the tab showed before: its edits would go to the new one
             let Some(t) = a.tab_mut(id).filter(|t| t.target == asked) else { return };
             let TabKind::Redis(r) = &mut t.kind else { return };

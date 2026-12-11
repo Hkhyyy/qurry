@@ -33,6 +33,29 @@ impl App {
         self.tabs.iter().chain(self.workspaces.iter().filter_map(|w| w.saved.as_ref()).flat_map(|s| s.tabs.iter())).map(|t| t.id).collect()
     }
 
+    /// What runs on the servers in any tab (a console's run, a table's load, a load-more, a count) and how many of them are a
+    /// run with a statement that changes data: quitting stops them (#262)
+    pub(crate) fn running_statements(&self) -> (usize, usize) {
+        let all = self.tabs.iter().chain(self.workspaces.iter().filter_map(|w| w.saved.as_ref()).flat_map(|s| s.tabs.iter()));
+        let busy: Vec<&Tab> = all.filter(|t| !matches!(t.kind, TabKind::Redis(_)) && t.busy().is_some()).collect();
+        (busy.len(), busy.iter().filter(|t| matches!(&t.kind, TabKind::Console(c) if c.running && c.run_writes)).count())
+    }
+
+    /// The quit question's words about them (the GUI's, features/workspaces/quit.ts), or None when nothing runs
+    pub(crate) fn running_text(&self) -> Option<String> {
+        let (n, writes) = self.running_statements();
+        let lead = match n {
+            0 => return None,
+            1 => "1 statement is still running: quitting stops it.".to_string(),
+            _ => format!("{n} statements are still running: quitting stops them."),
+        };
+        Some(match writes {
+            0 => lead,
+            _ if n == 1 => format!("{lead} It may change data: what it has done so far is rolled back."),
+            _ => format!("{lead} {writes} of them may change data: what a stopped one has done so far is rolled back."),
+        })
+    }
+
     /// The quit key twice under 'terminal too small', where no question can show: drop every grid's unsaved edits and quit (open
     /// transactions roll back as the app ends)
     pub(crate) fn discard_and_quit(&mut self) {

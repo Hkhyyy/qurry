@@ -1,6 +1,6 @@
 //! What MCP reads from Redis (#224): one byte budget per read, measured on the server before it runs (STRLEN, HSTRLEN, MEMORY
 //! USAGE), and each value in the answer cut to VALUE_MAX, with values that aren't UTF-8 as base64. The app's own reads
-//! (console, value viewer) are redisdb's and aren't limited here
+//! of a key (the browser, Go to DDL) use the same limits in pages (redis_paged, #269); what a person types in the console isn't limited
 use crate::db::QueryResult;
 use crate::error::{AppError, AppResult};
 use crate::redisdb::{element_count, memory_usage, per_key, value_size, RedisConn};
@@ -17,7 +17,7 @@ pub const VALUE_MAX: usize = 64 << 10;
 const EXACT_ELEMENTS: i64 = 10_000;
 const MEMORY_SAMPLES: u32 = 1000;
 
-fn mb(n: i64) -> String {
+pub(crate) fn mb(n: i64) -> String {
     format!("{:.1} MB", n as f64 / (1 << 20) as f64)
 }
 
@@ -320,7 +320,7 @@ fn cut_cells(r: &mut QueryResult) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -374,7 +374,7 @@ mod tests {
     }
 
     /// A source on QURRY_TEST_REDIS (host:port), saved in a new config folder
-    async fn state(db: &str) -> Option<(std::sync::Arc<crate::app::AppState>, RedisConn)> {
+    pub(crate) async fn state(db: &str) -> Option<(std::sync::Arc<crate::app::AppState>, RedisConn)> {
         let addr = crate::testenv::var("QURRY_TEST_REDIS")?;
         let (host, port) = addr.rsplit_once(':').expect("QURRY_TEST_REDIS=host:port");
         let cfg: crate::store::ConnectionConfig = serde_json::from_value(json!({ "id": "rd", "name": "rd", "kind": "redis", "host": host, "port": port.parse::<u16>().unwrap(), "user": "", "database": db })).unwrap();

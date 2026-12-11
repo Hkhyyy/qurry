@@ -23,6 +23,7 @@ pub(crate) mod pg_text;
 pub(crate) mod plugin;
 pub(crate) mod read_limit;
 pub(crate) mod redis;
+pub mod redis_paged;
 pub mod redis_read;
 pub mod redisdb;
 

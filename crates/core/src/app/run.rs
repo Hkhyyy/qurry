@@ -64,12 +64,6 @@ impl AppState {
         r
     }
 
-    /// Wait until the reads that were dropped while they ran (a cancelled MCP call) had their statements cancelled on the server,
-    /// about 2 s at most: before the MCP server exits
-    pub async fn reads_stopped(&self) {
-        crate::backend::read_limit::stopped().await
-    }
-
     pub fn kind_of(&self, id: &str) -> AppResult<crate::store::DbKind> {
         let (base, _) = split_target(id);
         Ok(self.store.get(base)?.ok_or_else(|| AppError::Msg(format!("Data source not found: {base}")))?.kind)
@@ -655,8 +649,9 @@ impl AppState {
         crate::redisdb::key_names(&redis_pool(self, &id).await?, &prefix, max.min(200)).await
     }
 
-    pub async fn redis_key(&self, id: String, key: String, limit: Option<usize>) -> AppResult<crate::redisdb::KeyDetail> {
-        crate::redisdb::key_detail(&redis_pool(self, &id).await?, &key, limit.unwrap_or(1000)).await
+    /// The Redis browser's read of a key (redisdb::key_detail): `whole` reads a long string all of it, not its preview
+    pub async fn redis_key(&self, id: String, key: String, limit: Option<usize>, whole: bool) -> AppResult<crate::redisdb::KeyDetail> {
+        crate::redisdb::key_detail(&redis_pool(self, &id).await?, &key, limit.unwrap_or(1000), whole).await
     }
 
     /// Terminal: one line as is, like redis-cli

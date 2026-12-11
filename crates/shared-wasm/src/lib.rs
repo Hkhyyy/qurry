@@ -51,6 +51,12 @@ pub fn is_read(sql: &str, kind: JsValue) -> Result<bool, JsError> {
     Ok(qurry_shared::guard::is_read(sql, parse_kind(kind)?))
 }
 
+/// UI only: stopping a run of the statement may roll back a change (the quit question, qurry_shared::guard::changes_data)
+#[wasm_bindgen(js_name = changesData)]
+pub fn changes_data(sql: &str, kind: JsValue) -> Result<bool, JsError> {
+    Ok(qurry_shared::guard::changes_data(sql, parse_kind(kind)?))
+}
+
 /// UI only (core refuses it too): Export Data's All rows may run the statement again (a plain read)
 #[wasm_bindgen(js_name = rerunsAsRead)]
 pub fn reruns_as_read(sql: &str, kind: JsValue) -> Result<bool, JsError> {

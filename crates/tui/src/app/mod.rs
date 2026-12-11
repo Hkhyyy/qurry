@@ -44,6 +44,9 @@ pub use actions::{OPENER_FAILS, REPO_URL};
 pub use tables::Resize;
 pub use columns::COLUMNS;
 pub(crate) use tables::cut_note;
+pub(crate) use redis::{redis_part, REDIS_PREVIEW_READ_ONLY};
+#[cfg(test)]
+pub(crate) use redis::redis_grid;
 pub(crate) use palette::{is_search, scope_name};
 #[cfg(test)]
 pub(crate) use palette::sort_objects;
@@ -68,6 +71,8 @@ pub struct Console {
     pub stmts: Stmts,
     pub output: Vec<(bool, String)>,
     pub running: bool,
+    /// The run under way has a statement that isn't a plain read (the quit question says what stopping it does, #262)
+    pub run_writes: bool,
     pub tx_manual: bool,
     pub in_tx: bool,
     /// Open autocomplete list
@@ -277,7 +282,7 @@ pub const SERVER_WARNING: &str = "WARNING: ";
 impl Console {
     /// A new console's state around its editor and session
     pub fn new(editor: TextArea<'static>, session: String, output: Vec<(bool, String)>, tx_manual: bool) -> Self {
-        Console { editor, session, results: Default::default(), stmts: Default::default(), output, running: false, tx_manual, in_tx: false, complete: None, marks: Default::default(), assist: Default::default(), run_spans: Default::default(), run_error: None, joined: vec![], colors: Default::default(), params: Default::default(), schema: None }
+        Console { editor, session, results: Default::default(), stmts: Default::default(), output, running: false, run_writes: false, tx_manual, in_tx: false, complete: None, marks: Default::default(), assist: Default::default(), run_spans: Default::default(), run_error: None, joined: vec![], colors: Default::default(), params: Default::default(), schema: None }
     }
 
     /// Result tabs follow the script (#151): after an edit they follow their statements, and the caret entering another statement

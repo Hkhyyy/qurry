@@ -9,6 +9,7 @@ import { pendingItems, settlePending } from "../grid/askPending";
 import { editorApis, liveSql, setTabs, useTabsStore } from "../tabs/store";
 import { emptyLayout, Tab } from "../tabs/types";
 import { restoreWs, showLayout, wsJson } from "./layout";
+import { runningStatements, runningText } from "./quit";
 import { setCurWs, setWorkspaces, stash, useWorkspacesStore } from "./store";
 
 // Kept outside the hook: after a render error the window's error boundary mounts the app again (Recover), and the tabs must not be
@@ -39,15 +40,23 @@ export function useWorkspaces({ conns, setStatus }: { conns: ConnectionView[]; s
   const focused = useTabsStore((s) => s.focused);
   const workspaces = useWorkspacesStore((s) => s.workspaces);
   const curWs = useWorkspacesStore((s) => s.curWs);
-  /** Before closing the app or relaunching for an update: ask about uncommitted changes and save the open tabs */
+  /** Before closing the app or relaunching for an update: ask about unsaved edits, uncommitted changes and statements still running
+   *  (the app cancels those on the servers as it ends, #262), and save the open tabs */
   const readyToQuit = async () => {
-    // Every workspace's grids with pending edits, and its open transactions, in one question; with no edits, only the transactions
+    // Every workspace's grids with pending edits, its open transactions and its running statements in one question; with no
+    // edits, the transactions and the statements
     const tabs = allTabs();
     const inTx = tabs.filter((t) => t.inTx);
-    const edits = await settlePending(pendingItems(tabs), "quitting", { close: { rollback: inTx } });
+    const run = runningStatements(tabs);
+    const also = runningText(run);
+    const edits = await settlePending(pendingItems(tabs), "quitting", { close: { rollback: inTx }, also });
     if (edits === "stop") return false;
     const n = inTx.length;
-    if (edits === "none" && n && !(await ask(`${n} console(s) have uncommitted changes. Quit and roll them back?`, { okLabel: "Quit and Roll Back", danger: true }))) return false;
+    if (edits === "none" && (n || also)) {
+      const tx = n ? `${n} console(s) have uncommitted changes. Quit and roll them back?` : "";
+      const message = [also, tx].filter(Boolean).join("\n\n");
+      if (!(await ask(message, { okLabel: n ? "Quit and Roll Back" : "Quit", danger: n > 0 || run.writes > 0 }))) return false;
+    }
     saveWs();
     return true;
   };

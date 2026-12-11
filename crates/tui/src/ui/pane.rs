@@ -311,7 +311,12 @@ pub(super) fn draw_pane(f: &mut Frame, app: &mut App, idx: usize, body: Rect, fo
                 }
                 Some((key, d)) => {
                     let ttl = if d.ttl >= 0 { format!("TTL {}s", d.ttl / 1000) } else { "no TTL".into() };
-                    let title = format!(" {} {key} · {} · {} {} ", d.ty.to_uppercase(), ttl, d.length, if d.ty == "string" { "bytes" } else { "items" });
+                    // A part of the value (#269): how much of how much and the key that loads the rest, before the key's name (a long
+                    // name is what a narrow panel cuts)
+                    let title = match crate::app::redis_part(d, r.value.as_ref().map_or(0, |g| g.rows())) {
+                        Some(part) => format!(" {} {part} · {key} · {ttl} ", d.ty.to_uppercase()),
+                        None => format!(" {} {key} · {ttl} · {} {} ", d.ty.to_uppercase(), d.length, if d.ty == "string" { "bytes" } else { "items" }),
+                    };
                     match &mut r.value {
                         Some(g) => g.render(f, right, title, vf, color, &align),
                         None => {

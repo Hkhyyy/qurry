@@ -199,11 +199,12 @@ async fn main() -> std::io::Result<()> {
     if signalled.is_none() {
         let _ = tokio::time::timeout(STDIN_CLOSED_GRACE, async { while tasks.join_next().await.is_some() {} }).await;
     }
-    // Nobody reads the answers any more: stop the calls, and wait for their statements' cancels to reach the servers
+    // Nobody reads the answers any more: stop the calls, and wait for their statements' cancels to reach the servers (the apps'
+    // quit, AppState::cancel_running)
     running.lock().unwrap().clear();
     let _ = tokio::time::timeout(STOP_WITHIN, async {
         while tasks.join_next().await.is_some() {}
-        state.reads_stopped().await;
+        state.cancel_running().await;
     })
     .await;
     qurry_core::ssm::kill_all();

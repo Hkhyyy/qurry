@@ -13,7 +13,7 @@ import { commitNoticeTitle } from "../../lib/commitNotice";
 import { sharedOr } from "../../lib/shared";
 import { errorView } from "../../lib/errorText";
 import { cancelTableLoad, loadTableTab } from "../explorer/tableTab";
-import { askedStatements, explainAnalyzeAsk, explainAnalyzeNote, impactLine, isDdl, isRead, unsafeReason } from "../../lib/stmtKind";
+import { askedStatements, changesData, explainAnalyzeAsk, explainAnalyzeNote, impactLine, isDdl, isRead, unsafeReason } from "../../lib/stmtKind";
 import { explainSql } from "../../lib/explain";
 import { withoutComments } from "../../lib/sqlSplit";
 import { noticeLines } from "./notices";
@@ -231,7 +231,8 @@ export function useConsole({ conns, setStatus, refresh }: { conns: ConnectionVie
     }
     // Each statement's result goes to its own tab (lib/resultTabs). While running, Output shows the statements as they run (a pinned
     // tab being viewed stays)
-    updTab(tabId, (t) => ({ ...t, running: true, activeResult: t.results.some((r) => r.id === t.activeResult && r.pinned) ? t.activeResult : "output" }));
+    const runWrites = !explain && stmts.some((s) => changesData(kind, s));
+    updTab(tabId, (t) => ({ ...t, running: true, runWrites, activeResult: t.results.some((r) => r.id === t.activeResult && r.pinned) ? t.activeResult : "output" }));
     setStatus("Executing…");
     const cap = resultTabs();
     /** Put statement i's result in its tab (shown once the run ends); the entry it went to */
