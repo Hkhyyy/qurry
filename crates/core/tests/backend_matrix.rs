@@ -1547,8 +1547,10 @@ async fn pg_full_text_search_is_one_statement_per_table() {
     q(&st, "select pg_stat_statements_reset()").await;
     let hits = st.full_text_search(ID.into(), fts_schema("qm_fts_n")).await.unwrap();
     assert_eq!(hits.iter().map(|h| h.table.as_str()).collect::<Vec<_>>(), ["t7"]);
-    let sent = q(&st, "select sum(calls)::int8 from pg_stat_statements where query not like '%pg_stat_statements%'").await.rows[0][0].as_i64().unwrap();
-    assert!((31..=45).contains(&sent), "{sent} statements for 31 tables");
+    // The statements that read this test's tables: other tests run on the same server at the same time, so the server's whole
+    // count would hold theirs too (and the transaction control around them can't be told apart)
+    let sent = q(&st, "select coalesce(sum(calls), 0)::int8 from pg_stat_statements where query like '%qm_fts_n%' and query not like '%pg_stat_statements%'").await.rows[0][0].as_i64().unwrap();
+    assert!((31..=33).contains(&sent), "{sent} statements for 31 tables");
     q(&st, "drop schema qm_fts_n cascade").await;
 }
 
