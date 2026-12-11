@@ -250,6 +250,12 @@ pub fn production_manual() -> String {
     qurry_shared::errors::PRODUCTION_MANUAL.into()
 }
 
+/// What the first Manual console of a data source that isn't Production says (the TUI's words)
+#[wasm_bindgen(js_name = manualReads)]
+pub fn manual_reads() -> String {
+    qurry_shared::errors::MANUAL_READS.into()
+}
+
 /// Title of the notice for a failed Commit: "Commit outcome unknown" when the connection was lost during it, else "Commit failed"
 #[wasm_bindgen(js_name = commitFailedTitle)]
 pub fn commit_failed_title(msg: &str) -> String {

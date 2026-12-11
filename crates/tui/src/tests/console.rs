@@ -741,6 +741,36 @@ async fn production_console_starts_in_manual_and_says_so_once() {
     assert_eq!(h.app.status, "open for 5 min");
 }
 
+/// The first console of a data source that isn't Production to be in Manual says once that a plain SELECT doesn't open the
+/// transaction (#267): one that starts in Manual (the source's Transaction control), and one switched to it
+#[tokio::test]
+async fn a_manual_console_says_once_that_reads_open_no_transaction() {
+    let mut h = Harness::new().await;
+    let src = |id: &str, manual: bool| -> qurry_core::store::ConnectionConfig {
+        let mut c: qurry_core::store::ConnectionConfig = serde_json::from_value(serde_json::json!({
+            "id": id, "name": id, "kind": "postgres", "host": "127.0.0.1", "port": 1, "user": "u", "database": "d"
+        }))
+        .unwrap();
+        c.options.tx_manual = manual;
+        c
+    };
+    h.app.state.store.save(&src("m", true)).unwrap();
+    h.app.state.store.save(&src("a", false)).unwrap();
+    h.app.reload_conns();
+    h.settle().await;
+    let note = qurry_shared::errors::MANUAL_READS;
+    let told = |h: &Harness| console(h).output.iter().filter(|(_, l)| l == note).count();
+    h.app.open_console("m", None, None);
+    assert!(console(&h).tx_manual);
+    assert_eq!((told(&h), h.app.status.as_str()), (1, note));
+    h.app.open_console("m", None, None);
+    assert_eq!(told(&h), 0, "once per data source");
+    // A console in Auto says nothing until it is switched to Manual
+    h.app.open_console("a", None, None);
+    assert_eq!((console(&h).tx_manual, told(&h)), (false, 0));
+    assert!(h.app.tell_manual_reads("a") && !h.app.tell_manual_reads("a"), "the switch tells once");
+}
+
 /// Edit keys on a console result that can't be edited say why in the status line: the backend's reason, the generic text when it
 /// didn't check. In Manual mode it can be edited (Submit runs in the transaction)
 #[tokio::test]

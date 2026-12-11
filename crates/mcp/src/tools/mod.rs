@@ -75,7 +75,7 @@ impl Server {
             ),
             tool(
                 "search_objects",
-                "Fuzzy search database objects by name (Go to Database Object). Searches the default database of each data source, or the given one. Redis: keys whose name contains the query in any case (SCAN MATCH over up to 100,000 keys per database; notes says when it stopped before the end).",
+                "Fuzzy search database objects by name (Go to Database Object). Without data_source, searches the default database of each data source; with it, the given database or the ones its tree shows (at most 8). Redis: keys whose name contains the query in any case (SCAN MATCH over up to 100,000 keys per database; notes says when it stopped before the end).",
                 json!({
                     "query": { "type": "string", "description": "Name or fragment, e.g. 'usr_pay' or 'public.orders'" },
                     "data_source": { "type": "string", "description": "Limit to one data source (default: all)" },

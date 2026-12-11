@@ -40,6 +40,12 @@ pub struct SessionEntry {
     /// A statement that left it with state a new connection lacks ran in it since it was opened (session::session_state: SET,
     /// RESET, a temporary table …): that statement's kind. Only a new session clears it (a new console, a reconnect)
     pub(crate) changed: std::sync::Mutex<Option<String>>,
+    /// A statement that may leave it with something a new connection lacks ran in it (session::binds_session), or a Submit: its
+    /// connection stays for as long as the tab (release_idle)
+    pub(crate) bound: std::sync::atomic::AtomicBool,
+    /// Its schema was picked (session::picks_any_schema, or set again by new_session): release_idle keeps it for the tab's next
+    /// session, and closes the connection instead of giving it back to the pool with another schema
+    pub(crate) picked: std::sync::atomic::AtomicBool,
 }
 
 /// The clocks when they were last read (AppState::wakes), and how many times the Mac was found to have slept so far
@@ -85,6 +91,9 @@ pub struct AppState {
     lost_tx: std::sync::Mutex<HashMap<String, LostTx>>,
     /// Data source id → how many exports, imports, backups, restores and subset copies run on it (AppState::job_running)
     running: std::sync::Mutex<HashMap<String, usize>>,
+    /// Tab id → (its target, the schema it had picked) when its idle session gave its connection back (release_idle): its next
+    /// session picks it again (new_session)
+    released: std::sync::Mutex<HashMap<String, (String, String)>>,
     /// Tab id → Manual mode (keep the same mode when reconnecting opens a new session)
     pub tab_manual: std::sync::Mutex<HashMap<String, bool>>,
     /// Tab id → its results with more rows to load, oldest first, at most KEPT_RESULTS (#239): they outlive the tab session, so
@@ -153,7 +162,7 @@ impl AppState {
     pub fn new(store: Store, secret_file: crate::secrets::SecretFile) -> Self {
         let history = crate::history::History::new(&store.dir());
         let audit = crate::audit::Audit::new(&store.dir());
-        Self { history, audit, store, pools: RwLock::new(HashMap::new()), sessions: RwLock::new(HashMap::new()), tunnels: RwLock::new(HashMap::new()), connecting: Default::default(), secret_file, last_used: Default::default(), last_ping: Default::default(), lost_tx: Default::default(), running: Default::default(), tab_manual: Default::default(), more: Default::default(), paging: Default::default(), rereads: Default::default(), counting: Default::default(), runs: Default::default(), jobs: Default::default(), mcp: false, cut_grids: false, temporary: Default::default(), command_passwords: Default::default(), reminded: Default::default(), clock: Default::default(), housekept: Default::default(), reconnecting: Default::default(), quitting: Default::default() }
+        Self { history, audit, store, pools: RwLock::new(HashMap::new()), sessions: RwLock::new(HashMap::new()), tunnels: RwLock::new(HashMap::new()), connecting: Default::default(), secret_file, last_used: Default::default(), last_ping: Default::default(), lost_tx: Default::default(), running: Default::default(), released: Default::default(), tab_manual: Default::default(), more: Default::default(), paging: Default::default(), rereads: Default::default(), counting: Default::default(), runs: Default::default(), jobs: Default::default(), mcp: false, cut_grids: false, temporary: Default::default(), command_passwords: Default::default(), reminded: Default::default(), clock: Default::default(), housekept: Default::default(), reconnecting: Default::default(), quitting: Default::default() }
     }
 }
 
@@ -244,6 +253,7 @@ pub async fn housekeeping(state: &AppState) -> Vec<(String, String)> {
     // Not held below: closing a pool waits for its sessions' connections to come back
     drop(sessions);
     state.close_idle_rereads().await;
+    release_idle(state).await;
     for base in bases {
         // A stopped tunnel's port is free for anyone on this machine: don't let the pools (keep-alive) connect to it again
         let cfg = state.store.get(&base).ok().flatten();

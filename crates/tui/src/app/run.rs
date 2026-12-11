@@ -731,6 +731,13 @@ impl App {
                             }
                         }
                         a.status = format!("Transaction mode: {}", if manual { "Manual" } else { "Auto" });
+                        let conn = a.tab_mut(id).map(|t| t.conn.clone()).unwrap_or_default();
+                        if manual && a.tell_manual_reads(&conn) {
+                            a.status = qurry_shared::errors::MANUAL_READS.into();
+                            if let Some(TabKind::Console(c)) = a.tab_mut(id).map(|t| &mut t.kind) {
+                                c.log(false, qurry_shared::errors::MANUAL_READS.into());
+                            }
+                        }
                     }
                     Err(e) => a.status = e,
                 });

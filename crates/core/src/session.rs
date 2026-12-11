@@ -40,8 +40,6 @@ pub struct PgSession {
     pub in_tx: bool,
     /// A change ran in the open transaction (audit::is_change, as MySession::changed)
     changed: bool,
-    /// Production (Session::set_reads_outside_tx): in Manual mode a plain read before the transaction is open runs as in Auto
-    reads_outside_tx: bool,
     /// Last time the cursor was used (closed when unused for long). By the wall clock: an Instant stops while the Mac sleeps
     cursor_used: std::time::SystemTime,
     /// Whether the cursor was closed for being unused (reopened on load more)
@@ -302,6 +300,25 @@ pub(crate) fn changes_session(sql: &str, kind: crate::store::DbKind) -> bool {
     })
 }
 
+/// Whether the text may leave the session with something a new connection lacks or can't be given again, so a console that ran
+/// it keeps its connection (app::release_idle, #268): anything but a read, transaction control or a schema pick. Wider than
+/// session_state: a row change too (currval, LAST_INSERT_ID(), ROW_COUNT() are the connection's), and a setting that only tunes
+/// (a statement_timeout the user set must not go away)
+pub(crate) fn binds_session(sql: &str, kind: crate::store::DbKind) -> bool {
+    crate::sql::split_statements(sql, kind).into_iter().any(|(a, b)| {
+        let one = &sql[a..b];
+        let s = strip_comments_lead(one);
+        let first = s.split(|c: char| !c.is_alphanumeric() && c != '_').find(|w| !w.is_empty()).unwrap_or("");
+        let tx = ["begin", "start", "commit", "rollback", "end", "abort", "savepoint", "release"].contains(&first);
+        !first.is_empty() && !tx && !picks_schema(one) && (sets_session(one, kind) || !crate::guard::is_read(one, kind))
+    })
+}
+
+/// Whether a statement of the text picks the schema (picks_schema): the tab's next session after app::release_idle gets it again
+pub(crate) fn picks_any_schema(sql: &str, kind: crate::store::DbKind) -> bool {
+    crate::sql::split_statements(sql, kind).into_iter().any(|(a, b)| picks_schema(&sql[a..b]))
+}
+
 /// One statement that only picks the schema (SET / RESET search_path, USE): Session::reopen sets it again, and Manual mode runs it
 /// outside the transaction (PgSession::run_inner), so a Roll back doesn't undo it
 fn picks_schema(sql: &str) -> bool {
@@ -311,8 +328,8 @@ fn picks_schema(sql: &str) -> bool {
     (first == "use" && words.next().is_none()) || (["set", "reset"].contains(&first) && second == "search_path")
 }
 
-/// A read that takes no row locks (guard::is_read: no side-effect call either), and no transaction statement or SET: on Production
-/// it doesn't open Manual mode's transaction (Session::set_reads_outside_tx)
+/// A read that takes no row locks (guard::is_read: no side-effect call either), and no transaction statement or SET: it doesn't
+/// open Manual mode's transaction (PgSession::reading_first)
 pub(crate) fn plain_read(sql: &str, kind: crate::store::DbKind) -> bool {
     let s = strip_comments_lead(sql);
     let word = s.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
@@ -320,7 +337,7 @@ pub(crate) fn plain_read(sql: &str, kind: crate::store::DbKind) -> bool {
     !tx && crate::guard::is_read(sql, kind) && !crate::guard::locks_rows(sql, kind)
 }
 
-/// A read run outside the console's transaction (Session::set_reads_outside_tx) runs in a read-only one, so a function in it that
+/// A read run outside the console's transaction (PgSession::reading_first) runs in a read-only one, so a function in it that
 /// writes can't commit by itself: the server refuses it (PostgreSQL 25006, MySQL 1792), and the error says how to run it
 pub(crate) fn read_first_refused(e: AppError) -> AppError {
     read_only_refused(e, qurry_shared::errors::READ_FIRST_WROTE)
@@ -357,7 +374,7 @@ impl PgSession {
     pub async fn open(pool: &PgPool) -> AppResult<Self> {
         let mut conn = pool.acquire().await?;
         let pid: i32 = sqlx::query_scalar("select pg_backend_pid()").fetch_one(&mut *conn).await?;
-        Ok(Self { conn, pid, cursor_open: false, cursor_sql: String::new(), columns: Vec::new(), origins: Vec::new(), manual: false, in_tx: false, changed: false, reads_outside_tx: false, cursor_used: std::time::SystemTime::now(), idle_closed: false, fetched: 0, zone: None, zone_set: false, abandoned: false, cut: 0, cut_cols: Vec::new(), cut_at: 0, reread: false, restore_path: None, probing: false, text_wrap: None })
+        Ok(Self { conn, pid, cursor_open: false, cursor_sql: String::new(), columns: Vec::new(), origins: Vec::new(), manual: false, in_tx: false, changed: false, cursor_used: std::time::SystemTime::now(), idle_closed: false, fetched: 0, zone: None, zone_set: false, abandoned: false, cut: 0, cut_cols: Vec::new(), cut_at: 0, reread: false, restore_path: None, probing: false, text_wrap: None })
     }
 
     /// keep-alive: so idle session connections are not dropped
@@ -366,8 +383,8 @@ impl PgSession {
     }
 
     /// Whether a user-opened transaction exists (Manual mode once a statement opened it, or BEGIN run directly in Auto). The cursor
-    /// then only uses savepoints and never ends the user's transaction with COMMIT/ROLLBACK. A read that runs before it (Production,
-    /// reads_outside_tx) has a cursor transaction of its own, as in Auto
+    /// then only uses savepoints and never ends the user's transaction with COMMIT/ROLLBACK. A read that runs before it
+    /// (reading_first) has a cursor transaction of its own, as in Auto
     fn user_tx(&self) -> bool {
         self.in_tx
     }
@@ -381,7 +398,8 @@ impl PgSession {
         }
     }
 
-    /// In Auto mode, close cursors unused for long and end the transaction (Manual is left alone since it is the user's transaction).
+    /// Close a cursor unused for long and end its transaction: in Auto mode, and that of a read run before Manual mode's
+    /// transaction opened (reading_first). A cursor in the user's transaction is left alone.
     /// Within 5s, like the keep-alive ping: through a tunnel that stopped forwarding it would wait forever, holding the session
     /// and housekeeping (keep-alive and auto-disconnect of every source). → whether it closed one; None when the close didn't
     /// answer in time (the session is then given up: app::housekeeping)
@@ -502,7 +520,7 @@ impl PgSession {
         if !self.in_tx {
             self.changed = false;
         }
-        // Production: a plain read doesn't open the Manual transaction (Session::set_reads_outside_tx)
+        // A plain read doesn't open the Manual transaction (reading_first)
         let read_first = self.reading_first() && plain_read(sql, crate::store::DbKind::Postgres);
         // Before (its own rows, e.g. `select set_config('TimeZone', …), now()`, read it anew) and after (a SET has no rows)
         let (sets, ends) = zone_change(sql);
@@ -524,10 +542,13 @@ impl PgSession {
         if read_first { r.map_err(read_first_refused) } else { r }
     }
 
-    /// Manual mode on Production with no transaction open yet: a plain read runs in a read-only transaction of its own
-    /// (Session::set_reads_outside_tx)
+    /// Manual mode with no transaction open yet (#106 on Production, #267 everywhere): a plain read (plain_read) runs as in Auto,
+    /// in a read-only transaction of its own that ends with it (its cursor's after CURSOR_IDLE), and the transaction opens at the
+    /// first other statement. So a forgotten SELECT holds no snapshot (VACUUM) or table locks (an ALTER TABLE would wait behind
+    /// them, and every query behind it) until someone commits, and nothing shows as pending; a change still stays pending until
+    /// Commit / Roll back. A BEGIN typed first opens the transaction as before, for reads that must see one snapshot
     fn reading_first(&self) -> bool {
-        self.manual && !self.in_tx && self.reads_outside_tx
+        self.manual && !self.in_tx
     }
 
     async fn run_inner(&mut self, sql: &str, limit: usize, read_first: bool) -> AppResult<QueryResult> {
@@ -1055,13 +1076,30 @@ impl Session {
             Session::Redis(_) | Session::Plugin(_) => None,
         }?;
         if schema {
-            m.schema = match self {
-                Session::Pg(s) => sqlx::query_scalar("select current_setting('search_path')").persistent(false).fetch_one(&mut *s.conn).await.ok(),
-                Session::My(s) => s.database().await,
-                _ => None,
-            };
+            m.schema = self.schema().await;
         }
         Some(m)
+    }
+    /// The console's schema: PostgreSQL search_path, MySQL database() ("" when none is selected). None: it couldn't be read
+    pub(crate) async fn schema(&mut self) -> Option<String> {
+        match self {
+            Session::Pg(s) => sqlx::query_scalar("select current_setting('search_path')").persistent(false).fetch_one(&mut *s.conn).await.ok(),
+            Session::My(s) => s.database().await,
+            _ => None,
+        }
+    }
+    /// Pick `schema` (Session::schema of the tab's session before this one: app::release_idle) on this new session
+    pub(crate) async fn set_schema(&mut self, schema: &str) -> AppResult<()> {
+        match self {
+            Session::Pg(s) => sqlx::query("select pg_catalog.set_config('search_path', $1, false)").bind(schema).persistent(false).execute(&mut *s.conn).await.map(|_| ())?,
+            Session::My(s) => s.use_database(schema).await?,
+            Session::Redis(_) | Session::Plugin(_) => {}
+        }
+        Ok(())
+    }
+    /// Whether a server-side cursor is open in it (PostgreSQL; a MySQL result's pages are statements of their own)
+    pub(crate) fn holds_cursor(&self) -> bool {
+        matches!(self, Session::Pg(s) if s.cursor_open)
     }
     /// Whether the open transaction wrote anything, as the server says (#239): PostgreSQL gives a transaction an id at its first
     /// write (txid_current_if_assigned, 12+), MySQL counts the rows it changed (information_schema.innodb_trx, which needs the
@@ -1143,17 +1181,6 @@ impl Session {
             Session::Pg(s) => s.in_tx && s.changed,
             Session::My(s) => s.in_tx && s.changed,
             Session::Redis(_) | Session::Plugin(_) => false,
-        }
-    }
-    /// Production (#106 review): in Manual mode, a plain read (plain_read) run while no transaction is open runs as in Auto, in a
-    /// transaction of its own that ends with it, and the transaction opens at the first other statement. So reading a production
-    /// server holds no snapshot or table locks (an ALTER TABLE would wait behind them, and every query behind it), and nothing
-    /// shows as pending; a change still stays pending until Commit / Roll back. A BEGIN typed first opens it as before
-    pub fn set_reads_outside_tx(&mut self, on: bool) {
-        match self {
-            Session::Pg(s) => s.reads_outside_tx = on,
-            Session::My(s) => s.reads_outside_tx = on,
-            Session::Redis(_) | Session::Plugin(_) => {}
         }
     }
     /// How the last statement ended the open MySQL transaction by itself (MySession::ended)
@@ -1249,6 +1276,43 @@ mod tests {
     use serde_json::Value;
     use crate::db::{connect, Pool};
 
+    /// #268: what keeps a console's connection when it sits unused (app::release_idle): anything that may leave the session with
+    /// something a new connection lacks; reads, transaction control and a schema pick don't
+    #[test]
+    fn what_binds_a_console_to_its_connection() {
+        use crate::store::DbKind::{Mysql, Postgres};
+        for (sql, kind) in [
+            ("select * from t order by id", Postgres),
+            ("-- a note\nselect 1; select 2", Postgres),
+            ("begin; select 1; commit", Postgres),
+            ("start transaction", Mysql),
+            ("set search_path to s, public", Postgres),
+            ("use shop", Mysql),
+            ("show tables", Mysql),
+            ("explain select 1", Postgres),
+        ] {
+            assert!(!binds_session(sql, kind), "{sql}");
+        }
+        for (sql, kind) in [
+            ("set statement_timeout = '7s'", Postgres),
+            ("select set_config('app.user', 'x', false)", Postgres),
+            ("select pg_advisory_lock(1)", Postgres),
+            ("select nextval('s')", Postgres),
+            ("insert into t values (1)", Postgres),
+            ("create temp table x (a int)", Postgres),
+            ("listen events", Postgres),
+            ("prepare p as select 1", Postgres),
+            ("select 1; set work_mem = '1GB'", Postgres),
+            ("select get_lock('a', 1)", Mysql),
+            ("select @v := 1", Mysql),
+            ("lock tables t read", Mysql),
+            ("call p()", Mysql),
+        ] {
+            assert!(binds_session(sql, kind), "{sql}");
+        }
+        assert!(picks_any_schema("select 1; set search_path to s", Postgres) && !picks_any_schema("select 1", Postgres));
+    }
+
     /// MCP execute path: the server refuses two statements in one prepared item (nothing runs)
     #[tokio::test]
     #[ignore]
@@ -1318,7 +1382,8 @@ mod tests {
         s.set_manual(true).await.unwrap();
         let r = s.run(&qurry_shared::sql::search_path_sql("qurry_switch_s"), 500).await.unwrap();
         assert!(!r.in_transaction && !s.in_tx);
-        assert!(s.run("select 1", 500).await.unwrap().in_transaction, "the next statement opens the transaction");
+        assert!(!s.run("select 1", 500).await.unwrap().in_transaction, "a plain read opens none either (#267)");
+        assert!(s.run("create temp table qurry_switch_t (a int)", 500).await.unwrap().in_transaction, "the next change opens the transaction");
         s.rollback_tx().await.unwrap();
         assert_eq!(s.run("select current_schema()", 500).await.unwrap().rows[0][0], Value::from("qurry_switch_s"));
         // Another SET still opens it
