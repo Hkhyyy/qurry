@@ -69,7 +69,17 @@ pub struct PgSession {
     /// The statement the cursor is of has such a column: declared through the wrap, whatever the cut (rewrap). With its text,
     /// so the next run of it is declared so at once
     text_wrap: Option<String>,
+    /// The settings set in the session when it opened (SESSION_SETTINGS: the startup script's, the Time zone option's), which
+    /// holds_state compares with. None: the server couldn't say (a PostgreSQL-compatible one without pg_settings)
+    settings: Option<String>,
 }
+
+/// The session's settings with source `session` (SET, set_config(…, false)), but the schema (picked again: app::release_idle)
+const SESSION_SETTINGS: &str = "coalesce((select string_agg(name || '=' || setting, E'\\n' order by name) from pg_catalog.pg_settings where source = 'session' and name <> 'search_path'), '')";
+
+/// A custom setting (`app.tenant`) isn't in pg_settings: the names a function of the database sets (`set_config('app.tenant', …)`,
+/// `SET app.tenant …`) are read from their bodies, and one with a value in the session counts (PgSession::holds_state)
+const CUSTOM_SET: &str = r"(?:set_config\s*\(\s*'|\mset\s+(?:session\s+)?)([a-z_][a-z0-9_$]*\.[a-z0-9_$.]+)";
 
 /// How a cursor wrapped by cut_projection reads a column
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -379,8 +389,30 @@ fn strip_trailing_semicolon(sql: &str) -> &str {
 impl PgSession {
     pub async fn open(pool: &PgPool) -> AppResult<Self> {
         let mut conn = pool.acquire().await?;
-        let pid: i32 = sqlx::query_scalar("select pg_backend_pid()").fetch_one(&mut *conn).await?;
-        Ok(Self { conn, pid, cursor_open: false, cursor_sql: String::new(), columns: Vec::new(), origins: Vec::new(), manual: false, in_tx: false, changed: false, cursor_used: std::time::SystemTime::now(), idle_closed: false, fetched: 0, zone: None, zone_set: false, abandoned: false, cut: 0, cut_cols: Vec::new(), cut_at: 0, reread: false, restore_path: None, probing: false, text_wrap: None })
+        // The settings in the same round trip; a server that can't answer them still opens the session
+        let (pid, settings) = match sqlx::query(&format!("select pg_backend_pid(), {SESSION_SETTINGS}")).persistent(false).fetch_one(&mut *conn).await {
+            Ok(r) => (r.try_get::<i32, _>(0)?, r.try_get::<String, _>(1).ok()),
+            Err(sqlx::Error::Database(_)) => (sqlx::query_scalar("select pg_backend_pid()").fetch_one(&mut *conn).await?, None),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Self { conn, pid, cursor_open: false, cursor_sql: String::new(), columns: Vec::new(), origins: Vec::new(), manual: false, in_tx: false, changed: false, cursor_used: std::time::SystemTime::now(), idle_closed: false, fetched: 0, zone: None, zone_set: false, abandoned: false, cut: 0, cut_cols: Vec::new(), cut_at: 0, reread: false, restore_path: None, probing: false, text_wrap: None, settings })
+    }
+
+    /// Session::holds_state, in one round trip: a setting changed since it opened (a custom one set: CUSTOM_SET), an advisory
+    /// lock, a temporary table, LISTEN, a cursor or an SQL-level prepared statement
+    async fn holds_state(&mut self) -> bool {
+        let Some(settings) = &self.settings else { return true };
+        let sql = format!(
+            "select {SESSION_SETTINGS} <> $1 \
+             or exists (select from pg_catalog.pg_locks where pid = pg_catalog.pg_backend_pid() and locktype = 'advisory') \
+             or exists (select from pg_catalog.pg_class where relnamespace = pg_catalog.pg_my_temp_schema()) \
+             or exists (select from pg_catalog.pg_listening_channels()) \
+             or exists (select from pg_catalog.pg_cursors where name <> '') \
+             or exists (select from pg_catalog.pg_prepared_statements where from_sql) \
+             or exists (select from (select distinct m[1] as n from pg_catalog.pg_proc p, pg_catalog.regexp_matches(p.prosrc, $2, 'gi') m where p.oid >= 16384) c \
+                        where coalesce(pg_catalog.current_setting(c.n, true), '') <> '')"
+        );
+        sqlx::query_scalar(&sql).bind(settings).bind(CUSTOM_SET).persistent(false).fetch_one(&mut *self.conn).await.unwrap_or(true)
     }
 
     /// keep-alive: so idle session connections are not dropped
@@ -1108,6 +1140,15 @@ impl Session {
             Session::Redis(_) | Session::Plugin(_) => {}
         }
         Ok(())
+    }
+    /// Whether the session holds something a new connection lacks that its statements' text didn't show (app::release_idle,
+    /// #268): what a function called by a read left. true when the server can't say
+    pub(crate) async fn holds_state(&mut self) -> bool {
+        match self {
+            Session::Pg(s) => s.holds_state().await,
+            Session::My(s) => s.holds_state().await,
+            Session::Redis(_) | Session::Plugin(_) => true,
+        }
     }
     /// Whether a server-side cursor is open in it (PostgreSQL; a MySQL result's pages are statements of their own)
     pub(crate) fn holds_cursor(&self) -> bool {

@@ -390,6 +390,20 @@ impl MySession {
         let _ = self.conn.execute("select 1").await;
     }
 
+    /// Session::holds_state, in one round trip: a user variable or a user lock (GET_LOCK) of this connection, as
+    /// performance_schema has them. It can't say (true) on MariaDB, without the privilege, with performance_schema off or this
+    /// thread not instrumented, or when user locks aren't instrumented (MySQL 5.7's default)
+    pub(crate) async fn holds_state(&mut self) -> bool {
+        if self.mariadb {
+            return true;
+        }
+        let sql = "select (select count(*) from performance_schema.threads where processlist_id = connection_id()) = 0 \
+                   or exists (select 1 from performance_schema.user_variables_by_thread v join performance_schema.threads t on t.thread_id = v.thread_id where t.processlist_id = connection_id()) \
+                   or exists (select 1 from performance_schema.metadata_locks l join performance_schema.threads t on t.thread_id = l.owner_thread_id where t.processlist_id = connection_id() and l.object_type = 'USER LEVEL LOCK') \
+                   or not exists (select 1 from performance_schema.setup_instruments where name = 'wait/lock/metadata/sql/mdl' and enabled = 'YES')";
+        sqlx::query_scalar::<_, i64>(sql).persistent(false).fetch_one(&mut *self.conn).await.map_or(true, |n| n != 0)
+    }
+
     /// Session::check. A statement that runs nothing, not the protocol's ping: sqlx reads past a statement's answer that was left
     /// unread when its caller gave up waiting (the check's time limit), but not past a ping's, which the next statement would take
     /// for its own answer. So a session whose check was slow is still usable
