@@ -176,7 +176,21 @@ mod tests {
         assert_eq!(st.cancel_running().await, 3);
         let took = t.elapsed();
         assert!(took < QUIT_CANCEL, "{took:?}");
-        assert_eq!(running().await, 0, "nothing of ours runs {took:?} after quitting");
+        // A cancel is a signal: the server ends the statement at its next check, a moment later under load (a count is cancelled
+        // once; quitting doesn't wait for it to end). Within QUIT_CANCEL in all nothing of ours runs any more
+        for _ in 0..20 {
+            if running().await == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        if running().await != 0 {
+            let list = match my {
+                true => probe.replacen("count(*)", "group_concat(concat(id, ' ', command, ' ', time, 's: ', left(info, 80)) separator ' | ')", 1),
+                false => probe.replacen("count(*)", "string_agg(pid || ' ' || coalesce(wait_event, '-') || ' ' || (now() - query_start)::text || ': ' || left(query, 80), ' | ')", 1),
+            };
+            panic!("still running {took:?} after quitting: {:?}", q(&list, None).await.unwrap().rows);
+        }
         // MySQL's sleep() answers 1 when it was killed rather than fail
         for r in [a.await.unwrap(), b.await.unwrap()] {
             assert!(my || r.is_err(), "{r:?}");
