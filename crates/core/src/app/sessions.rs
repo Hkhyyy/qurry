@@ -42,6 +42,55 @@ pub(super) const SESSION_IDLE: std::time::Duration = std::time::Duration::from_s
 /// How long that check and the keep-alive ping of a session wait for an answer
 pub(super) const SESSION_PING: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How long a console's session may sit unused before its connection goes back to the pool (release_idle, #268): as long as an
+/// unread result keeps its cursor
+pub(super) const SESSION_RELEASE: std::time::Duration = session::CURSOR_IDLE;
+
+/// Console sessions unused for SESSION_RELEASE give their connection back (#268: 20 consoles held 20 connections for as long as
+/// they were open), when the tab's next statement can't tell: no transaction or cursor open, nothing ran in it that a new
+/// connection lacks (SessionEntry::bound), and its result with more rows can be reopened (reopen_refused), as after a
+/// reconnect. The next statement opens a session again (new_session), in Manual when the tab is, in the schema it had picked. A
+/// picked schema's connection is closed, not pooled: the pool's connections keep their own
+pub(super) async fn release_idle(state: &AppState) {
+    let idle: Vec<_> = {
+        let all = state.sessions.read().await;
+        let unused = all.iter().filter(|(_, e)| !e.bound.load(SeqCst) && idle_for(*e.used.lock().unwrap(), SESSION_RELEASE));
+        unused.map(|(t, e)| (t.clone(), e.conn_id.clone(), e.session.clone(), e.housekept.clone(), e.picked.load(SeqCst))).collect()
+    };
+    for (tab, conn_id, sess, flag, picked) in idle {
+        // Busy, or in a transaction: not idle
+        let Ok(mut s) = sess.try_lock() else { continue };
+        let Some(_held) = Housekept::hold(&flag, &s) else { continue };
+        if !matches!(*s, Session::Pg(_) | Session::My(_)) || s.holds_cursor() || !state.reopens(&tab, &mut s).await {
+            continue;
+        }
+        let schema = match picked {
+            // One that can't be read or set again ("" = no database selected) keeps its connection
+            true => match tokio::time::timeout(SESSION_PING, s.schema()).await {
+                Ok(Some(schema)) if !schema.is_empty() => Some(schema),
+                _ => continue,
+            },
+            false => None,
+        };
+        {
+            let mut all = state.sessions.write().await;
+            // Nobody took it meanwhile: a run clones it under the read lock, so only the map and this hold it
+            if !all.get(&tab).is_some_and(|e| std::sync::Arc::ptr_eq(&e.session, &sess) && std::sync::Arc::strong_count(&sess) == 2) {
+                continue;
+            }
+            all.remove(&tab);
+            if let Some(schema) = schema {
+                state.released.lock().unwrap().insert(tab.clone(), (conn_id.clone(), schema));
+            }
+        }
+        match picked {
+            true => s.abandon(),
+            false => s.discard().await,
+        }
+        crate::log!("[qurry] the console session of {tab} on {conn_id} sat unused for {}s; its connection was {}", SESSION_RELEASE.as_secs(), if picked { "closed" } else { "given back to the pool" });
+    }
+}
+
 /// A console's session, as its next use finds it (tab_session)
 pub(super) enum TabSession {
     Open(std::sync::Arc<tokio::sync::Mutex<Session>>, String),
@@ -190,6 +239,15 @@ pub(super) async fn new_session(state: &AppState, id: &str, tab_id: &str, stale:
     }
     // Opening one runs nothing of the user's: through a tunnel that stopped forwarding, it opens again on a new one
     let mut s = with_pool_after(state, id, stale, true, |p| async move { Session::open(&p).await }).await?;
+    // The schema the tab's session had picked before it gave its connection back (release_idle)
+    let schema = state.released.lock().unwrap().get(tab_id).filter(|(c, _)| c == id).map(|(_, s)| s.clone());
+    // One that is gone (a dropped MySQL database) says so once; the next statement then runs in the default one
+    if let Some(schema) = &schema
+        && let Err(e) = s.set_schema(schema).await
+    {
+        state.released.lock().unwrap().remove(tab_id);
+        return Err(e);
+    }
     // If the tab is Manual, the new session is Manual too (silently becoming Auto after a reconnect would commit the next change right away)
     if state.tab_manual.lock().unwrap().get(tab_id).copied().unwrap_or(false) {
         s.set_manual(true).await?;
@@ -202,7 +260,7 @@ pub(super) async fn new_session(state: &AppState, id: &str, tab_id: &str, stale:
         s.discard().await;
         return Ok(first);
     }
-    let entry = SessionEntry { conn_id: id.to_string(), pid: s.backend_id(), session: std::sync::Arc::new(tokio::sync::Mutex::new(s)), used: std::sync::Mutex::new(std::time::SystemTime::now()), housekept: Default::default(), changed: Default::default() };
+    let entry = SessionEntry { conn_id: id.to_string(), pid: s.backend_id(), session: std::sync::Arc::new(tokio::sync::Mutex::new(s)), used: std::sync::Mutex::new(std::time::SystemTime::now()), housekept: Default::default(), changed: Default::default(), bound: Default::default(), picked: schema.is_some().into() };
     let arc = entry.session.clone();
     let replaced = all.insert(tab_id.to_string(), entry);
     drop(all);
@@ -292,6 +350,7 @@ impl AppState {
 
     pub async fn close_session(&self, tab_id: String) -> AppResult<()> {
         self.tab_manual.lock().unwrap().remove(&tab_id);
+        self.released.lock().unwrap().remove(&tab_id);
         self.lost_tx.lock().unwrap().remove(&tab_id);
         self.more.lock().unwrap().remove(&tab_id);
         self.close_rereads(|t, _| t == tab_id).await;
@@ -962,5 +1021,192 @@ mod tests {
     #[ignore]
     async fn manual_read_holds_nothing_mysql() {
         manual_read_holds_nothing(crate::store::DbKind::Mysql).await;
+    }
+
+    /// #268: consoles left unused give their connection back (each held one until its tab closed), and the tab can't tell: its
+    /// result loads its next rows, its picked schema and Manual mode are there again. A console with a transaction open, or in
+    /// which anything but reads ran (a SET, a change), keeps its connection
+    async fn idle_consoles_give_their_connection_back(kind: crate::store::DbKind) {
+        let Some(crate::testenv::Server { cfg, password }) = crate::testenv::server(kind) else { return };
+        let my = kind == crate::store::DbKind::Mysql;
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::open_state(Some(dir.path().to_path_buf())).unwrap();
+        st.save_connection(ConnectionConfig { id: "d".into(), name: "dev".into(), ..cfg }, password, None).await.unwrap();
+        let q = |sql: &str, tab: &str| st.run_query("d".into(), sql.into(), None, Some(tab.into()));
+        // A table by its bare name in another schema (MySQL: database), which only a console that picked it finds
+        let other = "qurry_idle_other";
+        let (make, pick) = match my {
+            true => (format!("create database if not exists {other}"), format!("use {other}")),
+            false => (format!("create schema if not exists {other}"), format!("set search_path to {other}, public")),
+        };
+        for sql in [
+            "drop table if exists qurry_idle",
+            "create table qurry_idle (id int primary key, t varchar(20))",
+            &rows_sql("qurry_idle", 600),
+            &make,
+            &format!("drop table if exists {other}.only_here"),
+            &format!("create table {other}.only_here (id int primary key)"),
+        ] {
+            q(sql, "setup").await.unwrap();
+        }
+        st.close_session("setup".into()).await.unwrap();
+        let read = "select * from qurry_idle order by id";
+        let readers: Vec<String> = (0..10).map(|i| format!("r{i}")).collect();
+        for t in &readers {
+            assert!(q(read, t).await.unwrap().truncated);
+        }
+        // A read first: MySQL answers a DATABASE() prepared before the USE with the database it was prepared in
+        assert!(q(read, "pick").await.unwrap().truncated);
+        q(&pick, "pick").await.unwrap();
+        q("select count(*) from only_here", "pick").await.unwrap();
+        st.set_tx_mode("d".into(), "manual".into(), true).await.unwrap();
+        q("select 1", "manual").await.unwrap();
+        q("begin", "tx").await.unwrap();
+        q(if my { "set session wait_timeout = 7000" } else { "set statement_timeout = '7s'" }, "set").await.unwrap();
+        q("update qurry_idle set t = 'y' where id = 1", "wrote").await.unwrap();
+        let ids = async |tabs: &[&str]| -> Vec<i64> {
+            let all = st.sessions.read().await;
+            tabs.iter().map(|t| all.get(*t).unwrap().pid).collect()
+        };
+        let picked_pid = ids(&["pick"]).await[0];
+        let kept = ids(&["tx", "set", "wrote"]).await;
+        assert_eq!(st.sessions.read().await.len(), 15);
+        housekeeping(&st).await;
+        assert_eq!(st.sessions.read().await.len(), 15, "used a moment ago: all stay");
+        // A minute later
+        let long = session::CURSOR_IDLE + std::time::Duration::from_secs(1);
+        for e in st.sessions.read().await.values() {
+            *e.used.lock().unwrap() -= long;
+            e.session.lock().await.age_cursor(long);
+        }
+        housekeeping(&st).await;
+        let mut left: Vec<String> = st.sessions.read().await.keys().cloned().collect();
+        left.sort();
+        assert_eq!(left, ["set", "tx", "wrote"], "the consoles that only read gave their connection back");
+        assert_eq!(ids(&["tx", "set", "wrote"]).await, kept);
+        // The picked schema's connection is closed, not pooled with another schema
+        let alive = match my {
+            true => format!("select count(*) from information_schema.processlist where id = {picked_pid}"),
+            false => format!("select count(*) from pg_stat_activity where pid = {picked_pid}"),
+        };
+        let mut gone = false;
+        for _ in 0..50 {
+            gone = st.run_query("d".into(), alive.clone(), None, None).await.unwrap().rows[0][0].to_string().trim_matches('"') == "0";
+            if gone {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(gone, "the connection of the console that picked a schema is closed");
+        // The tabs can't tell: the next rows, the schema, Manual mode
+        let m = st.fetch_more("r3".into(), None, Some(500)).await.unwrap();
+        assert_eq!((m.rows.len(), m.rows[0][0].clone(), m.truncated), (100, Value::from(501), false));
+        assert_eq!(q("select count(*) from only_here", "pick").await.unwrap().rows.len(), 1, "in the schema it had picked");
+        assert_eq!(q("select count(*) from qurry_idle", "r0").await.unwrap().rows.len(), 1);
+        assert!(q("update qurry_idle set t = 'z' where id = 2", "manual").await.unwrap().in_transaction, "still in Manual");
+        st.rollback_tx("manual".into()).await.unwrap();
+        let limit = q(if my { "select @@session.wait_timeout" } else { "show statement_timeout" }, "set").await.unwrap().rows[0][0].to_string();
+        assert!(limit.contains(if my { "7000" } else { "7s" }), "its setting is still there: {limit}");
+        // Released a second time, the schema set again by the new session is kept too
+        for e in st.sessions.read().await.values() {
+            *e.used.lock().unwrap() -= long;
+        }
+        housekeeping(&st).await;
+        assert!(!st.sessions.read().await.contains_key("pick"));
+        assert_eq!(q("select count(*) from only_here", "pick").await.unwrap().rows.len(), 1);
+        if my {
+            // Its database dropped meanwhile: the next statement says so, once
+            for e in st.sessions.read().await.values() {
+                *e.used.lock().unwrap() -= long;
+            }
+            housekeeping(&st).await;
+            st.run_query("d".into(), format!("drop database {other}"), None, None).await.unwrap();
+            let e = q("select 1", "pick").await.expect_err("its database is gone").to_string();
+            assert!(e.contains("Unknown database"), "{e}");
+            q("select 1", "pick").await.expect("then the default one");
+            q(&make, "setup").await.unwrap();
+            q(&format!("create table {other}.only_here (id int primary key)"), "setup").await.unwrap();
+        }
+        let open: Vec<String> = st.sessions.read().await.keys().cloned().collect();
+        for t in open {
+            st.close_session(t).await.unwrap();
+        }
+        for sql in ["drop table qurry_idle".to_string(), format!("drop table {other}.only_here")] {
+            st.run_query("d".into(), sql, None, None).await.unwrap();
+        }
+    }
+
+    /// QURRY_TEST_PG=… cargo test -p qurry-core idle_consoles_give -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn idle_consoles_give_their_connection_back_pg() {
+        idle_consoles_give_their_connection_back(crate::store::DbKind::Postgres).await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn idle_consoles_give_their_connection_back_mysql() {
+        idle_consoles_give_their_connection_back(crate::store::DbKind::Mysql).await;
+    }
+
+    /// #268: a source's default database is one pool under both its ids (`id` and `id::<default>` were two pools, each with its
+    /// own logins), and filling the search cache on connect logs in to no database that wasn't opened
+    async fn only_what_was_asked_for_is_logged_in_to(kind: crate::store::DbKind) {
+        let Some(crate::testenv::Server { cfg, password }) = crate::testenv::server(kind) else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::open_state(Some(dir.path().to_path_buf())).unwrap();
+        let def = crate::sql::default_db(&cfg);
+        st.save_connection(ConnectionConfig { id: "d".into(), name: "dev".into(), ..cfg }, password, None).await.unwrap();
+        let other = "qurry_login_other";
+        let made = st.run_query("d".into(), format!("create database {other}"), None, None).await;
+        assert!(made.as_ref().is_ok() || made.as_ref().unwrap_err().to_string().contains("exist"), "{:?}", made.err());
+        // Both ids hold one pool: closing it under one closes it under the other
+        for id in ["d".to_string(), format!("d::{def}")] {
+            st.run_query(id, "select 1".into(), None, None).await.unwrap();
+        }
+        let both = async || {
+            let pools = st.pools.read().await;
+            (pools.get("d").cloned().expect("d"), pools.get(&format!("d::{def}")).cloned().expect("d::default"))
+        };
+        let closed = |p: &Pool| match p {
+            Pool::Pg(p) => p.is_closed(),
+            Pool::My(p) => p.is_closed(),
+            _ => unreachable!(),
+        };
+        let (a, b) = both().await;
+        a.close().await;
+        assert!(closed(&b), "one pool under both ids");
+        st.disconnect("d".into()).await.unwrap();
+        assert!(st.pools.read().await.is_empty(), "both ids closed");
+        // On connect: the default database only
+        st.warm_search_cache("d".into()).await.unwrap();
+        let open = async || {
+            let mut k: Vec<String> = st.pools.read().await.keys().cloned().collect();
+            k.sort();
+            k
+        };
+        assert_eq!(open().await, [format!("d::{def}")], "no login to a database nobody opened");
+        assert!(crate::search_cache::is_fresh(&st.store.dir(), &format!("d::{def}"), std::time::Duration::from_secs(60)));
+        assert!(!crate::search_cache::is_fresh(&st.store.dir(), &format!("d::{other}"), std::time::Duration::from_secs(60)));
+        // Once opened, it is filled too
+        st.list_schemas(format!("d::{other}")).await.unwrap();
+        st.warm_search_cache("d".into()).await.unwrap();
+        assert!(crate::search_cache::is_fresh(&st.store.dir(), &format!("d::{other}"), std::time::Duration::from_secs(60)));
+        st.disconnect("d".into()).await.unwrap();
+        st.run_query("d".into(), format!("drop database {other}"), None, None).await.unwrap();
+        st.disconnect("d".into()).await.unwrap();
+    }
+
+    /// QURRY_TEST_PG=… cargo test -p qurry-core only_what_was_asked_for -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn only_what_was_asked_for_is_logged_in_to_pg() {
+        only_what_was_asked_for_is_logged_in_to(crate::store::DbKind::Postgres).await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn only_what_was_asked_for_is_logged_in_to_mysql() {
+        only_what_was_asked_for_is_logged_in_to(crate::store::DbKind::Mysql).await;
     }
 }

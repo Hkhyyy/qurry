@@ -202,6 +202,9 @@ impl AppState {
                 // Whether this (when it ran) or an earlier statement left the session with state a new connection lacks: a startup
                 // script runs before, and the transaction mode is switched, not through here
                 let changed = self.sessions.read().await.get(t).filter(|e| sess.as_ref().is_some_and(|s| std::sync::Arc::ptr_eq(&e.session, s))).and_then(|e| {
+                    // Whether it ran or failed: part of a text run as one statement may have run
+                    e.bound.fetch_or(session::binds_session(sql, cfg.kind), SeqCst);
+                    e.picked.fetch_or(session::picks_any_schema(sql, cfg.kind), SeqCst);
                     let mut c = e.changed.lock().unwrap();
                     if c.is_none() && r.is_ok() {
                         *c = session::session_state(sql, cfg.kind);
@@ -554,6 +557,9 @@ impl AppState {
             (Some(sess), Some(t)) => {
                 let mut s = sess.lock().await;
                 let (r, shots) = s.submit(statements, &snaps).await;
+                if let Some(e) = self.sessions.read().await.get(t) {
+                    e.bound.store(true, SeqCst);
+                }
                 // Its statements closed the result's cursor (its next load-more reads it on a connection of its own, load_more). A
                 // result read after them in the transaction: the server says it wrote (Session::tx_wrote); the earlier ones are marked
                 // (submit_edits, changed_after)
@@ -589,16 +595,19 @@ impl AppState {
         Ok(r)
     }
 
-    /// On connect, immediately read (in the background) the objects and columns of the visible DBs to fill the search cache.
+    /// On connect, immediately read (in the background) the objects and columns of the default DB and the DBs already open to fill the search cache.
     /// That way Search Everywhere finds them next time without connecting. Skip DBs filled within the last 10 minutes
     pub async fn warm_search_cache(&self, conn: String) -> AppResult<()> {
         let cfg = self.store.get(&conn)?.ok_or_else(|| AppError::Msg("Data source not found".into()))?;
         if cfg.kind == store::DbKind::Redis || self.store.is_temporary(&conn) {
             return Ok(());
         }
+        // The default database and the ones opened so far: reading another would log in to a database nobody asked for (#268:
+        // Enter on a source with 4 databases was 13 logins). Theirs is filled when they are opened (object_index, completion_meta)
         let def = crate::sql::default_db(&cfg);
-        let mut dbs = if cfg.options.single_db { vec![] } else { visible_dbs(&cfg, self.list_databases(conn.clone()).await.unwrap_or_default(), &def) };
+        let mut dbs: Vec<String> = self.pools.read().await.keys().filter(|k| belongs(k, &conn)).filter_map(|k| split_target(k).1.map(String::from)).collect();
         dbs.retain(|d| d != &def);
+        dbs.sort();
         dbs.insert(0, def);
         dbs.retain(|d| !d.is_empty());
         dbs.truncate(8);

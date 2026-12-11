@@ -988,7 +988,11 @@ pub(crate) mod tests {
         }
         let starts = || std::fs::read_to_string(fake.path().join("starts")).unwrap().lines().count();
         let before = starts();
-        st.warm_search_cache(saved.id.clone()).await.unwrap();
+        let open = |db: &str| st.list_schemas(format!("{}::{db}", saved.id));
+        let (a, b, warmed) = tokio::join!(open("qurry_ssm_a"), open("qurry_ssm_b"), st.warm_search_cache(saved.id.clone()));
+        a.unwrap();
+        b.unwrap();
+        warmed.unwrap();
         assert!(st.pools.read().await.len() >= 3, "the default DB and the two new ones");
         assert_eq!(st.tunnels.read().await.len(), 1, "one tunnel for the source");
         assert_eq!(starts(), before, "no other aws CLI was started");
@@ -1060,9 +1064,11 @@ pub(crate) mod tests {
         assert!(!old.split_whitespace().any(alive), "the old session's CLI and plugin are stopped: {old}");
         assert_eq!(st.tunnels.read().await.len(), 1);
 
-        // New connects (databases not open yet) that time out together: one new session, all of them connect
+        // New connects (databases not open yet: the default one is, under both its ids) that time out together: one new
+        // session, all of them connect
+        let _ = st.run_query(id.clone(), "create database qurry_ssm_dead".into(), None, None).await;
         stop_forwarding(fake.path());
-        let targets = [format!("{id}::template1"), format!("{id}::{}", pg.database), format!("{id}::template1")];
+        let targets = [format!("{id}::template1"), format!("{id}::qurry_ssm_dead"), format!("{id}::template1")];
         let t = Instant::now();
         for p in futures::future::join_all(targets.iter().map(|t| crate::app::ensure_pool(&st, t))).await {
             assert!(p.expect("reconnects").server_version().await.is_ok());

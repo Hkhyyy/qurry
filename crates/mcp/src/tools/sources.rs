@@ -109,10 +109,11 @@ impl Server {
         let mut notes: Vec<String> = vec![];
         for c in list.iter().filter(|c| only.as_ref().map(|o| o == &c.config.id).unwrap_or(true)) {
             let def = sql::default_db(&c.config);
-            // DBs to search: the given DB, otherwise the DBs made visible in the app's Schemas tab (at most 8)
+            // DBs to search: the given DB, otherwise the DBs made visible in the app's Schemas tab (at most 8); for all data sources,
+            // each one's default DB when it has one (#268: every DB of every source was a login each)
             let dbs: Vec<String> = match s("database").filter(|_| only.is_some()) {
                 Some(d) => vec![d],
-                None if c.config.kind == DbKind::Redis || c.config.options.single_db => vec![def.clone()],
+                None if c.config.kind == DbKind::Redis || c.config.options.single_db || (only.is_none() && !def.is_empty()) => vec![def.clone()],
                 None => match st.list_databases(c.config.id.clone()).await {
                     Ok(all) => {
                         let v = search_dbs(&c.config, all, &def);
@@ -163,6 +164,9 @@ impl Server {
             }
         }
         hits.sort_by_key(|h| std::cmp::Reverse(h.0));
+        if only.is_none() {
+            notes.push("Searched the default database of each data source: give data_source to search all of its databases".into());
+        }
         let mut v = json!({ "matches": hits.into_iter().take(limit).map(|h| h.1).collect::<Vec<_>>(), "errors": errors });
         if !notes.is_empty() {
             v["notes"] = json!(notes);
@@ -185,6 +189,27 @@ mod tests {
         for w in ["passwordCommand", "password_command", "passwordReuseSecs", "generate-db-auth-token", "prod-admin"] {
             assert!(!text.contains(w), "{w} in {text}");
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// #268: search_objects over all data sources looks in each one's default database only (it listed and logged in to every
+    /// database of every source), and says so; for one data source it lists its databases as before. Servers that refuse the
+    /// connection show where each search went
+    #[tokio::test]
+    async fn search_objects_over_all_sources_reads_their_default_database() {
+        let refusing = |id: &str, name: &str| {
+            let mut s = super::super::tests::source(id, name, Some("read"), false);
+            (s.config.host, s.config.port) = ("127.0.0.1".into(), 1);
+            s
+        };
+        let (server, dir) = super::super::tests::server_with(&[refusing("1", "Dev"), refusing("2", "Stage")]);
+        let all = server.search_objects(&serde_json::json!({ "query": "orders" })).await.unwrap();
+        let tried = |v: &serde_json::Value| v["errors"].as_array().unwrap().iter().map(|e| e.as_str().unwrap().split(':').next().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(tried(&all), ["Dev/postgres", "Stage/postgres"], "{all}");
+        assert!(all["notes"][0].as_str().unwrap().contains("default database of each data source"), "{all}");
+        let one = server.search_objects(&serde_json::json!({ "query": "orders", "data_source": "Dev" })).await.unwrap();
+        assert_eq!(tried(&one), ["Dev"], "its databases are listed first: {one}");
+        assert!(one.get("notes").is_none(), "{one}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

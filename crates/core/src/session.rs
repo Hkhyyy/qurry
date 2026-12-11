@@ -289,6 +289,25 @@ pub(crate) fn changes_session(sql: &str, kind: crate::store::DbKind) -> bool {
     })
 }
 
+/// Whether the text may leave the session with something a new connection lacks or can't be given again, so a console that ran
+/// it keeps its connection (app::release_idle, #268): anything but a read, transaction control or a schema pick. Wider than
+/// session_state: a row change too (currval, LAST_INSERT_ID(), ROW_COUNT() are the connection's), and a setting that only tunes
+/// (a statement_timeout the user set must not go away)
+pub(crate) fn binds_session(sql: &str, kind: crate::store::DbKind) -> bool {
+    crate::sql::split_statements(sql, kind).into_iter().any(|(a, b)| {
+        let one = &sql[a..b];
+        let s = strip_comments_lead(one);
+        let first = s.split(|c: char| !c.is_alphanumeric() && c != '_').find(|w| !w.is_empty()).unwrap_or("");
+        let tx = ["begin", "start", "commit", "rollback", "end", "abort", "savepoint", "release"].contains(&first);
+        !first.is_empty() && !tx && !picks_schema(one) && (sets_session(one, kind) || !crate::guard::is_read(one, kind))
+    })
+}
+
+/// Whether a statement of the text picks the schema (picks_schema): the tab's next session after app::release_idle gets it again
+pub(crate) fn picks_any_schema(sql: &str, kind: crate::store::DbKind) -> bool {
+    crate::sql::split_statements(sql, kind).into_iter().any(|(a, b)| picks_schema(&sql[a..b]))
+}
+
 /// One statement that only picks the schema (SET / RESET search_path, USE): Session::reopen sets it again, and Manual mode runs it
 /// outside the transaction (PgSession::run_inner), so a Roll back doesn't undo it
 fn picks_schema(sql: &str) -> bool {
@@ -1006,13 +1025,30 @@ impl Session {
             Session::Redis(_) | Session::Plugin(_) => None,
         }?;
         if schema {
-            m.schema = match self {
-                Session::Pg(s) => sqlx::query_scalar("select current_setting('search_path')").persistent(false).fetch_one(&mut *s.conn).await.ok(),
-                Session::My(s) => s.database().await,
-                _ => None,
-            };
+            m.schema = self.schema().await;
         }
         Some(m)
+    }
+    /// The console's schema: PostgreSQL search_path, MySQL database() ("" when none is selected). None: it couldn't be read
+    pub(crate) async fn schema(&mut self) -> Option<String> {
+        match self {
+            Session::Pg(s) => sqlx::query_scalar("select current_setting('search_path')").persistent(false).fetch_one(&mut *s.conn).await.ok(),
+            Session::My(s) => s.database().await,
+            _ => None,
+        }
+    }
+    /// Pick `schema` (Session::schema of the tab's session before this one: app::release_idle) on this new session
+    pub(crate) async fn set_schema(&mut self, schema: &str) -> AppResult<()> {
+        match self {
+            Session::Pg(s) => sqlx::query("select pg_catalog.set_config('search_path', $1, false)").bind(schema).persistent(false).execute(&mut *s.conn).await.map(|_| ())?,
+            Session::My(s) => s.use_database(schema).await?,
+            Session::Redis(_) | Session::Plugin(_) => {}
+        }
+        Ok(())
+    }
+    /// Whether a server-side cursor is open in it (PostgreSQL; a MySQL result's pages are statements of their own)
+    pub(crate) fn holds_cursor(&self) -> bool {
+        matches!(self, Session::Pg(s) if s.cursor_open)
     }
     /// Whether the open transaction wrote anything, as the server says (#239): PostgreSQL gives a transaction an id at its first
     /// write (txid_current_if_assigned, 12+), MySQL counts the rows it changed (information_schema.innodb_trx, which needs the
@@ -1188,6 +1224,43 @@ mod tests {
     use super::*;
     use serde_json::Value;
     use crate::db::{connect, Pool};
+
+    /// #268: what keeps a console's connection when it sits unused (app::release_idle): anything that may leave the session with
+    /// something a new connection lacks; reads, transaction control and a schema pick don't
+    #[test]
+    fn what_binds_a_console_to_its_connection() {
+        use crate::store::DbKind::{Mysql, Postgres};
+        for (sql, kind) in [
+            ("select * from t order by id", Postgres),
+            ("-- a note\nselect 1; select 2", Postgres),
+            ("begin; select 1; commit", Postgres),
+            ("start transaction", Mysql),
+            ("set search_path to s, public", Postgres),
+            ("use shop", Mysql),
+            ("show tables", Mysql),
+            ("explain select 1", Postgres),
+        ] {
+            assert!(!binds_session(sql, kind), "{sql}");
+        }
+        for (sql, kind) in [
+            ("set statement_timeout = '7s'", Postgres),
+            ("select set_config('app.user', 'x', false)", Postgres),
+            ("select pg_advisory_lock(1)", Postgres),
+            ("select nextval('s')", Postgres),
+            ("insert into t values (1)", Postgres),
+            ("create temp table x (a int)", Postgres),
+            ("listen events", Postgres),
+            ("prepare p as select 1", Postgres),
+            ("select 1; set work_mem = '1GB'", Postgres),
+            ("select get_lock('a', 1)", Mysql),
+            ("select @v := 1", Mysql),
+            ("lock tables t read", Mysql),
+            ("call p()", Mysql),
+        ] {
+            assert!(binds_session(sql, kind), "{sql}");
+        }
+        assert!(picks_any_schema("select 1; set search_path to s", Postgres) && !picks_any_schema("select 1", Postgres));
+    }
 
     /// MCP execute path: the server refuses two statements in one prepared item (nothing runs)
     #[tokio::test]

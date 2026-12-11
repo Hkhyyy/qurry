@@ -667,9 +667,17 @@ impl MySession {
         Some(ddl.trim_start().to_ascii_uppercase().starts_with("CREATE TEMPORARY TABLE"))
     }
 
-    /// The session's current database (USE): "" when none is selected, None when it can't be read
+    /// The session's current database (USE): "" when none is selected, None when it can't be read. Over the text protocol: a
+    /// prepared DATABASE() answers with the database it was prepared in (sqlx keeps the statement), so after a USE it said the old one
     pub async fn database(&mut self) -> Option<String> {
-        sqlx::query_scalar::<_, Option<String>>("select cast(database() as char)").fetch_one(&mut *self.conn).await.ok().map(Option::unwrap_or_default)
+        let row = self.conn.fetch_one(sqlx::raw_sql("select cast(database() as char)")).await.ok()?;
+        row.try_get::<Option<String>, _>(0).ok().map(Option::unwrap_or_default)
+    }
+
+    /// USE `db` (Session::set_schema)
+    pub(crate) async fn use_database(&mut self, db: &str) -> AppResult<()> {
+        self.conn.execute(format!("USE {}", qurry_shared::sql::quote_ident(crate::store::DbKind::Mysql, db)).as_str()).await?;
+        Ok(())
     }
 
     /// Session::tx_wrote, of what the statements can't tell (a function that writes): the session's UPDATE and DELETE row counts
