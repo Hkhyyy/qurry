@@ -813,9 +813,9 @@ async fn explain_analyze_keeps_pending_work(st: &AppState, tab_id: &str, setup: 
     st.close_session(tab_id.into()).await.unwrap();
 }
 
-/// Production, Manual mode, no transaction open yet: a SELECT whose function writes runs in a read-only transaction of its own
+/// Manual mode, no transaction open yet: a SELECT … FROM whose function writes runs in a read-only transaction of its own
 /// (PgSession::reading_first), so the server refuses the write; the error says to run BEGIN first, and nothing is written or
-/// left open
+/// left open. (A SELECT with no FROM that only calls functions opens the user's transaction instead: guard::calls_only)
 async fn read_first_that_writes_is_refused(st: &AppState, tab: &str, sql: &str, count: &str) {
     let e = st.run_query(ID.into(), sql.into(), None, Some(tab.into())).await.unwrap_err().to_string();
     assert!(e.contains(qurry_shared::errors::READ_FIRST_WROTE), "{e}");
@@ -842,7 +842,7 @@ async fn mysql_explain_analyze_never_commits_pending_work() {
     st.set_tx_mode(ID.into(), "manual".into(), true).await.unwrap();
     explain_analyze_keeps_pending_work(&st, "manual", &["insert into t values (1)"], explain, count, "ROLLBACK").await;
     st.set_tx_mode(ID.into(), "manual-f".into(), true).await.unwrap();
-    read_first_that_writes_is_refused(&st, "manual-f", "select w()", count).await;
+    read_first_that_writes_is_refused(&st, "manual-f", "select w() from dual", count).await;
     explain_analyze_keeps_pending_work(&st, "manual-f", &["BEGIN", "select w()"], explain, count, "ROLLBACK").await;
     // COMMIT / ROLLBACK AND CHAIN open the next transaction at once: its row shows as pending, and the user's COMMIT keeps it
     for (tab_id, chain) in [("chain-c", "COMMIT AND CHAIN"), ("chain-r", "rollback work and chain")] {
@@ -880,7 +880,7 @@ async fn pg_explain_analyze_never_commits_pending_work() {
     // A Manual-mode SELECT whose function writes
     q(&st, "create function qm_explain_guard.w() returns int language sql as $$ insert into qm_explain_guard.t values (77); select 1 $$").await;
     st.set_tx_mode(ID.into(), "manual-f".into(), true).await.unwrap();
-    read_first_that_writes_is_refused(&st, "manual-f", "select qm_explain_guard.w()", count).await;
+    read_first_that_writes_is_refused(&st, "manual-f", "select qm_explain_guard.w() from (select 1) x", count).await;
     explain_analyze_keeps_pending_work(&st, "manual-f", &["BEGIN", "select qm_explain_guard.w()"], explain, count, "ROLLBACK").await;
     assert_eq!(st.explain_wrap(ID.into(), "auto".into()).await.unwrap(), qurry_core::session::EXPLAIN_BEGIN);
     st.close_session("auto".into()).await.unwrap();
