@@ -120,9 +120,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// full_text_search and query over the tool calls (#264, #260): the search's answer is {hits, tables_searched}; a table
-    /// named in `tables` is searched alone; a view that fails is listed as failed, never as no match. `query` of a table
-    /// far over the limit answers `limit` rows with truncated, at once.
+    /// full_text_search and query over the tool calls (#264, #260): the search's answer is {hits, tables_searched}; a view (of
+    /// unknown size) is skipped unless named, and listed so; a table named in `tables` is searched alone; a named view that fails
+    /// is listed as failed, never as no match. `query` of a table far over the limit answers `limit` rows with truncated, at once.
     /// QURRY_TEST_PG=host:port:user:db cargo test -p qurry-mcp pg_search_says_what_it_left_out -- --ignored
     #[tokio::test]
     #[ignore]
@@ -143,14 +143,18 @@ mod tests {
             "insert into qurry_mcpfts.b values (1, 'hay')",
             "create view qurry_mcpfts.broken as select (1 / (id - id))::text as body from qurry_mcpfts.a",
             "create table qurry_mcpfts.many as select g as id, repeat('x', 100) as pad, (select count(*) from generate_series(1, 2)) as n from generate_series(1, 400000) g",
+            // A table never analyzed has no estimate, and is skipped unless named as a big one is
+            "analyze qurry_mcpfts.a, qurry_mcpfts.b, qurry_mcpfts.many",
         ] {
             run(q).await.unwrap();
         }
         let r = server.call("full_text_search", &json!({ "data_source": "Demo PG", "text": "needle", "schemas": ["qurry_mcpfts"] })).await.unwrap();
         assert_eq!((r["hits"][0]["table"].clone(), r["hits"].as_array().unwrap().len(), r["tables_searched"].clone()), (json!("a"), 1, json!(3)), "{r}");
+        assert_eq!(r["skipped_big"]["tables"], json!([{ "rows_estimated": null, "table": "qurry_mcpfts.broken" }]), "{r}");
+        assert!(r.get("timed_out").is_none() && r.get("not_searched").is_none() && r.get("failed").is_none(), "{r}");
+        let r = server.call("full_text_search", &json!({ "data_source": "Demo PG", "text": "needle", "tables": ["qurry_mcpfts.broken"] })).await.unwrap();
         assert_eq!(r["failed"][0]["table"], json!("qurry_mcpfts.broken"), "{r}");
         assert!(r["failed"][0]["error"].as_str().unwrap().contains("division by zero"), "{r}");
-        assert!(r.get("timed_out").is_none() && r.get("not_searched").is_none() && r.get("skipped_big").is_none(), "{r}");
         let r = server.call("full_text_search", &json!({ "data_source": "Demo PG", "text": "needle", "tables": ["qurry_mcpfts.b"] })).await.unwrap();
         assert_eq!(r, json!({ "hits": [], "tables_searched": 1 }));
 
