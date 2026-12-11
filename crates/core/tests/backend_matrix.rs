@@ -814,7 +814,7 @@ async fn explain_analyze_keeps_pending_work(st: &AppState, tab_id: &str, setup: 
 }
 
 /// Production, Manual mode, no transaction open yet: a SELECT whose function writes runs in a read-only transaction of its own
-/// (Session::set_reads_outside_tx), so the server refuses the write; the error says to run BEGIN first, and nothing is written or
+/// (PgSession::reading_first), so the server refuses the write; the error says to run BEGIN first, and nothing is written or
 /// left open
 async fn read_first_that_writes_is_refused(st: &AppState, tab: &str, sql: &str, count: &str) {
     let e = st.run_query(ID.into(), sql.into(), None, Some(tab.into())).await.unwrap_err().to_string();
@@ -1627,11 +1627,17 @@ async fn full_text_search_limits(st: &AppState, schema: &str, mysql: bool) {
     // A search dropped while a table's statement runs (an MCP call cancelled) stops it on the server, not at its 15 s
     let t = std::time::Instant::now();
     assert!(tokio::time::timeout(secs(3), search(vec![], FtsLimits::default())).await.is_err());
-    st.reads_stopped().await;
     let running = match mysql {
         true => "select count(*) from information_schema.processlist where info like '%slow% where %' and id <> connection_id()",
         false => "select count(*) from pg_stat_activity where state = 'active' and query like '%slow% where %' and pid <> pg_backend_pid()",
     };
+    // The dropped connection's cancel is sent in the background (read_limit): give it the 2 s it may take
+    for _ in 0..40 {
+        if q(st, running).await.rows[0][0].as_i64() == Some(0) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     assert_eq!(q(st, running).await.rows[0][0].as_i64(), Some(0), "the dropped search's statement still runs");
     assert!(t.elapsed() < secs(8), "{:?}", t.elapsed());
     // The pool's connections are as they were: no time limit, no transaction, writes allowed
