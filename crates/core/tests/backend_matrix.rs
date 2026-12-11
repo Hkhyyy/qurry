@@ -1559,7 +1559,13 @@ async fn mysql_full_text_search_is_one_statement_per_table() {
     for s in fts_tables("qm_fts_n") {
         q(&st, &s).await;
     }
-    let questions = || async { q(&st, "show global status like 'Questions'").await.rows[0][1].as_str().unwrap().parse::<i64>().unwrap() };
+    // Statements run with this test's database as the default one: other tests run on the same server at the same time, so the
+    // server's Questions would count theirs too. The probe itself is left out
+    let questions = || async {
+        let r = q(&st, "select cast(coalesce(sum(count_star), 0) as signed) from performance_schema.events_statements_summary_by_digest where schema_name = 'qm_fts_n' and digest_text not like '%performance_schema%'").await;
+        let v = &r.rows[0][0];
+        v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).unwrap()
+    };
     let before = questions().await;
     let hits = st.full_text_search(ID.into(), fts_schema("qm_fts_n")).await.unwrap();
     let sent = questions().await - before;
