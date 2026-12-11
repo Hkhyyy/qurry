@@ -505,11 +505,12 @@ pub(super) async fn begin_read_only(pool: &MySqlPool) -> AppResult<ReadConn<sqlx
     Ok(conn)
 }
 
-/// Roll back, reset the time limit so it does not stay on the pooled connection, and release the named locks a function took
-/// (#265: GET_LOCK outlives a rollback; the guard refuses the call itself) in the same statement. The connection goes back to
-/// the pool only when both worked
-async fn end_read_only(mut conn: ReadConn<sqlx::MySql>) {
-    if conn.execute("ROLLBACK").await.is_ok() && conn.execute("SET SESSION max_execution_time = 0, @qurry_released = RELEASE_ALL_LOCKS()").await.is_ok() {
+/// Roll back, put the time limit back to the server's so it does not stay on the pooled connection, and release the named locks
+/// a function took (#265: GET_LOCK outlives a rollback; the guard refuses the call itself) in the same statement. A function's
+/// sql_mode and character sets need nothing: MySQL puts them back when it returns. The connection goes back to the pool only when
+/// both worked
+pub(super) async fn end_read_only(mut conn: ReadConn<sqlx::MySql>) {
+    if conn.execute("ROLLBACK").await.is_ok() && conn.execute("SET SESSION max_execution_time = DEFAULT, @qurry_released = RELEASE_ALL_LOCKS()").await.is_ok() {
         conn.keep().await;
     }
 }

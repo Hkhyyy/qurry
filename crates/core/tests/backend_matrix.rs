@@ -1646,6 +1646,24 @@ async fn full_text_search_limits(st: &AppState, schema: &str, mysql: bool) {
     }
     assert_eq!(q(st, running).await.rows[0][0].as_i64(), Some(0), "the dropped search's statement still runs");
     assert!(t.elapsed() < secs(8), "{:?}", t.elapsed());
+    // A function in a searched view takes a session-level lock: it goes with the search, as with an MCP read (#265)
+    let (lock, locks) = match mysql {
+        true => (
+            format!("create function {schema}.lk() returns varchar(10) deterministic no sql return if(get_lock('qm_fts_lk', 0), 'needle', 'x')"),
+            "select count(*) from (select is_used_lock('qm_fts_lk') as holder) l where holder is not null",
+        ),
+        false => (
+            format!("create function {schema}.lk() returns text language plpgsql as $$ begin perform pg_advisory_lock_shared(4246); return 'needle'; end $$"),
+            "select count(*) from pg_locks where locktype = 'advisory' and objid = 4246",
+        ),
+    };
+    for s in [lock, format!("create view {schema}.lv as select {schema}.lk() as body")] {
+        q(st, &s).await;
+    }
+    let mut r = fts_schema(schema);
+    (r.schemas, r.tables) = (vec![], vec![(schema.into(), "lv".into())]);
+    assert_eq!(st.full_text_search_within(ID.into(), r, FtsLimits::default()).await.unwrap().hits.len(), 1);
+    assert_eq!(q(st, locks).await.rows[0][0].as_i64(), Some(0), "the view's lock stayed on the pooled connection");
     // The pool's connections are as they were: no time limit, no transaction, writes allowed
     for _ in 0..3 {
         q(st, &format!("insert into {schema}.t1 values (9, 'after')")).await;

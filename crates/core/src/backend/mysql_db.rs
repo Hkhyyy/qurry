@@ -1431,9 +1431,8 @@ pub async fn full_text_search(p: &MySqlPool, r: &FtsRequest, limits: &crate::met
         }
     }
     report.not_searched.extend(left.map(FtsTable::name));
-    conn.execute("ROLLBACK").await?;
-    let _ = conn.execute("SET SESSION max_execution_time = 0").await;
-    conn.keep().await;
+    // As an MCP read ends: the time limit back to the server's, and what a function in a searched view left on the session gone
+    crate::backend::mysql::end_read_only(conn).await;
     Ok(report)
 }
 

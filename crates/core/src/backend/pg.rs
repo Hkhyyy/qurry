@@ -508,10 +508,9 @@ impl Backend for PgPool {
             }
         }
         report.not_searched.extend(left.map(FtsTable::name));
-        if tx.is_some() {
-            conn.execute("ROLLBACK").await?;
-        }
-        conn.keep().await;
+        // As an MCP read ends: what a function in a searched view left on the session goes too (a ROLLBACK with no transaction
+        // open, after a table that failed, is a warning)
+        end_read_only(conn).await;
         Ok(report)
     }
 

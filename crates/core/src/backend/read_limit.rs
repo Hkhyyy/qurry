@@ -173,6 +173,11 @@ mod tests {
     /// QURRY_TEST_PG=host:port:user:db · QURRY_TEST_MY=host:port:user:password:db cargo test -p qurry-core read_limit -- --ignored
     async fn limits_on(s: crate::testenv::Server) {
         let kind = s.cfg.kind;
+        // MySQL: the server's own limit, which a read must put back rather than none (0)
+        if kind == DbKind::Mysql {
+            let admin = connect(&s.cfg, s.password.as_deref()).await.expect("connect");
+            admin.run_query("set global max_execution_time = 600000", 1).await.unwrap();
+        }
         let pool = connect(&s.cfg, s.password.as_deref()).await.expect("connect");
         let [sleep, sleeping, lock, locks] = statements(kind);
         // Past the limit
@@ -193,9 +198,18 @@ mod tests {
         assert_eq!(count(&pool, locks).await, 0, "{kind:?}: no lock left");
         assert_eq!(dispatch!(pool, b => b.run_read_only("select 1", 1).await).unwrap().rows.len(), 1);
         if let Pool::My(p) = &pool {
-            let limit: (String, String) = sqlx::query_as("show session variables like 'max_execution_time'").fetch_one(p).await.unwrap();
-            assert_eq!(limit.1, "0", "the limit doesn't stay on the pooled connection");
+            // A function that changes the session's sql_mode and character set: MySQL puts them back when it returns, so the next
+            // statement is read as the guard read it
+            p.execute("drop function if exists qurry_read_limit_cs").await.unwrap();
+            p.execute("create function qurry_read_limit_cs() returns int deterministic no sql begin set character_set_client = 'latin1'; set sql_mode = 'ANSI_QUOTES'; return 1; end").await.unwrap();
+            dispatch!(pool, b => b.run_read_only("select qurry_read_limit_cs()", 1).await).unwrap();
+            let var = async |name: &str| sqlx::query_as::<_, (String, String)>(&format!("show session variables like '{name}'")).fetch_one(p).await.unwrap().1;
+            assert_eq!(var("max_execution_time").await, "600000", "the read's limit stays on the pooled connection");
+            assert_eq!(var("character_set_client").await, "utf8mb4");
+            assert!(!var("sql_mode").await.contains("ANSI_QUOTES"));
             p.execute("select 1").await.unwrap();
+            p.execute("drop function qurry_read_limit_cs").await.unwrap();
+            p.execute("set global max_execution_time = 0").await.unwrap();
         }
     }
 
