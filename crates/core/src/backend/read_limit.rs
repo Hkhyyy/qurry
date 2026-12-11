@@ -145,7 +145,7 @@ mod tests {
             }
             Pool::My(p) => {
                 let mut conn = super::super::mysql::begin_read_only(p).await.unwrap();
-                within_for(limit, crate::mysql::run_read_only_on(&mut conn, sql, 1)).await
+                within_for(limit, async { Ok(crate::mysql::run_read_only_on(&mut conn, sql, 1).await?.0) }).await
             }
             _ => unreachable!(),
         }

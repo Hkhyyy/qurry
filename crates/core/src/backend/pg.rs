@@ -16,7 +16,7 @@ use crate::store::{ConnectionConfig, DbKind};
 use crate::transfer::{Exporter, Tx};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::{Executor, PgPool};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const REL_OID: &str = "(select c.oid from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = $1 and c.relname = $2)";
 
@@ -413,10 +413,16 @@ impl Backend for PgPool {
         Ok(rows.into_iter().map(|(schema, name, kind)| IndexEntry { schema, name, kind }).collect())
     }
 
-    async fn full_text_search(&self, r: &FtsRequest) -> AppResult<Vec<FtsHit>> {
-        // Target tables · columns and type class (S=string, N=number)
-        let rows: Vec<(String, String, String, String)> = sqlx::query_as(
-            "select n.nspname::text, c.relname::text, a.attname::text, t.typcategory::text \
+    /// One statement per table in read-only transactions that span many tables (#264: BEGIN, two SETs, the SELECT and a ROLLBACK
+    /// per table were 10,021 statements for 2,003 tables), each begun again after FTS_TX_TABLES tables or FTS_TX_TIME, and after
+    /// a table that fails. Held to `limits`; what became of every table is in the report
+    async fn full_text_search(&self, r: &FtsRequest, limits: &crate::meta::FtsLimits) -> AppResult<crate::meta::FtsReport> {
+        use crate::meta::{FTS_TX_TABLES, FTS_TX_TIME, FtsTable, fts_plan, fts_time_left};
+        use sqlx::Executor;
+        // Target tables · columns and type class (S=string, N=number), with the rows the last ANALYZE counted (a view has none)
+        let rows: Vec<(String, String, String, String, f64)> = sqlx::query_as(
+            "select n.nspname::text, c.relname::text, a.attname::text, t.typcategory::text, \
+                    case when c.relkind in ('r','m') then c.reltuples::float8 else -1 end \
              from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace \
              join pg_type t on t.oid = a.atttypid \
              where c.relkind in ('r','p','v','m') and not c.relispartition and a.attnum > 0 and not a.attisdropped \
@@ -428,8 +434,8 @@ impl Backend for PgPool {
         .fetch_all(self)
         .await?;
         let numeric_text = r.text.trim().parse::<f64>().is_ok();
-        let mut tables: Vec<(String, String, Vec<String>)> = Vec::new();
-        for (schema, table, col, cat) in rows {
+        let mut tables: Vec<FtsTable> = Vec::new();
+        for (schema, table, col, cat, estimate) in rows {
             let numeric = cat == "N";
             let take = match r.columns.as_str() {
                 "numeric" => numeric && numeric_text,
@@ -438,29 +444,70 @@ impl Backend for PgPool {
             };
             let cond = if take { Some(fts_cond(&col, numeric, r)) } else { None };
             match tables.last_mut() {
-                Some((s, t, conds)) if *s == schema && *t == table => conds.extend(cond),
-                _ => tables.push((schema, table, cond.into_iter().collect())),
+                Some(t) if t.schema == schema && t.table == table => t.conds.extend(cond),
+                _ => tables.push(FtsTable { schema, table, conds: cond.into_iter().collect(), rows: (estimate >= 0.0).then_some(estimate as u64) }),
             }
         }
-        let mut hits = Vec::new();
-        for (schema, table, conds) in tables.into_iter().filter(|t| !t.2.is_empty()) {
-            let where_clause = conds.join(" OR ");
-            let sql = format!("select * from {}.{} where {where_clause} limit {}", ident(&schema), ident(&table), r.limit.max(1));
-            // Per-statement timeout so one slow table doesn't stall everything
-            let mut tx = self.begin().await?;
-            // READ ONLY: a local write from a function called by a view is refused, not just rolled back (nextval, INSERT in a function).
-            // It doesn't stop what a function does on another connection (dblink): that needs a role without it (docs/mcp-security.md)
-            sqlx::query("set transaction read only").execute(&mut *tx).await?;
-            sqlx::query("set local statement_timeout = '15s'").execute(&mut *tx).await?;
-            let res = crate::db::run_on(&mut tx, &sql, r.limit.max(1)).await;
-            let _ = tx.rollback().await;
-            match res {
-                Ok(result) if !result.rows.is_empty() => hits.push(FtsHit { schema, table, where_clause, result }),
-                Ok(_) => {}
-                Err(e) => crate::log!("[qurry] fts {schema}.{table}: {}", crate::logfile::error_kind(&e)),
+        let (tables, mut report) = fts_plan(r, limits, tables);
+        if tables.is_empty() {
+            return Ok(report);
+        }
+        // READ ONLY: a local write from a function called by a view is refused, not just rolled back (nextval, INSERT in a function).
+        // It doesn't stop what a function does on another connection (dblink): that needs a role without it (docs/mcp-security.md).
+        // The statement timeout so one slow table doesn't stall everything
+        let begin = |ms: u128| format!("BEGIN READ ONLY; SET LOCAL statement_timeout = '{ms}ms'");
+        // Dropped half-way (an MCP call cancelled, an error): closed, its statement cancelled on the server by the pid
+        let mut conn = ReadConn::new(self.acquire().await?, crate::db::Pool::Pg(self.clone()));
+        conn.id = sqlx::query_scalar::<_, i32>("select pg_catalog.pg_backend_pid()").fetch_one(&mut *conn).await? as i64;
+        let started = Instant::now();
+        // The open transaction: its statement timeout, its tables so far, when it began
+        let mut tx: Option<(u128, usize, Instant)> = None;
+        let mut left = tables.iter();
+        for t in left.by_ref() {
+            let Some(time) = fts_time_left(limits, started).map(|d| d.as_millis()) else {
+                report.not_searched.push(t.name());
+                break;
+            };
+            match tx {
+                Some((ms, n, at)) if ms == time && n < FTS_TX_TABLES && at.elapsed() < FTS_TX_TIME => tx = Some((ms, n + 1, at)),
+                Some(_) => {
+                    conn.execute(format!("ROLLBACK; {}", begin(time)).as_str()).await?;
+                    tx = Some((time, 1, Instant::now()));
+                }
+                None => {
+                    conn.execute(begin(time).as_str()).await?;
+                    tx = Some((time, 1, Instant::now()));
+                }
+            }
+            let where_clause = t.conds.join(" OR ");
+            let sql = format!("select * from {}.{} where {where_clause} limit {}", ident(&t.schema), ident(&t.table), r.limit.max(1));
+            match crate::db::run_on(&mut conn, &sql, r.limit.max(1)).await {
+                Ok(result) => {
+                    report.searched += 1;
+                    if !result.rows.is_empty() {
+                        report.hits.push(FtsHit { schema: t.schema.clone(), table: t.table.clone(), where_clause, result });
+                    }
+                }
+                Err(e) => {
+                    crate::log!("[qurry] fts {}: {}", t.name(), crate::logfile::error_kind(&e));
+                    // 57014: the statement timeout (or a cancel)
+                    match &e {
+                        AppError::Db(sqlx::Error::Database(d)) if d.code().as_deref() == Some("57014") => report.timed_out.push(t.name()),
+                        _ if crate::app::is_conn_lost(&e) => return Err(e),
+                        _ => report.failed.push((t.name(), e.to_string())),
+                    }
+                    // The error ended the transaction
+                    conn.execute("ROLLBACK").await?;
+                    tx = None;
+                }
             }
         }
-        Ok(hits)
+        report.not_searched.extend(left.map(FtsTable::name));
+        if tx.is_some() {
+            conn.execute("ROLLBACK").await?;
+        }
+        conn.keep().await;
+        Ok(report)
     }
 
     async fn column_hints(&self, req: &HintReq) -> AppResult<Vec<Hint>> {
@@ -695,7 +742,9 @@ impl Backend for PgPool {
 
     // ───── Running: db.rs · session.rs · app.rs ─────
 
-    /// A query's values with no decoder here come as the server's text (pg_text::wrap), under the statement's own columns.
+    /// A query's values with no decoder here come as the server's text, under the statement's own columns, and a plain read is
+    /// held to `limit` rows on the server (pg_text::wrap). A read that isn't (a locking read, a function with side effects) and
+    /// is cut off at the limit isn't read to its end: its connection is closed, which stops it on the server (#260).
     /// Run again, once, when the connection's statement cache was out of date (pg_text::stale); so are the three below
     async fn run_query(&self, sql: &str, limit: usize) -> AppResult<QueryResult> {
         let mut conn = self.acquire().await?;
@@ -704,9 +753,14 @@ impl Backend for PgPool {
             sqlx::Connection::clear_cached_statements(&mut *conn).await?;
             r = run_wrapped(&mut conn, self, sql, limit).await;
         }
-        r
+        let (r, unread) = r?;
+        if unread {
+            conn.close_on_drop();
+        }
+        Ok(r)
     }
 
+    /// An export that stops before its statement ends (an error, Cancel, a size cap) closes its connection, as run_query
     async fn export(&self, sql: &str, out: &mut Exporter) -> AppResult<()> {
         let mut conn = self.acquire().await?;
         let mut r = crate::db::export_pg_on(&mut conn, self, sql, out, false).await;
@@ -714,11 +768,15 @@ impl Backend for PgPool {
             sqlx::Connection::clear_cached_statements(&mut *conn).await?;
             r = crate::db::export_pg_on(&mut conn, self, sql, out, false).await;
         }
+        if r.is_err() {
+            conn.close_on_drop();
+        }
         r
     }
 
-    /// As run_query, the wrap inside the read-only transaction too. Without a savepoint (two round trips for every query with
-    /// such a column): a wrap that doesn't parse ends the transaction, and the statement runs as it is in a new one
+    /// As run_query, in the read-only transaction: every query is held to the limit there (the guard let only reads in), without a
+    /// savepoint (two round trips for every query): a wrap that doesn't parse ends the transaction, and the statement runs as it
+    /// is in a new one
     async fn run_read_only(&self, sql: &str, limit: usize) -> AppResult<QueryResult> {
         let (mut again, mut wrap) = (true, true);
         // One connection for every try: its statement cache is the one emptied, and read_limit stops the statement by its pid
@@ -726,12 +784,13 @@ impl Backend for PgPool {
         let read = async {
             loop {
                 let r = async {
-                    let wrapped = if wrap { pg_text::wrap(&mut conn, sql, false).await? } else { pg_text::Wrap::No };
+                    let wrapped = if wrap { pg_text::wrap(&mut conn, sql, false, limit.checked_add(1)).await? } else { pg_text::Wrap::No };
                     if matches!(wrapped, pg_text::Wrap::Unparsed) {
                         return Ok(None);
                     }
                     let r = crate::db::run_on(&mut conn, wrapped.sql(sql), limit).await?;
-                    Ok(Some(wrapped.result(r)))
+                    let unread = r.truncated && !wrapped.wrapped();
+                    Ok(Some((wrapped.result(r), unread)))
                 }
                 .await;
                 let stale = again && r.as_ref().is_err_and(pg_text::stale_app) && end_stale(&mut conn).await;
@@ -746,8 +805,11 @@ impl Backend for PgPool {
         };
         // Every try within the one limit; end_read_only once, after the last
         let Some(r) = read_limit::within(read).await else { return Err(read_limit::over_limit()) };
-        end_read_only(conn).await;
-        r
+        // Rows left unread: a ROLLBACK would first read them all. Dropped, the connection is closed and its statement cancelled
+        if !matches!(r, Ok((_, true))) {
+            end_read_only(conn).await;
+        }
+        r.map(|(r, _)| r)
     }
 
     async fn export_read_only(&self, sql: &str, out: &mut Exporter) -> AppResult<()> {
@@ -765,7 +827,10 @@ impl Backend for PgPool {
             }
         };
         let Some(r) = read_limit::within(read).await else { return Err(read_limit::over_limit()) };
-        end_read_only(conn).await;
+        // Stopped before the statement's end (the size cap): dropped as run_read_only does, not read to the end for a ROLLBACK
+        if r.is_ok() {
+            end_read_only(conn).await;
+        }
         r
     }
 
@@ -887,11 +952,16 @@ impl Backend for PgPool {
     }
 }
 
-/// A query on a connection of `pool`, read through pg_text::wrap
-async fn run_wrapped(conn: &mut sqlx::PgConnection, pool: &PgPool, sql: &str, limit: usize) -> AppResult<QueryResult> {
-    let wrapped = pg_text::wrap(conn, sql, false).await?;
+/// A statement on a connection of `pool`, a query read through pg_text::wrap. With its result: whether a read was cut off
+/// at the limit with rows left on the connection (run_query closes it). A change that returns more rows than the limit is
+/// read to its end as before: closing would roll it back
+async fn run_wrapped(conn: &mut sqlx::PgConnection, pool: &PgPool, sql: &str, limit: usize) -> AppResult<(QueryResult, bool)> {
+    let kind = DbKind::Postgres;
+    let plain = crate::guard::reruns_as_read(sql, kind).then(|| limit.checked_add(1)).flatten();
+    let wrapped = pg_text::wrap(conn, sql, false, plain).await?;
     let r = crate::db::run_pg_on(conn, wrapped.sql(sql), limit, Some(pool)).await?;
-    Ok(wrapped.result(r))
+    let unread = r.truncated && !(plain.is_some() && wrapped.wrapped()) && crate::guard::is_read(sql, kind);
+    Ok((wrapped.result(r), unread))
 }
 
 /// The statement cache of a read-only transaction's connection, emptied after pg_text::stale (its Close messages are taken in

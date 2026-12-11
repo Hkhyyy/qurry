@@ -302,8 +302,8 @@ pub(crate) enum Wrap {
     /// As it is: not a query, or nothing in it needs the server's text
     No,
     Yes(Wrapped),
-    /// As it is: its wrap doesn't parse (a data-modifying WITH, a column the server can't write so). In a transaction without
-    /// `wrap`'s savepoint, the failed Parse ended it
+    /// As it is: its wrap doesn't parse (a data-modifying WITH, a column the server can't write so; with a limit, perhaps the
+    /// statement itself). In a transaction without `wrap`'s savepoint, the failed Parse ended it
     Unparsed,
 }
 
@@ -316,6 +316,11 @@ impl Wrap {
         }
     }
 
+    /// Whether `sql()` is another statement than the one given: with a limit, one the server stops at it
+    pub(crate) fn wrapped(&self) -> bool {
+        matches!(self, Wrap::Yes(_))
+    }
+
     /// The result of running `sql()`, under the statement's own columns
     pub(crate) fn result(self, r: crate::db::QueryResult) -> crate::db::QueryResult {
         match self {
@@ -325,30 +330,59 @@ impl Wrap {
     }
 }
 
-/// The statement to run in place of the query `sql`, when a column of it has a type db::pg_value doesn't decode
-/// (session::cut_projection without a cut).
+/// The statement to run in place of the query `sql`: read through the select list that has the server write as text the
+/// columns of a type db::pg_value doesn't decode (session::cut_projection without a cut), and, with `limit`, held to that many
+/// rows on the server (#260: a statement cut off at a row limit here is still run to its end there, and its rows sent).
 ///
-/// No round trip more for a result of plain types: the columns come from the statement's own Parse and Describe, the first of
-/// the two round trips sqlx runs any statement in, made here (`prepare`), and running `sql` next binds that statement. It
-/// stays in sqlx's statement cache of the connection, as every prepared statement does (running the same text again is one
-/// round trip), so a later run can find it out of date: see `stale`. A statement that doesn't parse fails here as it would
-/// when run. With a wrap: its own Parse and Describe, under a SAVEPOINT when `guard` says a transaction is open that a wrap
-/// which doesn't parse must not abort (two round trips more)
-pub(crate) async fn wrap(conn: &mut PgConnection, sql: &str, guard: bool) -> Result<Wrap, sqlx::Error> {
+/// No round trip more for a result of plain types: the columns come from the Parse and Describe of the statement that is run,
+/// the first of the two round trips sqlx runs any statement in, made here (`prepare`); running it next binds that statement.
+/// It stays in sqlx's statement cache of the connection, as every prepared statement does (running the same text again is one
+/// round trip), so a later run can find it out of date: see `stale`. Without a limit a statement that doesn't parse fails here
+/// as it would when run; with one, what doesn't parse may be the statement or only its place in a subquery, so it is Unparsed
+/// and runs as it is. With a text wrap: its own Parse and Describe. Under a SAVEPOINT when `guard` says a transaction is open
+/// that a statement which doesn't parse must not abort (two round trips more)
+pub(crate) async fn wrap(conn: &mut PgConnection, sql: &str, guard: bool, limit: Option<usize>) -> Result<Wrap, sqlx::Error> {
     if !crate::session::is_select_like(sql) {
         return Ok(Wrap::No);
     }
-    let st = (&mut *conn).prepare(sql).await?;
-    let columns: Vec<ColumnInfo> = st.columns().iter().map(|c| ColumnInfo { name: c.name().to_string(), type_name: c.type_info().name().to_string() }).collect();
     let query = sql.trim_end().trim_end_matches(';').trim_end();
-    let Some((wrapped, _)) = crate::session::cut_projection(query, &columns, 0) else { return Ok(Wrap::No) };
-    let wrapped = format!("{wrapped} {}", same_columns(columns.len()));
-    let saved = guard && conn.execute(WRAP_SAVEPOINT[0]).await.is_ok();
-    let parses = (&mut *conn).prepare(&wrapped).await.is_ok();
-    if saved {
-        conn.execute(WRAP_SAVEPOINT[if parses { 1 } else { 2 }]).await?;
+    let limited = limit.map(|n| format!("SELECT * FROM (\n{query}\n) AS qurry_page LIMIT {n}"));
+    let limit = limit.map_or(String::new(), |n| format!(" LIMIT {n}"));
+    let (mut saved, mut failed) = (false, false);
+    // The statement's columns, by the Parse of what a result of plain types runs
+    let described = match &limited {
+        None => Some((&mut *conn).prepare(sql).await.map(|st| columns_of(&st))?),
+        Some(limited) => {
+            saved = guard && conn.execute(WRAP_SAVEPOINT[0]).await.is_ok();
+            (&mut *conn).prepare(limited).await.map(|st| columns_of(&st)).ok()
+        }
+    };
+    let mut wrap = Wrap::Unparsed;
+    if let Some(columns) = described {
+        wrap = match (crate::session::cut_projection(query, &columns, 0), limited) {
+            (None, None) => Wrap::No,
+            (None, Some(limited)) => Wrap::Yes(Wrapped { sql: limited, columns }),
+            (Some((text, _)), limited) => {
+                let text = format!("{text} {}{limit}", same_columns(columns.len()));
+                saved = saved || (guard && conn.execute(WRAP_SAVEPOINT[0]).await.is_ok());
+                failed = (&mut *conn).prepare(&text).await.is_err();
+                match (!failed, limited) {
+                    (true, _) => Wrap::Yes(Wrapped { sql: text, columns }),
+                    // The server can't write a column so: the rows are still held to the limit
+                    (false, Some(limited)) if saved => Wrap::Yes(Wrapped { sql: limited, columns }),
+                    (false, _) => Wrap::Unparsed,
+                }
+            }
+        };
     }
-    Ok(if parses { Wrap::Yes(Wrapped { sql: wrapped, columns }) } else { Wrap::Unparsed })
+    if saved {
+        conn.execute(WRAP_SAVEPOINT[if failed || matches!(wrap, Wrap::Unparsed) { 2 } else { 1 }]).await?;
+    }
+    Ok(wrap)
+}
+
+fn columns_of(st: &sqlx::postgres::PgStatement<'_>) -> Vec<ColumnInfo> {
+    st.columns().iter().map(|c| ColumnInfo { name: c.name().to_string(), type_name: c.type_info().name().to_string() }).collect()
 }
 
 /// A condition for the wrap of a statement of `n` columns that is always true, costs nothing (the planner drops what follows

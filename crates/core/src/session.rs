@@ -861,7 +861,7 @@ impl PgSession {
             self.conn.execute(VALUES_SAVEPOINT[0]).await?;
         }
         // The server writes the values db::pg_value has no decoder for (an array cut in the grid), as the page's wrap does
-        let r = match crate::backend::pg_text::wrap(&mut self.conn, sql, tx).await {
+        let r = match crate::backend::pg_text::wrap(&mut self.conn, sql, tx, None).await {
             Ok(wrapped) => run_direct_on(&mut self.conn, wrapped.sql(sql), usize::MAX, Instant::now(), &mut self.zone, tx).await,
             Err(e) => Err(e.into()),
         };

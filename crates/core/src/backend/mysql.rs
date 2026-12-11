@@ -9,7 +9,7 @@ use crate::erd::{Columns, Erd, ErdColumn, ErdRelation, ErdTable};
 use crate::error::{AppError, AppResult};
 use crate::fake::{Col, Fk, TableShape, qualified, quoted_literals, type_args};
 use crate::hints::{Hint, HintReq};
-use crate::meta::{CompletionTable, FtsHit, FtsRequest, IndexEntry, SchemaInfo, SchemaObjects, TableDetail, TableStructure};
+use crate::meta::{CompletionTable, FtsRequest, IndexEntry, SchemaInfo, SchemaObjects, TableDetail, TableStructure};
 use crate::migrate::{self, Model, norm, qualify_refs};
 use crate::session::Session;
 use crate::store::{ConnectionConfig, DbKind};
@@ -59,8 +59,8 @@ impl Backend for MySqlPool {
         crate::mysql::object_index(self).await
     }
 
-    async fn full_text_search(&self, r: &FtsRequest) -> AppResult<Vec<FtsHit>> {
-        crate::mysql::full_text_search(self, r).await
+    async fn full_text_search(&self, r: &FtsRequest, limits: &crate::meta::FtsLimits) -> AppResult<crate::meta::FtsReport> {
+        crate::mysql::full_text_search(self, r, limits).await
     }
 
     async fn column_hints(&self, req: &HintReq) -> AppResult<Vec<Hint>> {
@@ -307,28 +307,46 @@ impl Backend for MySqlPool {
 
     // ───── Running: db.rs · session.rs · app.rs ─────
 
+    /// At most `limit` rows are produced by the server for a plain read; another read cut off at the limit has its connection
+    /// closed, in place of reading the rest (mysql::run_bounded_on, #260)
     async fn run_query(&self, sql: &str, limit: usize) -> AppResult<QueryResult> {
         let mut conn = self.acquire().await?;
-        crate::mysql::run_on(&mut conn, sql, limit).await
+        let (r, unread) = crate::mysql::run_bounded_on(&mut conn, sql, limit, false).await?;
+        if unread {
+            conn.close_on_drop();
+        }
+        Ok(r)
     }
 
+    /// An export that stops before its statement ends (an error, Cancel, a size cap) closes its connection: the rows left
+    /// would be read to the end before it could be used again
     async fn export(&self, sql: &str, out: &mut Exporter) -> AppResult<()> {
         let mut conn = self.acquire().await?;
-        crate::mysql::export_on(&mut conn, sql, out, false).await
+        let r = crate::mysql::export_on(&mut conn, sql, out, false).await;
+        if r.is_err() {
+            conn.close_on_drop();
+        }
+        r
     }
 
-    /// The prepared protocol (the server accepts only one statement), in a READ ONLY transaction with a time limit
+    /// The prepared protocol (the server accepts only one statement), in a READ ONLY transaction with a time limit, as run_query
     async fn run_read_only(&self, sql: &str, limit: usize) -> AppResult<QueryResult> {
         let mut conn = begin_read_only(self).await?;
         let Some(r) = read_limit::within(crate::mysql::run_read_only_on(&mut conn, sql, limit)).await else { return Err(read_limit::over_limit()) };
-        end_read_only(conn).await;
-        r
+        // Rows left unread: the ROLLBACK would first read them all. Dropped, the connection is closed and its statement killed
+        if !matches!(r, Ok((_, true))) {
+            end_read_only(conn).await;
+        }
+        r.map(|(r, _)| r)
     }
 
     async fn export_read_only(&self, sql: &str, out: &mut Exporter) -> AppResult<()> {
         let mut conn = begin_read_only(self).await?;
         let Some(r) = read_limit::within(crate::mysql::export_on(&mut conn, sql, out, true)).await else { return Err(read_limit::over_limit()) };
-        end_read_only(conn).await;
+        // Stopped before the statement's end (the size cap): dropped as above, not read to the end for the ROLLBACK
+        if r.is_ok() {
+            end_read_only(conn).await;
+        }
         r
     }
 

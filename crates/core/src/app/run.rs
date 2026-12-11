@@ -632,6 +632,12 @@ impl AppState {
         with_pool(self, &id, |p| async move { crate::meta::full_text_search(&p, req).await }).await
     }
 
+    /// A search held to `limits` (MCP), with what became of each table in its scope
+    pub async fn full_text_search_within(&self, id: String, req: crate::meta::FtsRequest, limits: crate::meta::FtsLimits) -> AppResult<crate::meta::FtsReport> {
+        let (req, limits) = (&req, &limits);
+        with_pool(self, &id, |p| async move { crate::meta::full_text_search_within(&p, req, limits).await }).await
+    }
+
     pub async fn redis_scan(&self, id: String, cursor: String, pattern: String, count: usize, type_filter: Option<String>) -> AppResult<crate::redisdb::ScanPage> {
         crate::redisdb::scan_page(&redis_pool(self, &id).await?, &cursor, &pattern, count, type_filter.as_deref()).await
     }

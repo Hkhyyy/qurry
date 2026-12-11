@@ -15,6 +15,7 @@ mod sources;
 
 use dba::report_ids;
 use query::result_json;
+use search::{FTS_BUDGET_SECS, FTS_MAX_ROWS, FTS_MAX_TABLES};
 
 pub(crate) const MAX_ROWS: usize = 1000;
 /// Calls that run at once on one data source; the others wait their turn. Each holds a connection and runs statements there, so
@@ -117,10 +118,11 @@ impl Server {
             ),
             tool(
                 "full_text_search",
-                "Find rows containing a value across all tables of the given schemas (DataGrip Full-text Search).",
+                &format!("Find rows containing a value across the tables of the given schemas (DataGrip Full-text Search): one sequential scan per table. One call takes at most {FTS_BUDGET_SECS} s and searches at most {FTS_MAX_TABLES} tables, the smallest first; a table estimated above {FTS_MAX_ROWS} rows is searched only when named in tables. The answer has hits and, when not every table was searched to its end, timed_out, failed, skipped_big and not_searched (schema.table): narrow schemas or name tables to cover those."),
                 ds_props(json!({
                     "text": { "type": "string" },
-                    "schemas": { "type": "array", "items": { "type": "string" }, "description": "default: all user schemas" },
+                    "schemas": { "type": "array", "items": { "type": "string" }, "description": "default: all user schemas (none when tables is given)" },
+                    "tables": { "type": "array", "items": { "type": "string" }, "description": "schema.table to search whatever its size, besides schemas" },
                     "mode": { "type": "string", "enum": ["contains", "starts", "ends", "matches", "like"], "description": "default contains" },
                     "match_case": { "type": "boolean" },
                     "columns": { "type": "string", "enum": ["text", "numeric", "all"], "description": "default text" },

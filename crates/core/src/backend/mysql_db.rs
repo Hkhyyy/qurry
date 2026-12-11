@@ -123,19 +123,56 @@ fn binary_value(ty: &str, b: &[u8]) -> Option<Value> {
 }
 
 pub async fn run_on(conn: &mut sqlx::MySqlConnection, sql: &str, limit: usize) -> AppResult<QueryResult> {
-    run_on_with(conn, sql, limit, false).await
+    run_on_with(conn, sql, limit, false, true).await
 }
 
 /// Read-only path: run via the prepared protocol (the server accepts only one statement → appending statements with `;` doesn't work as a bypass).
-/// Only statements that can't be prepared (some SHOW etc., error 1295) go over the text protocol — the guard check has already passed by then
-pub async fn run_read_only_on(conn: &mut sqlx::MySqlConnection, sql: &str, limit: usize) -> AppResult<QueryResult> {
-    match run_on_with(conn, sql, limit, true).await {
-        Err(AppError::Db(sqlx::Error::Database(e))) if e.code().as_deref() == Some("HY000") && e.message().contains("prepared statement protocol") => run_on_with(conn, sql, limit, false).await,
+/// Only statements that can't be prepared (some SHOW etc., error 1295) go over the text protocol — the guard check has already passed by then.
+/// Held to `limit` rows as run_bounded_on holds a read: with the result, whether rows are left unread on the connection
+pub async fn run_read_only_on(conn: &mut sqlx::MySqlConnection, sql: &str, limit: usize) -> AppResult<(QueryResult, bool)> {
+    match run_bounded_on(conn, sql, limit, true).await {
+        Err(AppError::Db(sqlx::Error::Database(e))) if e.code().as_deref() == Some("HY000") && e.message().contains("prepared statement protocol") => run_bounded_on(conn, sql, limit, false).await,
         r => r,
     }
 }
 
-async fn run_on_with(conn: &mut sqlx::MySqlConnection, sql: &str, limit: usize, prepared: bool) -> AppResult<QueryResult> {
+/// A statement of which at most `limit` rows are taken, without the server producing the rest (#260: a result cut off at the
+/// limit was read to its end, 2,000,000 rows and 327 MB for 100). A plain read (`wrappable`) is held to limit + 1 rows on
+/// the server, by `limited`. Another read (a locking read, SHOW, a statement with RAND() or an optimizer hint) stops being read
+/// at the limit: with the result, whether rows are left unread on the connection, which the caller then closes (that ends the
+/// statement on the server) in place of reading them. A change is read to its end, as before
+pub(crate) async fn run_bounded_on(conn: &mut sqlx::MySqlConnection, sql: &str, limit: usize, prepared: bool) -> AppResult<(QueryResult, bool)> {
+    if let Some(q) = limit.checked_add(1).and_then(|n| limited(sql, n)) {
+        match run_on_with(conn, &q, limit, prepared, true).await {
+            // Where the wrap can't go (a derived table's duplicate column names: 1060) or the statement doesn't parse (1064): as it
+            // is, with its own error
+            Err(e) if matches!(error_number(&e), Some(1060 | 1064)) => {}
+            r => return Ok((r?, false)),
+        }
+    }
+    let read = crate::guard::is_read(sql, crate::store::DbKind::Mysql);
+    let r = run_on_with(conn, sql, limit, prepared, !read).await?;
+    let unread = read && r.truncated;
+    Ok((r, unread))
+}
+
+/// A plain read as the statement that gives at most its first `n` rows, for MySQL and MariaDB alike (maria_page): LIMIT after
+/// its last token when it has none of its own (MariaDB drops the ORDER BY of a derived table without a LIMIT), else wrapped
+/// in a derived table. None: not a plain read, or a statement no LIMIT can be added to
+fn limited(sql: &str, n: usize) -> Option<String> {
+    if !wrappable(sql) {
+        return None;
+    }
+    match maria_page(sql) {
+        MariaPage::Append(body) => Some(format!("{body}\nLIMIT {n}")),
+        MariaPage::Wrap => Some(format!("SELECT * FROM (\n{}\n) AS dbtool_page LIMIT {n}", page_query(sql))),
+        MariaPage::Refuse(_) => None,
+    }
+}
+
+/// `drain`: a result past `limit` rows is read to its end, so the connection can run the next statement; without it the read
+/// stops there, and the connection, with rows left on it, is for the caller to close
+async fn run_on_with(conn: &mut sqlx::MySqlConnection, sql: &str, limit: usize, prepared: bool, drain: bool) -> AppResult<QueryResult> {
     let start = Instant::now();
     let mut columns = Vec::new();
     let mut rows: Vec<Vec<Value>> = Vec::new();
@@ -154,6 +191,9 @@ async fn run_on_with(conn: &mut sqlx::MySqlConnection, sql: &str, limit: usize, 
                     }
                     if rows.len() >= limit {
                         truncated = true;
+                        if !drain {
+                            break;
+                        }
                         continue; // Must consume up to the next result/OK packet to reuse the connection
                     }
                     rows.push((0..row.len()).map(|i| value(&row, i, prepared)).collect());
@@ -1254,7 +1294,11 @@ pub async fn object_index(p: &MySqlPool) -> AppResult<Vec<IndexEntry>> {
     Ok(rows.into_iter().map(|(schema, name, kind)| IndexEntry { schema, name, kind }).collect())
 }
 
-pub async fn full_text_search(p: &MySqlPool, r: &FtsRequest) -> AppResult<Vec<FtsHit>> {
+/// One statement per table in read-only transactions that span many tables (#264: START TRANSACTION, the SELECT and a
+/// ROLLBACK per table before), each begun again after FTS_TX_TABLES tables or FTS_TX_TIME. Held to `limits`; what became of
+/// every table is in the report
+pub async fn full_text_search(p: &MySqlPool, r: &FtsRequest, limits: &crate::meta::FtsLimits) -> AppResult<crate::meta::FtsReport> {
+    use crate::meta::{FTS_TX_TABLES, FTS_TX_TIME, FtsTable, fts_plan, fts_time_left};
     let schemas = if r.schemas.is_empty() && r.tables.is_empty() { vec![] } else { r.schemas.clone() };
     let mut cond_rel = Vec::new();
     if !schemas.is_empty() {
@@ -1264,10 +1308,12 @@ pub async fn full_text_search(p: &MySqlPool, r: &FtsRequest) -> AppResult<Vec<Ft
         cond_rel.push(format!("(c.table_schema = {} and c.table_name = {})", lit(s), lit(t)));
     }
     if cond_rel.is_empty() {
-        return Ok(vec![]);
+        return Ok(Default::default());
     }
-    let rows: Vec<(String, String, String, String)> = sqlx::query_as(&format!(
-        "select cast(c.table_schema as char), cast(c.table_name as char), cast(c.column_name as char), cast(c.data_type as char) \
+    // With the rows the engine estimates (a view has none)
+    let rows: Vec<(String, String, String, String, Option<i64>)> = sqlx::query_as(&format!(
+        "select cast(c.table_schema as char), cast(c.table_name as char), cast(c.column_name as char), cast(c.data_type as char), \
+                cast(case when t.table_type = 'BASE TABLE' then t.table_rows end as signed) \
          from information_schema.columns c join information_schema.tables t on t.table_schema = c.table_schema and t.table_name = c.table_name \
          where ({}) order by c.table_schema, c.table_name, c.ordinal_position",
         cond_rel.join(" or ")
@@ -1294,8 +1340,8 @@ pub async fn full_text_search(p: &MySqlPool, r: &FtsRequest) -> AppResult<Vec<Ft
             _ => format!("{lhs} like {}", rhs_wrap(lit(&format!("%{}%", esc(t))))),
         }
     };
-    let mut tables: Vec<(String, String, Vec<String>)> = Vec::new();
-    for (schema, table, col, ty) in rows {
+    let mut tables: Vec<FtsTable> = Vec::new();
+    for (schema, table, col, ty, estimate) in rows {
         let ty = ty.to_lowercase();
         let numeric = NUM.contains(&ty.as_str());
         let take = match r.columns.as_str() {
@@ -1305,30 +1351,69 @@ pub async fn full_text_search(p: &MySqlPool, r: &FtsRequest) -> AppResult<Vec<Ft
         };
         let c = if take { Some(cond(&col, numeric)) } else { None };
         match tables.last_mut() {
-            Some((s, t, cs)) if *s == schema && *t == table => cs.extend(c),
-            _ => tables.push((schema, table, c.into_iter().collect())),
+            Some(t) if t.schema == schema && t.table == table => t.conds.extend(c),
+            _ => tables.push(FtsTable { schema, table, conds: c.into_iter().collect(), rows: estimate.and_then(|n| u64::try_from(n).ok()) }),
         }
     }
-    let mut conn = p.acquire().await?;
-    let _ = conn.execute("SET SESSION max_execution_time = 15000").await;
-    let mut hits = Vec::new();
-    for (schema, table, conds) in tables.into_iter().filter(|t| !t.2.is_empty()) {
-        let where_clause = conds.join(" OR ");
-        let sql = format!("select * from {}.{} where {where_clause} limit {}", ident(&schema), ident(&table), r.limit.max(1));
-        // READ ONLY and rolled back: a view or function with side effects (an INSERT in a stored function) is refused, not committed
-        let res = match conn.execute("START TRANSACTION READ ONLY").await {
-            Ok(_) => run_on(&mut conn, &sql, r.limit.max(1)).await,
-            Err(e) => Err(e.into()),
+    let (tables, mut report) = fts_plan(r, limits, tables);
+    if tables.is_empty() {
+        return Ok(report);
+    }
+    // Dropped half-way (an MCP call cancelled, an error): closed, its statement killed on the server by the connection's id; its
+    // transaction and time limit never go back to the pool
+    let mut conn = crate::backend::read_limit::ReadConn::new(p.acquire().await?, crate::db::Pool::My(p.clone()));
+    conn.id = sqlx::query_scalar::<_, u64>("select connection_id()").fetch_one(&mut *conn).await? as i64;
+    let started = Instant::now();
+    // The session's time limit (MariaDB has no max_execution_time: the SET fails and nothing limits a table there, as before)
+    let mut limit_ms = 0u128;
+    // The open transaction: its tables so far, when it began
+    let mut tx: Option<(usize, Instant)> = None;
+    let mut left = tables.iter();
+    for t in left.by_ref() {
+        let Some(time) = fts_time_left(limits, started).map(|d| d.as_millis()) else {
+            report.not_searched.push(t.name());
+            break;
         };
-        let _ = conn.execute("ROLLBACK").await;
-        match res {
-            Ok(result) if !result.rows.is_empty() => hits.push(FtsHit { schema, table, where_clause, result }),
-            Ok(_) => {}
-            Err(e) => crate::log!("[qurry] fts {schema}.{table}: {}", crate::logfile::error_kind(&e)),
+        if time != limit_ms {
+            let _ = conn.execute(format!("SET SESSION max_execution_time = {time}").as_str()).await;
+            limit_ms = time;
+        }
+        // READ ONLY and rolled back: a view or function with side effects (an INSERT in a stored function) is refused, not committed
+        match tx {
+            Some((n, at)) if n < FTS_TX_TABLES && at.elapsed() < FTS_TX_TIME => tx = Some((n + 1, at)),
+            _ => {
+                if tx.is_some() {
+                    conn.execute("ROLLBACK").await?;
+                }
+                conn.execute("START TRANSACTION READ ONLY").await?;
+                tx = Some((1, Instant::now()));
+            }
+        }
+        let where_clause = t.conds.join(" OR ");
+        let sql = format!("select * from {}.{} where {where_clause} limit {}", ident(&t.schema), ident(&t.table), r.limit.max(1));
+        match run_on(&mut conn, &sql, r.limit.max(1)).await {
+            Ok(result) => {
+                report.searched += 1;
+                if !result.rows.is_empty() {
+                    report.hits.push(FtsHit { schema: t.schema.clone(), table: t.table.clone(), where_clause, result });
+                }
+            }
+            Err(e) => {
+                crate::log!("[qurry] fts {}: {}", t.name(), crate::logfile::error_kind(&e));
+                // 3024: max_execution_time · 1969: MariaDB's max_statement_time · 1317: interrupted
+                match error_number(&e) {
+                    Some(3024 | 1969 | 1317) => report.timed_out.push(t.name()),
+                    _ if crate::app::is_conn_lost(&e) => return Err(e),
+                    _ => report.failed.push((t.name(), e.to_string())),
+                }
+            }
         }
     }
+    report.not_searched.extend(left.map(FtsTable::name));
+    conn.execute("ROLLBACK").await?;
     let _ = conn.execute("SET SESSION max_execution_time = 0").await;
-    Ok(hits)
+    conn.keep().await;
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -1430,6 +1515,19 @@ mod tests {
             "select * from t order by RAND() limit 5",
         ] {
             assert!(!wrappable(q), "{q}");
+        }
+    }
+
+    /// A plain read held to its first rows on the server (#260): LIMIT after its last token, a derived table when it has a LIMIT
+    /// of its own; nothing for a read no LIMIT can be added to, which runs as it is
+    #[test]
+    fn limited_reads() {
+        assert_eq!(limited("select * from t order by id desc; ", 11).as_deref(), Some("select * from t order by id desc\nLIMIT 11"));
+        assert_eq!(limited("select * from t -- all", 11).as_deref(), Some("select * from t\nLIMIT 11"));
+        assert_eq!(limited("(select 1) union (select 2)", 3).as_deref(), Some("(select 1) union (select 2)\nLIMIT 3"));
+        assert_eq!(limited("select * from t limit 5 -- own", 3).as_deref(), Some("SELECT * FROM (\nselect * from t limit 5 -- own\n) AS dbtool_page LIMIT 3"));
+        for q in ["select * from t for update", "show tables", "select /*+ MAX_EXECUTION_TIME(1000) */ * from t", "select 1; select 2", "update t set a = 1", "select * from t order by rand()"] {
+            assert_eq!(limited(q, 3), None, "{q}");
         }
     }
 
