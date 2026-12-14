@@ -44,6 +44,9 @@ pub use actions::{OPENER_FAILS, REPO_URL};
 pub use tables::Resize;
 pub use columns::COLUMNS;
 pub(crate) use tables::cut_note;
+pub(crate) use redis::{redis_part, REDIS_PREVIEW_READ_ONLY};
+#[cfg(test)]
+pub(crate) use redis::redis_grid;
 pub(crate) use palette::{is_search, scope_name};
 #[cfg(test)]
 pub(crate) use palette::sort_objects;
@@ -68,6 +71,8 @@ pub struct Console {
     pub stmts: Stmts,
     pub output: Vec<(bool, String)>,
     pub running: bool,
+    /// The run under way has a statement that isn't a plain read (the quit question says what stopping it does, #262)
+    pub run_writes: bool,
     pub tx_manual: bool,
     pub in_tx: bool,
     /// Open autocomplete list
@@ -277,7 +282,7 @@ pub const SERVER_WARNING: &str = "WARNING: ";
 impl Console {
     /// A new console's state around its editor and session
     pub fn new(editor: TextArea<'static>, session: String, output: Vec<(bool, String)>, tx_manual: bool) -> Self {
-        Console { editor, session, results: Default::default(), stmts: Default::default(), output, running: false, tx_manual, in_tx: false, complete: None, marks: Default::default(), assist: Default::default(), run_spans: Default::default(), run_error: None, joined: vec![], colors: Default::default(), params: Default::default(), schema: None }
+        Console { editor, session, results: Default::default(), stmts: Default::default(), output, running: false, run_writes: false, tx_manual, in_tx: false, complete: None, marks: Default::default(), assist: Default::default(), run_spans: Default::default(), run_error: None, joined: vec![], colors: Default::default(), params: Default::default(), schema: None }
     }
 
     /// Result tabs follow the script (#151): after an edit they follow their statements, and the caret entering another statement
@@ -542,6 +547,8 @@ impl RedisTab {
     }
 }
 
+// A few tabs live in one Vec and are never copied around: boxing the larger kinds would only add an indirection to every access
+#[allow(clippy::large_enum_variant)]
 pub enum TabKind {
     Console(Console),
     Table(TableTab),
@@ -1043,6 +1050,8 @@ pub struct App {
     saved_ws: String,
     /// Data sources whose console said it starts in Manual because it is Production (errors::PRODUCTION_MANUAL): once per run
     told_manual: std::collections::HashSet<String>,
+    /// Data sources whose Manual console said that a plain SELECT doesn't open the transaction (errors::MANUAL_READS): once per run
+    told_reads: std::collections::HashSet<String>,
     /// Last sync with the shared workspace list (None = not yet)
     pub ws_shared: Option<Vec<qurry_core::workspaces::WsInfo>>,
     /// The save file has synced with the shared list before (missing workspaces were deleted elsewhere)
@@ -1181,6 +1190,7 @@ impl App {
             startup: None,
             saved_ws: String::new(),
             told_manual: Default::default(),
+            told_reads: Default::default(),
             ws_shared: None,
             ws_synced: false,
             color: Default::default(),

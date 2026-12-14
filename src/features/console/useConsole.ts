@@ -13,11 +13,11 @@ import { commitNoticeTitle } from "../../lib/commitNotice";
 import { sharedOr } from "../../lib/shared";
 import { errorView } from "../../lib/errorText";
 import { cancelTableLoad, loadTableTab } from "../explorer/tableTab";
-import { askedStatements, explainAnalyzeAsk, explainAnalyzeNote, impactLine, isDdl, isRead, unsafeReason } from "../../lib/stmtKind";
+import { askedStatements, changesData, explainAnalyzeAsk, explainAnalyzeNote, impactLine, isDdl, isRead, unsafeReason } from "../../lib/stmtKind";
 import { explainSql } from "../../lib/explain";
 import { withoutComments } from "../../lib/sqlSplit";
 import { noticeLines } from "./notices";
-import { patch, shownStale, updTab } from "../tabs/ops";
+import { manualReadsNote, patch, shownStale, updTab } from "../tabs/ops";
 import { editorApis, setTabs, useTabsStore } from "../tabs/store";
 import type { Tab } from "../tabs/types";
 import { appendRows, applyFull, fullRequest, ofRun, sameRun } from "../grid/shared";
@@ -231,7 +231,8 @@ export function useConsole({ conns, setStatus, refresh }: { conns: ConnectionVie
     }
     // Each statement's result goes to its own tab (lib/resultTabs). While running, Output shows the statements as they run (a pinned
     // tab being viewed stays)
-    updTab(tabId, (t) => ({ ...t, running: true, activeResult: t.results.some((r) => r.id === t.activeResult && r.pinned) ? t.activeResult : "output" }));
+    const runWrites = !explain && stmts.some((s) => changesData(kind, s));
+    updTab(tabId, (t) => ({ ...t, running: true, runWrites, activeResult: t.results.some((r) => r.id === t.activeResult && r.pinned) ? t.activeResult : "output" }));
     setStatus("Executing…");
     const cap = resultTabs();
     /** Put statement i's result in its tab (shown once the run ends); the entry it went to */
@@ -414,6 +415,8 @@ export function useConsole({ conns, setStatus, refresh }: { conns: ConnectionVie
       await api.setTxMode(tab.target, tab.id, manual);
       updTab(tab.id, (t) => ({ ...t, txManual: manual, inTx: manual ? t.inTx : false, txIdle: manual ? t.txIdle : undefined }));
       log(tab.id, "info", `Transaction mode: ${manual ? "Manual" : "Auto"}`);
+      // Why a SELECT won't show as pending (Production's first console says its own note)
+      if (manual && !conns.find((c) => c.id === tab.connId)?.options?.confirmChanges) for (const l of manualReadsNote(tab.connId)) log(tab.id, "info", l.text);
     } catch (e) {
       txFailed(tab, e, commit);
     }

@@ -85,7 +85,7 @@ Each rule: the rule, why, an example in this repo. A pull request that breaks on
 17. **Locks:** `std::sync::Mutex` for short in-memory maps, never held across `.await`; `tokio::sync::Mutex<Session>` per console tab; background work takes sessions with `try_lock` and skips busy ones (`app::housekeeping`).
 18. **Periodic work goes in `app::housekeeping`**, which each app ticks (`src-tauri/src/lib.rs`, `crates/tui/src/main.rs`, `crates/mcp/src/main.rs`). Don't start a timer per app.
 19. **Every network wait has a timeout, named as a const next to its use** (`TUNNEL_GRACE` in `app/pools.rs`, `SESSION_PING` in `app/sessions.rs`, `CURSOR_IDLE` in `session.rs`, `REPORT_TIMEOUT_S` in `dba.rs`). A bare number in `Duration::from_secs(…)` in non-test code is a review finding.
-20. **Cancel by dropping the future**, and stop the server side when it keeps running: GUI `cancellable` (`src-tauri/src/commands.rs`), TUI `App::spawn_abortable` (`crates/tui/src/app/mod.rs`), `AppState::cancel_query`. Long jobs report through `transfer::Job` (progress and cancel). Blocking calls go in `spawn_blocking` (`plugin.rs` install, `rag.rs` embeddings).
+20. **Cancel by dropping the future**, and stop the server side when it keeps running: GUI `cancellable` (`src-tauri/src/commands.rs`), TUI `App::spawn_abortable` (`crates/tui/src/app/mod.rs`), `AppState::cancel_query`, MCP reads (`backend/read_limit.rs`: dropping `AppState::run_read_only` cancels its statement on the server). Long jobs report through `transfer::Job` (progress and cancel). Blocking calls go in `spawn_blocking` (`plugin.rs` install, `rag.rs` embeddings).
 
 ### Safety boundaries
 

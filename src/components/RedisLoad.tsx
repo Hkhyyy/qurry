@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Button, IconButton, Text } from "../ui";
+import { Button, IconButton, InfoTip, Text } from "../ui";
 import { IcStop } from "../ui/icons";
 import { keyTitle } from "../lib/shortcuts";
 import type { RedisLoad } from "../features/redis/useRedisLoad";
@@ -8,6 +8,8 @@ import { ErrorText } from "./ErrorText";
 
 /** Past this the time shows beside Loading… (a quick load never flickers a number) */
 const SHOW_TIME_MS = 1000;
+
+export const fmtBytes = (n: number | null) => (n == null ? "" : n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`);
 
 /** ■ in the toolbar's ⟳ spot while a load runs (as the grid's one button) */
 export const StopButton = ({ onClick }: { onClick: () => void }) => (
@@ -57,3 +59,20 @@ export function RedisLoadState({ load, onCancel, onRetry }: { load: RedisLoad; o
   if (load.phase === "failed") return <LoadFailed error={load.error} onRetry={onRetry} />;
   return null;
 }
+
+/** A long string shown as its beginning (#269): its full size, why it can't be edited yet (ⓘ) and Load whole value */
+export const ValuePreview = ({ size, onLoad }: { size: number; onLoad: () => void }) => (
+  <div className="rd-preview" role="status">
+    <Text tone="muted">Preview of {fmtBytes(size)}</Text>
+    <InfoTip
+      about="Preview"
+      info={[
+        "Only the beginning of a long value is read: Redis serves one command at a time, and sending all of it holds every other client up.",
+        "Read-only until the whole value is loaded: saving a preview would replace the value with its beginning.",
+      ]}
+    />
+    <Button size="sm" onClick={onLoad}>
+      Load whole value
+    </Button>
+  </div>
+);

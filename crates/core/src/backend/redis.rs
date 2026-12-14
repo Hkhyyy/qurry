@@ -5,7 +5,7 @@ use crate::erd::Erd;
 use crate::error::{AppError, AppResult};
 use crate::fake::TableShape;
 use crate::hints::{Hint, HintReq};
-use crate::meta::{CompletionTable, FtsHit, FtsRequest, IndexEntry, SchemaInfo, SchemaObjects, TableDetail};
+use crate::meta::{CompletionTable, FtsRequest, IndexEntry, SchemaInfo, SchemaObjects, TableDetail};
 use crate::migrate::Model;
 use crate::redisdb::RedisConn;
 use crate::session::Session;
@@ -42,7 +42,7 @@ impl Backend for Redis<'_> {
     }
 
     async fn object_ddl(&self, _schema: &str, name: &str, _kind: &str) -> AppResult<String> {
-        crate::redisdb::key_ddl(self.conn, name).await
+        crate::redis_paged::key_ddl(self.conn, name).await
     }
 
     async fn completion_meta(&self) -> AppResult<Vec<CompletionTable>> {
@@ -53,7 +53,7 @@ impl Backend for Redis<'_> {
         crate::redisdb::object_index(self.conn, &format!("db{}", self.db)).await
     }
 
-    async fn full_text_search(&self, _r: &FtsRequest) -> AppResult<Vec<FtsHit>> {
+    async fn full_text_search(&self, _r: &FtsRequest, _limits: &crate::meta::FtsLimits) -> AppResult<crate::meta::FtsReport> {
         Err(AppError::Msg("Full-text search is not available for Redis; use SCAN MATCH in the console".into()))
     }
 

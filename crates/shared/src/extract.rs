@@ -198,10 +198,14 @@ pub fn in_list(rows: &[Vec<Value>], types: &[String], kind: DbKind, opts: Option
     in_items(items)
 }
 
-/// One value of an IN list: number text bare in a numeric column of type `ty`
+/// One value of an IN list: number text bare in a numeric column of type `ty`. A PostgreSQL real is quoted: it shows by its
+/// shortest digits (0.1), which bare are a double precision number no real equals (`0.1::real in (0.1)` is false); quoted, the
+/// server reads them as a real
 fn in_item(v: &Value, ty: Option<&String>, kind: DbKind, opts: Options) -> String {
+    let real = kind == DbKind::Postgres && ty.is_some_and(|t| matches!(t.trim().to_lowercase().as_str(), "float4" | "real"));
     match v {
         Value::Null => "NULL".to_string(),
+        Value::Number(_) if real => quote(kind, &raw_text(v, opts)),
         Value::Number(_) | Value::Bool(_) => raw_text(v, opts),
         Value::String(s) if ty.is_some_and(|t| numeric_type(t)) && number_text(s, opts.strict_numbers) => s.clone(),
         other => quote(kind, &raw_text(other, opts)),
@@ -438,6 +442,10 @@ mod tests {
             assert_eq!(one(json!(s), "int8", Options::default()), format!("('{s}')"));
         }
         assert_eq!(one(json!("-1"), "int8", Options::default()), "(-1)");
+        // A PostgreSQL real: quoted, so the server compares it as a real; a double precision and MySQL's FLOAT stay bare
+        assert_eq!((one(json!(0.1), "FLOAT4", Options::default()), one(json!(0.1), "real", Options::default())), ("('0.1')".into(), "('0.1')".into()));
+        assert_eq!((one(json!(0.1), "FLOAT8", Options::default()), one(json!(3), "INT4", Options::default())), ("(0.1)".into(), "(3)".into()));
+        assert_eq!(in_list(&[vec![json!(0.1)]], &t("FLOAT"), DbKind::Mysql, Options::default()).0, "(0.1)");
         assert_eq!(one(json!(".5"), "numeric", Options::default()), "(.5)");
     }
 

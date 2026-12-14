@@ -160,8 +160,8 @@ impl App {
         self.tabs.iter().chain(saved).filter(|t| conn.is_none_or(|c| t.conn == c) && matches!(&t.kind, TabKind::Console(c) if c.in_tx)).map(|t| t.id).collect()
     }
 
-    /// What has to be answered on screen before quitting (a dialog or the designer is open, or pending grid edits or uncommitted
-    /// changes would be asked about): under the 'terminal too small' message the quit key then waits for a larger window
+    /// What has to be answered on screen before quitting (a dialog or the designer is open, or pending grid edits, uncommitted
+    /// changes or running statements would be asked about): under the 'terminal too small' message the quit key then waits for a larger window
     pub fn quit_waits_for(&self) -> Option<String> {
         if self.popup.is_some() || self.designer.is_some() {
             return Some("A dialog is open: make the window larger to answer it".into());
@@ -171,7 +171,11 @@ impl App {
             return Some(format!("Grid edits aren't saved: {again}"));
         }
         let n = self.pending_tabs(None).len();
-        (n > 0).then(|| format!("{n} console(s) have uncommitted changes: {again}"))
+        if n > 0 {
+            return Some(format!("{n} console(s) have uncommitted changes: {again}"));
+        }
+        let (n, _) = self.running_statements();
+        (n > 0).then(|| format!("{n} statement(s) are still running: make the window larger to answer, or press {} twice to stop them and quit", self.keys.label(Action::Quit)))
     }
 
     /// Close a tab. Its grids' pending edits are asked about first (app/pending.rs), in the same question as an open transaction
@@ -344,11 +348,16 @@ impl App {
         // Production starts in Manual (#106): the first such console of a source says so, and where to turn it off
         let manual = self.conn(conn).is_some_and(|c| c.config.starts_manual());
         let tell = self.conn(conn).is_some_and(|c| c.config.production_starts_manual()) && self.told_manual.insert(conn.to_string());
-        if tell {
-            self.status = qurry_shared::errors::PRODUCTION_MANUAL.into();
+        // Another source's first Manual console says why a SELECT doesn't show as pending (#267)
+        let note = match tell {
+            true => Some(qurry_shared::errors::PRODUCTION_MANUAL),
+            false => (manual && self.tell_manual_reads(conn)).then_some(qurry_shared::errors::MANUAL_READS),
+        };
+        if let Some(n) = note {
+            self.status = n.into();
         }
         let session = uuid::Uuid::new_v4().to_string();
-        let output = if tell { vec![(false, qurry_shared::errors::PRODUCTION_MANUAL.to_string())] } else { vec![] };
+        let output = note.map(|n| (false, n.to_string())).into_iter().collect();
         let id = self.push_tab(conn, db, title, TabKind::Console(Console::new(editor, session.clone(), output, manual)));
         let target = self.tabs[self.tab_index(id).unwrap()].target.clone();
         self.load_completion(target);
@@ -364,6 +373,11 @@ impl App {
         if let Some(s) = schema {
             self.console_opened_in(id, s);
         }
+    }
+
+    /// Whether a console of `conn` now in Manual should say MANUAL_READS: once per data source that isn't Production
+    pub(crate) fn tell_manual_reads(&mut self, conn: &str) -> bool {
+        self.conn(conn).is_some_and(|c| !c.config.options.confirm_changes) && self.told_reads.insert(conn.to_string())
     }
 
     /// The backend's reminders about Production transactions left open (AppState::tx_reminders): (console session, text) into

@@ -43,6 +43,7 @@ export const ScreenConsole = { ...by("Console & result"), name: "Screen · Conso
 export const ScreenConsoleRunning = { ...by("Console gutter marks"), name: "Screen · Console running: [■ Cancel] and gutter marks" };
 export const ScreenConsoleEditable ={ ...by("Console result: editable"), name: "Screen · Console result: editable" };
 export const ScreenPendingChanges = { ...by("Pending changes"), name: "Screen · Pending changes" };
+export const ScreenQuitRunning = { ...by("Quit: statements running"), name: "Screen · Quit: statements running (#262)" };
 export const ScreenConsoleReadOnly = { ...by("Console result: read-only"), name: "Screen · Console result: read-only (why)" };
 // #135: a load waiting on a source that reconnects (the GUI's status bar and toast)
 export const ScreenReconnectWaiting = { ...by("Reconnect: table tab waiting"), name: "Screen · Reconnect: table tab waiting" };
@@ -109,6 +110,10 @@ export const ScreenRedis = { ...by("Redis"), name: "Screen · Redis" };
 export const ScreenRedisDatabase = { ...by("Redis: database"), name: "Screen · Redis: database (d)" };
 export const ScreenRedisCommandLine = { ...by("Redis: command line"), name: "Screen · Redis: command line (:)" };
 export const ScreenRedisArgumentHints = { ...by("Redis: argument hints"), name: "Screen · Redis: argument hints" };
+// #269: keys too big to read whole
+export const ScreenRedisLongString = { ...by("Redis: long string (preview)"), name: "Screen · Redis: long string, preview (#269)" };
+export const ScreenRedisBigCollection = { ...by("Redis: big collection (paged)"), name: "Screen · Redis: big collection, paged (#269)" };
+export const ScreenRedisKeyDdlNote = { ...by("Redis: key DDL (big key)"), name: "Screen · Redis: Go to DDL of a big key, note (#269)" };
 export const ScreenRedisLoading = { ...by("Redis: loading"), name: "Screen · Redis: loading (#220)" };
 export const ScreenRedisFailed = { ...by("Redis: failed"), name: "Screen · Redis: failed, r retries (#220)" };
 export const ScreenRedisReconnecting = { ...by("Redis: reconnecting"), name: "Screen · Redis: reconnecting (#220)" };

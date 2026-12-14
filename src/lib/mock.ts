@@ -380,6 +380,8 @@ const redisKeys = (id: string) =>
         { key: "tags", type: "set", ttl: -1 },
         { key: "rank", type: "zset", ttl: 101_000_000 },
         { key: "events", type: "stream", ttl: -1 },
+        // window.__mockRedisBig: keys too big to read whole (#269)
+        ...((globalThis as any).__mockRedisBig ? [{ key: "big_report", type: "string", ttl: -1 }, { key: "big_visits", type: "hash", ttl: -1 }] : []),
       ];
 /** SCAN MATCH with * and ? only */
 const redisMatch = (pattern: string | undefined, key: string) =>
@@ -427,8 +429,13 @@ const handlers: Record<string, (a: any) => unknown> = {
   }),
   redis_overview: async (a: any) => (await redisWait("overview", a), { configAllowed: !(globalThis as any).__mockRedis?.managed, databases: [{ name: "db0", keys: 7 }, { name: "db3", keys: 2 }] }),
   redis_key_names: (a: any) => redisKeys(a.id).map((k) => k.key).filter((k) => k.startsWith(a.prefix)).sort().slice(0, a.max),
+  // big_report (20 MB): its first 64 KB until `whole`; big_visits: the first `limit` of 200,000 fields
   redis_key: async (a: any) => (await redisWait("key", a),
-    a.key === "user:1"
+    a.key === "big_report"
+      ? { type: "string", ttl: -1, length: 20_971_520, memory: 20_971_576, encoding: "raw", truncated: !a.whole, value: "report line ".repeat(a.whole ? 20_000 : 5_461) + (a.whole ? "END" : "") }
+      : a.key === "big_visits"
+      ? { type: "hash", ttl: -1, length: 200_000, memory: 11_700_000, encoding: "hashtable", truncated: true, value: Array.from({ length: Math.min(a.limit ?? 1000, 200_000) }, (_, i) => [`user:${String(i + 1).padStart(6, "0")}`, String((i * 37) % 500)]) }
+      : a.key === "user:1"
       ? { type: "hash", ttl: -1, length: 3, memory: 96, encoding: "listpack", truncated: false, value: [["age", "30"], ["email", "a@b.c"], ["profile", '{"city":"Seoul","tags":["vip","beta"]}']] }
       : a.key === "rank"
       ? { type: "zset", ttl: 86400000, length: 2, memory: 72, encoding: "listpack", truncated: false, value: [["alice", "10"], ["bob", "20"]] }
@@ -631,6 +638,9 @@ const handlers: Record<string, (a: any) => unknown> = {
   // window.__mockDdlCalls counts the loads (DDL tab → Reload); window.__mockDdlExtra is put in front of the text
   object_ddl: (a: any) => {
     (globalThis as any).__mockDdlCalls = ((globalThis as any).__mockDdlCalls ?? 0) + 1;
+    // A Redis key too big to read whole (#269): its first elements, the first line saying so
+    if (a.name === "big_visits")
+      return `# Only the first 10000 of 200000 fields: this recreates a part of the key.\n# Go to DDL reads at most 10000 elements and 4.0 MB of a key.\n# Copy the whole key with DUMP / RESTORE.\n${Array.from({ length: 20 }, (_, p) => `HSET big_visits ${Array.from({ length: 500 }, (_, i) => `user:${String(p * 500 + i + 1).padStart(6, "0")} ${((p * 500 + i) * 37) % 500}`).join(" ")}`).join("\n")}\n`;
     return ((globalThis as any).__mockDdlExtra ?? "") + `CREATE TABLE ${a.schema}.${a.name}\n(\n    id bigint DEFAULT nextval('users_id_seq'::regclass) NOT NULL,\n    user_name character varying(50) NOT NULL,\n    CONSTRAINT users_pkey PRIMARY KEY (id)\n);\n`;
   },
   // Instance i-00000000000000000 never connects (like a stopped one): the test runs until cancel_call. On i-0000000000000dead it

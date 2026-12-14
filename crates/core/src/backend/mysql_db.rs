@@ -123,19 +123,56 @@ fn binary_value(ty: &str, b: &[u8]) -> Option<Value> {
 }
 
 pub async fn run_on(conn: &mut sqlx::MySqlConnection, sql: &str, limit: usize) -> AppResult<QueryResult> {
-    run_on_with(conn, sql, limit, false).await
+    run_on_with(conn, sql, limit, false, true).await
 }
 
 /// Read-only path: run via the prepared protocol (the server accepts only one statement → appending statements with `;` doesn't work as a bypass).
-/// Only statements that can't be prepared (some SHOW etc., error 1295) go over the text protocol — the guard check has already passed by then
-pub async fn run_read_only_on(conn: &mut sqlx::MySqlConnection, sql: &str, limit: usize) -> AppResult<QueryResult> {
-    match run_on_with(conn, sql, limit, true).await {
-        Err(AppError::Db(sqlx::Error::Database(e))) if e.code().as_deref() == Some("HY000") && e.message().contains("prepared statement protocol") => run_on_with(conn, sql, limit, false).await,
+/// Only statements that can't be prepared (some SHOW etc., error 1295) go over the text protocol — the guard check has already passed by then.
+/// Held to `limit` rows as run_bounded_on holds a read: with the result, whether rows are left unread on the connection
+pub async fn run_read_only_on(conn: &mut sqlx::MySqlConnection, sql: &str, limit: usize) -> AppResult<(QueryResult, bool)> {
+    match run_bounded_on(conn, sql, limit, true).await {
+        Err(AppError::Db(sqlx::Error::Database(e))) if e.code().as_deref() == Some("HY000") && e.message().contains("prepared statement protocol") => run_bounded_on(conn, sql, limit, false).await,
         r => r,
     }
 }
 
-async fn run_on_with(conn: &mut sqlx::MySqlConnection, sql: &str, limit: usize, prepared: bool) -> AppResult<QueryResult> {
+/// A statement of which at most `limit` rows are taken, without the server producing the rest (#260: a result cut off at the
+/// limit was read to its end, 2,000,000 rows and 327 MB for 100). A plain read (`wrappable`) is held to limit + 1 rows on
+/// the server, by `limited`. Another read (a locking read, SHOW, a statement with RAND() or an optimizer hint) stops being read
+/// at the limit: with the result, whether rows are left unread on the connection, which the caller then closes (that ends the
+/// statement on the server) in place of reading them. A change is read to its end, as before
+pub(crate) async fn run_bounded_on(conn: &mut sqlx::MySqlConnection, sql: &str, limit: usize, prepared: bool) -> AppResult<(QueryResult, bool)> {
+    if let Some(q) = limit.checked_add(1).and_then(|n| limited(sql, n)) {
+        match run_on_with(conn, &q, limit, prepared, true).await {
+            // Where the wrap can't go (a derived table's duplicate column names: 1060) or the statement doesn't parse (1064): as it
+            // is, with its own error
+            Err(e) if matches!(error_number(&e), Some(1060 | 1064)) => {}
+            r => return Ok((r?, false)),
+        }
+    }
+    let read = crate::guard::is_read(sql, crate::store::DbKind::Mysql);
+    let r = run_on_with(conn, sql, limit, prepared, !read).await?;
+    let unread = read && r.truncated;
+    Ok((r, unread))
+}
+
+/// A plain read as the statement that gives at most its first `n` rows, for MySQL and MariaDB alike (maria_page): LIMIT after
+/// its last token when it has none of its own (MariaDB drops the ORDER BY of a derived table without a LIMIT), else wrapped
+/// in a derived table. None: not a plain read, or a statement no LIMIT can be added to
+fn limited(sql: &str, n: usize) -> Option<String> {
+    if !wrappable(sql) {
+        return None;
+    }
+    match maria_page(sql) {
+        MariaPage::Append(body) => Some(format!("{body}\nLIMIT {n}")),
+        MariaPage::Wrap => Some(format!("SELECT * FROM (\n{}\n) AS dbtool_page LIMIT {n}", page_query(sql))),
+        MariaPage::Refuse(_) => None,
+    }
+}
+
+/// `drain`: a result past `limit` rows is read to its end, so the connection can run the next statement; without it the read
+/// stops there, and the connection, with rows left on it, is for the caller to close
+async fn run_on_with(conn: &mut sqlx::MySqlConnection, sql: &str, limit: usize, prepared: bool, drain: bool) -> AppResult<QueryResult> {
     let start = Instant::now();
     let mut columns = Vec::new();
     let mut rows: Vec<Vec<Value>> = Vec::new();
@@ -154,6 +191,9 @@ async fn run_on_with(conn: &mut sqlx::MySqlConnection, sql: &str, limit: usize, 
                     }
                     if rows.len() >= limit {
                         truncated = true;
+                        if !drain {
+                            break;
+                        }
                         continue; // Must consume up to the next result/OK packet to reuse the connection
                     }
                     rows.push((0..row.len()).map(|i| value(&row, i, prepared)).collect());
@@ -261,6 +301,12 @@ fn ends_in_procedure(s: &str) -> bool {
     ["call", "execute"].contains(&first) || is_compound(s)
 }
 
+/// FLUSH TABLES t … WITH READ LOCK or FOR EXPORT (s = strip_comments_lead(sql)): table locks, held until UNLOCK TABLES, which a
+/// START TRANSACTION releases as it does LOCK TABLES' (MySession::locked)
+fn takes_table_locks(s: &str) -> bool {
+    s.starts_with("flush table") && (s.contains("read lock") || s.contains("for export"))
+}
+
 /// Statements that change rows (s = strip_comments_lead(sql))
 fn changes_rows(s: &str) -> bool {
     let first = first_word(s);
@@ -282,8 +328,12 @@ pub struct MySession {
     /// A change ran in the open transaction (audit::is_change, as the Production log has it): a transaction opened by BEGIN or
     /// guessed after a SELECT in Manual mode has none, so ending it saves nothing
     pub changed: bool,
-    /// Production (Session::set_reads_outside_tx): in Manual mode a plain read before the transaction is open runs as in Auto
-    pub(crate) reads_outside_tx: bool,
+    /// LOCK TABLES (or a FLUSH TABLES that locks them: takes_table_locks) ran and no UNLOCK TABLES since: a read's own transaction (reading_first) would release the table locks, as any
+    /// START TRANSACTION does, so reads open the user's transaction, as autocommit=0 does
+    locked: bool,
+    /// The last statement that wasn't another SET was a SET TRANSACTION (the next transaction's isolation level or access mode): a
+    /// read's own transaction would use it up, so the next statement opens the user's
+    level_set: bool,
     /// How the last statement ended the open transaction, when it did by itself (audit::IMPLICIT_COMMIT or audit::ENDED_UNKNOWN):
     /// not a COMMIT / ROLLBACK, a deadlock in a row change or a lost connection
     pub ended: Option<&'static str>,
@@ -308,8 +358,9 @@ pub struct MySession {
     cut_cols: Vec<CutAs>,
     cut_at: usize,
     cut_list: String,
-    /// db::row_bound of the pages of `more`: their columns described and each of a bounded size (db::PageBudget)
-    row_bound: Option<usize>,
+    /// Rows the last page of `more` took when it stopped at db::PAGE_BYTES (usize::MAX: none did): the next page asks for no more,
+    /// so only the first page of wide rows reads rows it then drops (read_page)
+    fits: usize,
     /// The server is MariaDB, which drops an ORDER BY in a derived table: a first page isn't wrapped there (first_page), and the
     /// next ones are read as maria_page says
     mariadb: bool,
@@ -323,8 +374,8 @@ impl MySession {
         let mut conn = p.acquire().await?;
         let (id, version): (u64, String) = sqlx::query_as("select connection_id(), cast(version() as char)").fetch_one(&mut *conn).await?;
         let mut s = Self {
-            conn, id: id as i64, manual: false, in_tx: false, changed: false, reads_outside_tx: false, ended: None, probe: true, more: None, reread: false, own_use: false, rows_at_begin: None, rows_before: None, abandoned: false,
-            cut: 0, cut_cols: Vec::new(), cut_at: 0, cut_list: "*".into(), row_bound: None, mariadb: version.contains("MariaDB"),
+            conn, id: id as i64, manual: false, in_tx: false, changed: false, locked: false, level_set: false, ended: None, probe: true, more: None, reread: false, own_use: false, rows_at_begin: None, rows_before: None, abandoned: false,
+            cut: 0, cut_cols: Vec::new(), cut_at: 0, cut_list: "*".into(), fits: usize::MAX, mariadb: version.contains("MariaDB"),
         };
         // Best effort: a MySQL-protocol server without transactions (ClickHouse, older StarRocks / Doris) still opens, without the probe
         let began = s.conn.execute("START TRANSACTION").await.is_ok();
@@ -337,6 +388,20 @@ impl MySession {
 
     pub async fn ping(&mut self) {
         let _ = self.conn.execute("select 1").await;
+    }
+
+    /// Session::holds_state, in one round trip: a user variable or a user lock (GET_LOCK) of this connection, as
+    /// performance_schema has them. It can't say (true) on MariaDB, without the privilege, with performance_schema off or this
+    /// thread not instrumented, or when user locks aren't instrumented (MySQL 5.7's default)
+    pub(crate) async fn holds_state(&mut self) -> bool {
+        if self.mariadb {
+            return true;
+        }
+        let sql = "select (select count(*) from performance_schema.threads where processlist_id = connection_id()) = 0 \
+                   or exists (select 1 from performance_schema.user_variables_by_thread v join performance_schema.threads t on t.thread_id = v.thread_id where t.processlist_id = connection_id()) \
+                   or exists (select 1 from performance_schema.metadata_locks l join performance_schema.threads t on t.thread_id = l.owner_thread_id where t.processlist_id = connection_id() and l.object_type = 'USER LEVEL LOCK') \
+                   or not exists (select 1 from performance_schema.setup_instruments where name = 'wait/lock/metadata/sql/mdl' and enabled = 'YES')";
+        sqlx::query_scalar::<_, i64>(sql).persistent(false).fetch_one(&mut *self.conn).await.map_or(true, |n| n != 0)
     }
 
     /// Session::check. A statement that runs nothing, not the protocol's ping: sqlx reads past a statement's answer that was left
@@ -472,9 +537,12 @@ impl MySession {
     }
 
     pub async fn run(&mut self, sql: &str, limit: usize) -> AppResult<QueryResult> {
-        // Production: autocommit=0 opens a transaction for a plain read too; it runs in a read-only one of its own instead, ended
-        // with it, as in Auto (Session::set_reads_outside_tx). Read-only: a function in it that writes is refused, not committed
-        let read_first = self.reading_first() && crate::session::plain_read(sql, crate::store::DbKind::Mysql) && self.begin_read().await;
+        // autocommit=0 opens a transaction for a plain read too; it runs in a read-only one of its own instead, ended with it, as
+        // in Auto (reading_first). Read-only: a function in it that writes is refused, not committed
+        let read_first = self.reading_first() && crate::session::reads_first(sql, crate::store::DbKind::Mysql) && self.begin_read().await;
+        let lead = strip_comments_lead(sql);
+        self.locked = (self.locked || lead.starts_with("lock table") || takes_table_locks(&lead)) && !lead.starts_with("unlock table");
+        self.level_set = lead.starts_with("set transaction") || (self.level_set && lead.starts_with("set"));
         let mut r = self.run_inner(sql, limit).await;
         if !read_first {
             return r;
@@ -486,9 +554,10 @@ impl MySession {
         r.map_err(crate::session::read_first_refused)
     }
 
-    /// Manual mode on Production with no transaction open yet (Session::set_reads_outside_tx)
+    /// Manual mode with no transaction open yet (PgSession::reading_first), unless a read's own transaction would undo what the
+    /// user set up for theirs (locked, level_set)
     fn reading_first(&self) -> bool {
-        self.manual && !self.in_tx && self.reads_outside_tx
+        self.manual && !self.in_tx && !self.locked && !self.level_set
     }
 
     /// The read-only transaction of a read outside the user's (reading_first). false: the server has none (the read then opens the
@@ -658,9 +727,17 @@ impl MySession {
         Some(ddl.trim_start().to_ascii_uppercase().starts_with("CREATE TEMPORARY TABLE"))
     }
 
-    /// The session's current database (USE): "" when none is selected, None when it can't be read
+    /// The session's current database (USE): "" when none is selected, None when it can't be read. Over the text protocol: a
+    /// prepared DATABASE() answers with the database it was prepared in (sqlx keeps the statement), so after a USE it said the old one
     pub async fn database(&mut self) -> Option<String> {
-        sqlx::query_scalar::<_, Option<String>>("select cast(database() as char)").fetch_one(&mut *self.conn).await.ok().map(Option::unwrap_or_default)
+        let row = self.conn.fetch_one(sqlx::raw_sql("select cast(database() as char)")).await.ok()?;
+        row.try_get::<Option<String>, _>(0).ok().map(Option::unwrap_or_default)
+    }
+
+    /// USE `db` (Session::set_schema)
+    pub(crate) async fn use_database(&mut self, db: &str) -> AppResult<()> {
+        self.conn.execute(format!("USE {}", qurry_shared::sql::quote_ident(crate::store::DbKind::Mysql, db)).as_str()).await?;
+        Ok(())
     }
 
     /// Session::tx_wrote, of what the statements can't tell (a function that writes): the session's UPDATE and DELETE row counts
@@ -739,14 +816,13 @@ impl MySession {
         Ok(r)
     }
 
-    /// How the pages of the next result read their columns: cut (cut_projection) when they are known (described), else whole;
-    /// and the widest row they can give (db::row_bound)
+    /// How the pages of the next result read their columns: cut (cut_projection) when they are known (described), else whole
     fn plan_page(&mut self, columns: Option<&[ColumnInfo]>) {
         (self.cut_cols, self.cut_at, self.cut_list) = match columns.and_then(|c| cut_projection(c, self.cut)) {
             Some((list, how)) => (how, self.cut, list),
             None => (Vec::new(), 0, "*".into()),
         };
-        self.row_bound = columns.and_then(|c| crate::db::row_bound(c, &self.cut_cols, self.cut_at, fixed_bytes));
+        self.fits = usize::MAX;
     }
 
     /// Whether a statement's pages can be read wrapped (wrappable) on this server
@@ -785,38 +861,25 @@ impl MySession {
         }
     }
 
-    /// Up to `limit` rows of `sql` after `offset`, in chunks of `SELECT <cut_list> FROM (<sql>) … LIMIT n OFFSET o` until `limit`
-    /// rows are in or their values reach db::PAGE_BYTES (db::PageBudget), on MariaDB as maria_page says: one chunk, so one run of the statement, when the
-    /// described columns bound the row size and the whole page fits at that size. Several chunks get no transaction of their own:
-    /// in Auto mode START TRANSACTION would release the user's LOCK TABLES, so another session's change between chunks can lose
-    /// or repeat a row, as it can between pages. truncated: the last chunk was full
+    /// Up to `limit` rows of `sql` after `offset`: one statement, `SELECT <cut_list> FROM (<sql>) … LIMIT limit OFFSET offset` (on
+    /// MariaDB as maria_page says), so one run of it per page (#266: a sorted or filtered page is one scan, not one per chunk).
+    /// Rows are taken until their values reach db::PAGE_BYTES (page_rows); the next page starts after the last row taken, and
+    /// asks for as many rows as this one took (`fits`). truncated: the statement gave the rows asked for, or the page stopped early
     async fn read_page(&mut self, sql: &str, offset: usize, limit: usize) -> AppResult<QueryResult> {
         let start = Instant::now();
-        let mut budget = crate::db::PageBudget::new(self.row_bound);
-        let (mut columns, mut rows, mut done) = (Vec::new(), Vec::new(), false);
-        let maria = self.mariadb.then(|| maria_page(sql));
-        if let Some(MariaPage::Refuse(why)) = maria {
-            return Err(AppError::Msg(format!("MariaDB can't load more rows of this statement: {why}. Add LIMIT … OFFSET … to it to read further")));
-        }
-        while let Some(n) = budget.next(limit - rows.len()) {
-            let o = offset + rows.len();
-            let q = match maria {
-                Some(MariaPage::Append(body)) => format!("{body}\nLIMIT {n} OFFSET {o}"),
-                _ => page_sql(sql, &self.cut_list, n, o),
-            };
-            let chunk = run_on(&mut self.conn, &q, n).await?;
-            if columns.is_empty() {
-                columns = chunk.columns;
-            }
-            budget.add(&chunk.rows);
-            done = chunk.rows.len() < n;
-            rows.extend(chunk.rows);
-            if done {
-                break;
-            }
-        }
+        let limit = limit.min(self.fits);
+        let q = match self.mariadb.then(|| maria_page(sql)) {
+            Some(MariaPage::Refuse(why)) => return Err(AppError::Msg(format!("MariaDB can't load more rows of this statement: {why}. Add LIMIT … OFFSET … to it to read further"))),
+            Some(MariaPage::Append(body)) => format!("{body}\nLIMIT {limit} OFFSET {offset}"),
+            _ => page_sql(sql, &self.cut_list, limit, offset),
+        };
+        let (columns, mut rows, sent) = page_rows(&mut self.conn, &q).await?;
         let cut = cut_cells(&mut rows, &self.cut_cols, self.cut_at);
-        Ok(QueryResult { cut, ..query_result(columns, rows, 0, !done, start, true) })
+        let more = sent >= limit || rows.len() < sent;
+        if rows.len() < sent {
+            self.fits = rows.len().max(1);
+        }
+        Ok(QueryResult { cut, ..query_result(columns, rows, 0, more, start, true) })
     }
 
     /// Characters of a long value the pages read from the next result on (Session::set_cut)
@@ -848,26 +911,44 @@ impl MySession {
     }
 }
 
-/// db::row_bound's width of a MySQL column read whole: numbers, dates and times, BIT (a number), ENUM (a member: 255 characters
-/// at most). Not GEOMETRY: any size over the wire, however short its text
-fn fixed_bytes(ty: &str) -> Option<usize> {
-    match ty {
-        "BOOLEAN" | "TINYINT" | "SMALLINT" | "MEDIUMINT" | "INT" | "INTEGER" | "BIGINT" | "TINYINT UNSIGNED" | "SMALLINT UNSIGNED"
-        | "MEDIUMINT UNSIGNED" | "INT UNSIGNED" | "BIGINT UNSIGNED" | "YEAR" | "FLOAT" | "DOUBLE" | "DECIMAL" | "DATE" | "TIME"
-        | "DATETIME" | "TIMESTAMP" | "BIT" => Some(crate::db::FIXED_BYTES),
-        "ENUM" => Some(255 * 4),
-        _ => None,
-    }
-}
-
 /// A statement as a page wraps it: without the `;` it ends with
 fn page_query(sql: &str) -> &str {
     sql.trim().trim_end_matches(';').trim()
 }
 
-/// One chunk of a page of `sql` (page_query), the statement on lines of its own: a `--` comment at its end ends there
+/// A page of `sql` (page_query), the statement on lines of its own: a `--` comment at its end ends there
 fn page_sql(sql: &str, list: &str, n: usize, offset: usize) -> String {
     format!("SELECT {list} FROM (\n{sql}\n) AS dbtool_page LIMIT {n} OFFSET {offset}")
+}
+
+/// The rows of one page statement `q` (MySession::read_page), taken until their values reach db::PAGE_BYTES (db::PageBudget, #194):
+/// the text protocol sends the statement's whole result, so the rows after them are read off the wire and dropped (at most the
+/// page's `limit` rows, each as long as the page's cut lets a value be). → (columns, the rows taken, the rows the statement gave)
+async fn page_rows(conn: &mut sqlx::MySqlConnection, q: &str) -> AppResult<(Vec<ColumnInfo>, Vec<Vec<Value>>, usize)> {
+    let mut budget = crate::db::PageBudget::new(None);
+    let (mut columns, mut rows, mut sent, mut full) = (Vec::new(), Vec::new(), 0, false);
+    {
+        let mut stream = conn.fetch(sqlx::raw_sql(q));
+        while let Some(row) = stream.try_next().await? {
+            sent += 1;
+            if full {
+                continue;
+            }
+            if columns.is_empty() {
+                columns = columns_of(&row);
+            }
+            rows.push((0..row.len()).map(|i| value(&row, i, false)).collect::<Vec<Value>>());
+            budget.add(&rows[rows.len() - 1..]);
+            full = budget.next(1).is_none();
+        }
+    }
+    // Column info for a page of 0 rows, as run_on reads it
+    if sent == 0
+        && let Ok(d) = conn.describe(q).await
+    {
+        columns = d.columns().iter().map(|c| ColumnInfo { name: c.name().to_string(), type_name: c.type_info().name().to_string() }).collect();
+    }
+    Ok((columns, rows, sent))
 }
 
 /// How a MariaDB page of a statement (page_query) is read (#200). MariaDB drops an ORDER BY in a derived table without a LIMIT,
@@ -925,9 +1006,9 @@ async fn describe(conn: &mut sqlx::MySqlConnection, sql: &str) -> AppResult<Vec<
     Ok(d.columns().iter().map(|c| ColumnInfo { name: c.name().to_string(), type_name: c.type_info().name().to_string() }).collect())
 }
 
-/// Whether a console read's pages can be read wrapped, chunk by chunk (MySession::first_page): one plain read (no INTO, no
+/// Whether a console read's pages can be read wrapped, page by page (MySession::first_page): one plain read (no INTO, no
 /// FOR UPDATE / LOCK IN SHARE MODE, no call with side effects: session::plain_read) that gives the same rows each time it runs:
-/// no SQL_CALC_FOUND_ROWS (FOUND_ROWS() would count the last chunk), no RAND(), no variable set in it (`:=`), no executable
+/// no SQL_CALC_FOUND_ROWS (FOUND_ROWS() would count the page), no RAND(), no variable set in it (`:=`), no executable
 /// comment (`/*! … */` hides what it runs), no optimizer hint (`/*+ … */`: MAX_EXECUTION_TIME, SET_VAR act on the outer SELECT
 /// only, which the wrap makes another). SHOW, EXPLAIN and CALL aren't select-like
 fn wrappable(sql: &str) -> bool {
@@ -1254,7 +1335,11 @@ pub async fn object_index(p: &MySqlPool) -> AppResult<Vec<IndexEntry>> {
     Ok(rows.into_iter().map(|(schema, name, kind)| IndexEntry { schema, name, kind }).collect())
 }
 
-pub async fn full_text_search(p: &MySqlPool, r: &FtsRequest) -> AppResult<Vec<FtsHit>> {
+/// One statement per table in read-only transactions that span many tables (#264: START TRANSACTION, the SELECT and a
+/// ROLLBACK per table before), each begun again after FTS_TX_TABLES tables or FTS_TX_TIME. Held to `limits`; what became of
+/// every table is in the report
+pub async fn full_text_search(p: &MySqlPool, r: &FtsRequest, limits: &crate::meta::FtsLimits) -> AppResult<crate::meta::FtsReport> {
+    use crate::meta::{FTS_TX_TABLES, FTS_TX_TIME, FtsTable, fts_plan, fts_time_left};
     let schemas = if r.schemas.is_empty() && r.tables.is_empty() { vec![] } else { r.schemas.clone() };
     let mut cond_rel = Vec::new();
     if !schemas.is_empty() {
@@ -1264,10 +1349,12 @@ pub async fn full_text_search(p: &MySqlPool, r: &FtsRequest) -> AppResult<Vec<Ft
         cond_rel.push(format!("(c.table_schema = {} and c.table_name = {})", lit(s), lit(t)));
     }
     if cond_rel.is_empty() {
-        return Ok(vec![]);
+        return Ok(Default::default());
     }
-    let rows: Vec<(String, String, String, String)> = sqlx::query_as(&format!(
-        "select cast(c.table_schema as char), cast(c.table_name as char), cast(c.column_name as char), cast(c.data_type as char) \
+    // With the rows the engine estimates (a view has none)
+    let rows: Vec<(String, String, String, String, Option<i64>)> = sqlx::query_as(&format!(
+        "select cast(c.table_schema as char), cast(c.table_name as char), cast(c.column_name as char), cast(c.data_type as char), \
+                cast(case when t.table_type = 'BASE TABLE' then t.table_rows end as signed) \
          from information_schema.columns c join information_schema.tables t on t.table_schema = c.table_schema and t.table_name = c.table_name \
          where ({}) order by c.table_schema, c.table_name, c.ordinal_position",
         cond_rel.join(" or ")
@@ -1294,8 +1381,8 @@ pub async fn full_text_search(p: &MySqlPool, r: &FtsRequest) -> AppResult<Vec<Ft
             _ => format!("{lhs} like {}", rhs_wrap(lit(&format!("%{}%", esc(t))))),
         }
     };
-    let mut tables: Vec<(String, String, Vec<String>)> = Vec::new();
-    for (schema, table, col, ty) in rows {
+    let mut tables: Vec<FtsTable> = Vec::new();
+    for (schema, table, col, ty, estimate) in rows {
         let ty = ty.to_lowercase();
         let numeric = NUM.contains(&ty.as_str());
         let take = match r.columns.as_str() {
@@ -1305,30 +1392,68 @@ pub async fn full_text_search(p: &MySqlPool, r: &FtsRequest) -> AppResult<Vec<Ft
         };
         let c = if take { Some(cond(&col, numeric)) } else { None };
         match tables.last_mut() {
-            Some((s, t, cs)) if *s == schema && *t == table => cs.extend(c),
-            _ => tables.push((schema, table, c.into_iter().collect())),
+            Some(t) if t.schema == schema && t.table == table => t.conds.extend(c),
+            _ => tables.push(FtsTable { schema, table, conds: c.into_iter().collect(), rows: estimate.and_then(|n| u64::try_from(n).ok()) }),
         }
     }
-    let mut conn = p.acquire().await?;
-    let _ = conn.execute("SET SESSION max_execution_time = 15000").await;
-    let mut hits = Vec::new();
-    for (schema, table, conds) in tables.into_iter().filter(|t| !t.2.is_empty()) {
-        let where_clause = conds.join(" OR ");
-        let sql = format!("select * from {}.{} where {where_clause} limit {}", ident(&schema), ident(&table), r.limit.max(1));
-        // READ ONLY and rolled back: a view or function with side effects (an INSERT in a stored function) is refused, not committed
-        let res = match conn.execute("START TRANSACTION READ ONLY").await {
-            Ok(_) => run_on(&mut conn, &sql, r.limit.max(1)).await,
-            Err(e) => Err(e.into()),
+    let (tables, mut report) = fts_plan(r, limits, tables);
+    if tables.is_empty() {
+        return Ok(report);
+    }
+    // Dropped half-way (an MCP call cancelled, an error): closed, its statement killed on the server by the connection's id; its
+    // transaction and time limit never go back to the pool
+    let mut conn = crate::backend::read_limit::ReadConn::new(p.acquire().await?, crate::db::Pool::My(p.clone()));
+    conn.id = sqlx::query_scalar::<_, u64>("select connection_id()").fetch_one(&mut *conn).await? as i64;
+    let started = Instant::now();
+    // The session's time limit (MariaDB has no max_execution_time: the SET fails and nothing limits a table there, as before)
+    let mut limit_ms = 0u128;
+    // The open transaction: its tables so far, when it began
+    let mut tx: Option<(usize, Instant)> = None;
+    let mut left = tables.iter();
+    for t in left.by_ref() {
+        let Some(time) = fts_time_left(limits, started).map(|d| d.as_millis()) else {
+            report.not_searched.push(t.name());
+            break;
         };
-        let _ = conn.execute("ROLLBACK").await;
-        match res {
-            Ok(result) if !result.rows.is_empty() => hits.push(FtsHit { schema, table, where_clause, result }),
-            Ok(_) => {}
-            Err(e) => crate::log!("[qurry] fts {schema}.{table}: {}", crate::logfile::error_kind(&e)),
+        if time != limit_ms {
+            let _ = conn.execute(format!("SET SESSION max_execution_time = {time}").as_str()).await;
+            limit_ms = time;
+        }
+        // READ ONLY and rolled back: a view or function with side effects (an INSERT in a stored function) is refused, not committed
+        match tx {
+            Some((n, at)) if n < FTS_TX_TABLES && at.elapsed() < FTS_TX_TIME => tx = Some((n + 1, at)),
+            _ => {
+                if tx.is_some() {
+                    conn.execute("ROLLBACK").await?;
+                }
+                conn.execute("START TRANSACTION READ ONLY").await?;
+                tx = Some((1, Instant::now()));
+            }
+        }
+        let where_clause = t.conds.join(" OR ");
+        let sql = format!("select * from {}.{} where {where_clause} limit {}", ident(&t.schema), ident(&t.table), r.limit.max(1));
+        match run_on(&mut conn, &sql, r.limit.max(1)).await {
+            Ok(result) => {
+                report.searched += 1;
+                if !result.rows.is_empty() {
+                    report.hits.push(FtsHit { schema: t.schema.clone(), table: t.table.clone(), where_clause, result });
+                }
+            }
+            Err(e) => {
+                crate::log!("[qurry] fts {}: {}", t.name(), crate::logfile::error_kind(&e));
+                // 3024: max_execution_time · 1969: MariaDB's max_statement_time · 1317: interrupted
+                match error_number(&e) {
+                    Some(3024 | 1969 | 1317) => report.timed_out.push(t.name()),
+                    _ if crate::app::is_conn_lost(&e) => return Err(e),
+                    _ => report.failed.push((t.name(), e.to_string())),
+                }
+            }
         }
     }
-    let _ = conn.execute("SET SESSION max_execution_time = 0").await;
-    Ok(hits)
+    report.not_searched.extend(left.map(FtsTable::name));
+    // As an MCP read ends: the time limit back to the server's, and what a function in a searched view left on the session gone
+    crate::backend::mysql::end_read_only(conn).await;
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -1433,6 +1558,19 @@ mod tests {
         }
     }
 
+    /// A plain read held to its first rows on the server (#260): LIMIT after its last token, a derived table when it has a LIMIT
+    /// of its own; nothing for a read no LIMIT can be added to, which runs as it is
+    #[test]
+    fn limited_reads() {
+        assert_eq!(limited("select * from t order by id desc; ", 11).as_deref(), Some("select * from t order by id desc\nLIMIT 11"));
+        assert_eq!(limited("select * from t -- all", 11).as_deref(), Some("select * from t\nLIMIT 11"));
+        assert_eq!(limited("(select 1) union (select 2)", 3).as_deref(), Some("(select 1) union (select 2)\nLIMIT 3"));
+        assert_eq!(limited("select * from t limit 5 -- own", 3).as_deref(), Some("SELECT * FROM (\nselect * from t limit 5 -- own\n) AS dbtool_page LIMIT 3"));
+        for q in ["select * from t for update", "show tables", "select /*+ MAX_EXECUTION_TIME(1000) */ * from t", "select 1; select 2", "update t set a = 1", "select * from t order by rand()"] {
+            assert_eq!(limited(q, 3), None, "{q}");
+        }
+    }
+
     /// A MariaDB page (#200): LIMIT appended after the last token when the statement has none of its own, wrapped when it has,
     /// refused where an appended LIMIT can't go
     #[test]
@@ -1462,7 +1600,7 @@ mod tests {
         }
     }
 
-    /// A page assembled from chunks: its cut cells are numbered by their row in the page, not in their chunk
+    /// A page's cut cells are numbered by their row in the page
     #[test]
     fn cut_cells_across_chunks() {
         use CutAs::*;
@@ -1678,24 +1816,25 @@ mod tests {
         s.run("drop table qurry_first", 10).await.unwrap();
     }
 
-    /// A page runs its statement once when the described columns bound the row size to fit db::PAGE_BYTES (#194 review: a
-    /// GROUP BY ran twice per page): numbers and dates, and text cut at 64; text read whole (cut 0) runs in chunks, and the page
-    /// leaves no transaction open. MySQL 8.0 and later (the setup uses WITH RECURSIVE).
+    /// A page runs its statement once (#266: 64 rows, then two more statements, each a full scan of a sorted or filtered result;
+    /// #194 review: a GROUP BY ran twice per page), whatever its columns: numbers and dates, text cut at 64, text read whole
+    /// (cut 0), and wide rows that stop the page at db::PAGE_BYTES, whose next page starts at the next row. A page leaves no
+    /// transaction open.
     /// QURRY_TEST_MY=… cargo test -p qurry-core mysql_page_runs -- --ignored
     #[tokio::test]
     #[ignore]
-    async fn mysql_page_runs_once_when_bounded() {
+    async fn mysql_page_runs_its_statement_once() {
         let Some((cfg, pw)) = server() else { return };
         let Pool::My(p) = crate::db::connect(&cfg, Some(pw.as_str())).await.expect("connect") else { unreachable!() };
         let mut s = MySession::open(&p).await.unwrap();
-        if crate::testenv::mysql_older_than(&mut s.conn, [8, 0, 0]).await {
-            println!("skipped: mysql_page_runs_once_when_bounded needs MySQL 8.0 (WITH RECURSIVE)");
-            return;
-        }
         for q in [
             "drop table if exists qurry_once",
-            "create table qurry_once (id int primary key, n decimal(10, 2), d datetime, t text)",
-            "insert into qurry_once with recursive x(i) as (select 1 union all select i + 1 from x where i < 600) select i, i / 3, '2026-01-02', repeat('a', 100) from x",
+            "drop table if exists qurry_digit",
+            "create table qurry_digit (i int primary key)",
+            "insert into qurry_digit values (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)",
+            "create table qurry_once (id int primary key, n decimal(10, 2), d datetime, t text, w mediumtext)",
+            "insert into qurry_once select a.i + 10 * b.i + 100 * c.i + 1, (a.i + 10 * b.i + 100 * c.i + 1) / 3, '2026-01-02', repeat('a', 100), repeat('w', 20000) \
+             from qurry_digit a, qurry_digit b, qurry_digit c where c.i < 6",
         ] {
             s.run(q, 10).await.unwrap();
         }
@@ -1720,9 +1859,25 @@ mod tests {
         assert_eq!(s.fetch(500).await.unwrap().rows.len(), 100);
         assert_eq!(selects().await - before, 1, "the load-more too");
         s.set_cut(0);
-        assert_eq!(runs(&mut s, "select id, t from qurry_once order by id").await, (500, true, 3), "text read whole: 64, 128, 308");
+        assert_eq!(runs(&mut s, "select id, t from qurry_once order by t, id").await, (500, true, 1), "text read whole, sorted by a column without an index");
+        // 600 rows of 20 KB read whole: each page stops at db::PAGE_BYTES in one statement, and the pages line up
+        let before = selects().await;
+        let mut page = s.run("select id, w from qurry_once order by id", 500).await.unwrap();
+        let (mut ids, mut pages) = (Vec::new(), 0);
+        loop {
+            assert!(page.rows.len() < 500 && page.rows.iter().map(|r| crate::db::row_bytes(r)).sum::<usize>() <= crate::db::PAGE_BYTES, "{} rows", page.rows.len());
+            ids.extend(page.rows.iter().map(|r| r[0].as_i64().unwrap()));
+            pages += 1;
+            if !page.truncated {
+                break;
+            }
+            page = s.fetch(500).await.unwrap();
+        }
+        assert_eq!(ids, (1..=600).collect::<Vec<i64>>(), "no row lost or repeated between pages");
+        assert_eq!(selects().await - before, pages, "one statement per page of wide rows");
         assert_eq!((s.in_tx, s.tx_open().await), (false, Some(false)), "a page opens no transaction");
         s.run("drop table qurry_once", 10).await.unwrap();
+        s.run("drop table qurry_digit", 10).await.unwrap();
     }
 
     #[tokio::test]
@@ -1824,8 +1979,9 @@ mod tests {
         s.rollback_tx().await.unwrap();
         let after = s.run("select count(*) from orders where customer = 'dave'", 1).await.unwrap();
         assert_eq!(after.rows[0][0], 0);
-        // With autocommit=0 the SELECT opens a transaction too (as in PostgreSQL's Manual mode)
-        assert!(after.in_transaction);
+        // With autocommit=0 a plain SELECT runs in a transaction of its own (#267); a locking read opens the console's
+        assert!(!after.in_transaction);
+        assert!(s.run("select count(*) from orders for update", 1).await.unwrap().in_transaction);
         assert!(s.set_manual(false).await.is_err());
         s.rollback_tx().await.unwrap();
         s.set_manual(false).await.unwrap();

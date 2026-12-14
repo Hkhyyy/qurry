@@ -312,3 +312,61 @@ test("a reconnect shows the toast and the status bar for the scan, an edit and t
   await expect(work(page).locator(".rd-term-table")).toContainText("a@b.c");
   expect(await ran(page)).toEqual(["HGETALL user:1"]);
 });
+
+// #269: keys too big to read whole (window.__mockRedisBig adds big_report, a 20 MB string, and big_visits, a hash of 200,000 fields)
+async function openBig(page: Page) {
+  await page.addInitScript(() => ((window as any).__mockRedisBig = true));
+  await openApp(page);
+  await treeItem(page, "db0 7").dblclick();
+  const asked: any[] = [];
+  await page.exposeFunction("__keyAsked", (a: any) => asked.push(a));
+  await page.evaluate(() => {
+    const w = window as any;
+    const orig = w.__TAURI_INTERNALS__.invoke;
+    w.__TAURI_INTERNALS__.invoke = (cmd: string, args: any) => ((cmd === "redis_key" || cmd === "redis_exec") && w.__keyAsked({ cmd, ...args }), orig(cmd, args));
+  });
+  return asked;
+}
+
+test("a long string is a read-only preview with its size; Load whole value reads it all and it can be saved", async ({ page }) => {
+  const asked = await openBig(page);
+  await work(page).getByRole("treeitem", { name: /report/ }).click();
+  const preview = value(page).locator(".rd-preview");
+  await expect(preview).toContainText("Preview of 20.0 MB");
+  const text = value(page).locator(".rd-editor textarea");
+  await expect(text).toHaveJSProperty("readOnly", true);
+  await expect(value(page).getByRole("button", { name: "Save" })).toHaveCount(0);
+  // ⌘S in the preview writes nothing
+  await text.focus();
+  await page.keyboard.press("Meta+S");
+  expect(asked.filter((a) => a.cmd === "redis_exec")).toEqual([]);
+  expect(asked.filter((a) => a.cmd === "redis_key").every((a) => a.whole === false)).toBe(true);
+  // Why, once, in the ⓘ
+  await preview.getByRole("button", { name: /Preview/ }).click();
+  await expect(page.getByRole("tooltip").or(page.locator(".ui-info-pop"))).toContainText("Read-only until the whole value is loaded");
+  await page.keyboard.press("Escape");
+  await preview.getByRole("button", { name: "Load whole value" }).click();
+  await expect(preview).toHaveCount(0);
+  await expect(text).toHaveJSProperty("readOnly", false);
+  await expect(text).toHaveValue(/END$/);
+  expect(asked.filter((a) => a.cmd === "redis_key").at(-1).whole).toBe(true);
+  await text.focus();
+  await page.keyboard.press("End");
+  await page.keyboard.press("ControlOrMeta+End");
+  await page.keyboard.type("!");
+  await value(page).getByRole("button", { name: "Save" }).click();
+  await expect.poll(() => asked.filter((a) => a.cmd === "redis_exec").map((a) => [a.args[0], a.args[1], String(a.args[2]).slice(-4)])).toEqual([["SET", "big_report", "END!"]]);
+  // Another key, then back: a preview again
+  await work(page).getByRole("treeitem", { name: /rank/ }).click();
+  await work(page).getByRole("treeitem", { name: /report/ }).click();
+  await expect(preview).toContainText("Preview of 20.0 MB");
+});
+
+test("a big collection shows its first elements and Load more reads more", async ({ page }) => {
+  const asked = await openBig(page);
+  await work(page).getByRole("treeitem", { name: /visits/ }).click();
+  await expect(value(page).locator(".rd-more")).toContainText("Showing 1,000 of 200,000");
+  await value(page).getByRole("button", { name: "Load more" }).click();
+  await expect(value(page).locator(".rd-more")).toContainText("Showing 5,000 of 200,000");
+  expect(asked.filter((a) => a.cmd === "redis_key").at(-1).limit).toBe(5000);
+});

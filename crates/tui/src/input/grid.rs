@@ -728,9 +728,10 @@ mod tests {
         assert!(!screen.lines().any(|l| l.contains("Loading more") && l.contains('┗')), "{screen}");
         h.settle().await;
         let g = h.table(id).grid.as_ref().unwrap();
-        let why = "Couldn't load more rows (r runs it again): Session closed";
+        let why = "Couldn't load more rows: Session closed";
         assert_eq!((g.more_error.as_deref(), g.result.truncated, g.loading_more), (Some(why), true, false));
-        assert!(h.screen(120, 30).contains(&format!("✗ {why}")), "{}", h.screen(120, 30));
+        // The key that runs it again is a hint after the reason, not words in it (#244)
+        assert!(h.screen(120, 30).contains(&format!("✗ {why}  r run again")), "{}", h.screen(120, 30));
         assert!(h.screen(120, 30).contains("2+ rows"));
         assert_eq!(h.app.status, why);
         h.key("Up");
@@ -757,7 +758,7 @@ mod tests {
         h.settle().await;
         let screen = h.screen(120, 30);
         let lines: Vec<&str> = screen.lines().collect();
-        let at = lines.iter().position(|l| l.contains("✗ Couldn't load more rows (r runs it again): Session closed")).unwrap_or_else(|| panic!("{screen}"));
+        let at = lines.iter().position(|l| l.contains("✗ Couldn't load more rows: Session closed  r run again")).unwrap_or_else(|| panic!("{screen}"));
         let edge = lines[at + 1];
         assert!(edge.contains("┗━━") && edge.contains("─ ◀ cols 1–") && edge.contains("▶ ┛"), "{edge}");
     }

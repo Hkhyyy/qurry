@@ -169,6 +169,20 @@ test("in Manual mode Submit runs in the console's transaction and stays pending 
   await expect(pendingBadge(page)).toHaveCount(0);
 });
 
+test("switching a console to Manual says once why a SELECT doesn't show as pending (#267)", async ({ page }) => {
+  await openApp(page);
+  await openConsole(page);
+  const said = work(page).locator(".output-log .ol", { hasText: "a plain SELECT run before the first change doesn't open the transaction" });
+  await expect(said).toHaveCount(0);
+  for (const mode of [/Manual/, /Auto/, /Manual/]) {
+    await txLabel(page).click();
+    await page.getByRole("menuitem", { name: mode }).click();
+  }
+  await expect(txLabel(page)).toHaveText("Tx: Manual ▾");
+  await expect(said).toHaveCount(1);
+  await expect(said).toContainText("Run BEGIN first when several reads must see one snapshot");
+});
+
 test("a Production console starts in Manual and says so once; the pending badge; closing asks; the option off starts in Auto", async ({ page }) => {
   await openApp(page);
   await openConsole(page, "[PROD] shop_app");

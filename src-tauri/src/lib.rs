@@ -26,8 +26,10 @@ pub fn run() {
             if let Some(window) = app.get_webview_window("main") {
                 window_frame::restore(&window);
             }
-            // SIGTERM / SIGINT / SIGHUP end the process without RunEvent::Exit: stop the AWS SSM tunnels' aws CLI then too
-            tauri::async_runtime::spawn(qurry_core::ssm::kill_on_signals());
+            // SIGTERM / SIGINT / SIGHUP end the process without RunEvent::Exit: stop what runs on the servers (before_exit) and the
+            // AWS SSM tunnels' aws CLI then too
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(qurry_core::ssm::kill_on_signals_after(async move { cancel_running(&handle).await }));
             // Build the menu manually so the default menu's "Close Window(⌘W)" does not steal the close-tab shortcut
             use tauri::menu::{MenuBuilder, SubmenuBuilder};
             let check_updates = tauri::menu::MenuItemBuilder::with_id("check-update", "Check for Updates…").build(app)?;
@@ -280,10 +282,58 @@ pub fn run() {
         ])
         .build(app_context())
         .expect("error while running tauri application")
-        .run(|_, event| {
+        .run(|app, event| {
             // Quitting ends the process without dropping the app state, so the AWS SSM tunnels' aws CLI would keep running
             if let tauri::RunEvent::Exit = event {
-                qurry_core::ssm::kill_all();
+                before_exit(app);
             }
         });
+}
+
+/// What still runs on the servers is cancelled (#262: AppState::cancel_running, at most QUIT_CANCEL); nothing before the state exists
+async fn cancel_running<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    if let Some(state) = app.try_state::<app::AppState>() {
+        state.cancel_running().await;
+    }
+}
+
+/// install_update, right before restart(): as before_exit, from inside the async runtime
+pub(crate) async fn before_restart<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    cancel_running(app).await;
+    qurry_core::ssm::kill_all();
+}
+
+/// The app is ending (the window closed, ⌘Q, the Dock's Quit, logging out): the running statements are cancelled first, through
+/// the tunnels, which stop after. Called on the event loop's thread, outside the async runtime
+fn before_exit<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    tauri::async_runtime::block_on(cancel_running(app));
+    qurry_core::ssm::kill_all();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Exit stops what runs before the process ends: a job is told to stop and waited for, and nothing hangs without a state
+    #[test]
+    fn exit_cancels_what_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_builder().manage(qurry_core::open_state(Some(dir.path().to_path_buf())).unwrap()).build(app_context()).unwrap();
+        let state = app.state::<app::AppState>();
+        let job = state.start_job("export");
+        let handle = app.handle().clone();
+        tauri::async_runtime::spawn(async move {
+            while !handle.state::<app::AppState>().job("export").is_some_and(|j| j.cancelled()) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            handle.state::<app::AppState>().end_job("export");
+        });
+        let t = std::time::Instant::now();
+        before_exit(app.handle());
+        assert!(job.cancelled() && state.job("export").is_none());
+        assert!(t.elapsed() < qurry_core::app::QUIT_CANCEL, "{:?}", t.elapsed());
+
+        let bare = tauri::test::mock_builder().build(app_context()).unwrap();
+        before_exit(bare.handle());
+    }
 }

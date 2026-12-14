@@ -11,7 +11,7 @@ import { eventSpec, hit } from "../lib/shortcuts";
 import { useRedisLoad } from "../features/redis/useRedisLoad";
 import { ThemeBackground } from "../features/settings/ThemeImages";
 import { FolderIcon } from "../ui/icons";
-import { LoadFailed, RedisLoadState, Running, StopButton } from "./RedisLoad";
+import { fmtBytes, LoadFailed, RedisLoadState, Running, StopButton, ValuePreview } from "./RedisLoad";
 import { Badge, Button, EmptyState, FormGrid, IconButton, Modal, Named, Notice, Select, Spacer, Table, Tabs, Td, Text, TextArea, TextInput, Th, ToolButton, Toolbar, TreeRow } from "../ui";
 import { ErrorText } from "./ErrorText";
 
@@ -63,7 +63,6 @@ function TypeBadge({ type }: { type: string }) {
 
 /** A key's TTL as the key list shows it ("1d 4h"), — without expiry (qurry_shared::redis_cmd::ttl_label, as the TUI) */
 const fmtTtl = (ms: number) => sharedOr("", (s) => s.redisTtl(ms));
-const fmtBytes = (n: number | null) => (n == null ? "" : n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`);
 
 /** Same output as redis-cli */
 export function formatReply(v: RedisReply, indent = ""): string {
@@ -441,17 +440,21 @@ function KeyContent({ target, keyName, readOnly, exec, onStatus, onDeleted, onRe
   const ld = useRedisLoad(onStatus);
   cancelRef.current = ld.loading ? ld.cancel : null;
   useEffect(() => () => void (cancelRef.current = null), []);
-  const load = async (lim = limit): Promise<void> => {
+  // A long string comes as a preview (#269) until Load whole value asks for all of it; a newly picked key starts as a preview again
+  const [whole, setWhole] = useState(false);
+  const load = async (lim = limit, all = whole): Promise<void> => {
     setErr(null);
-    const r = await ld.run(target, (id) => redis.key(target, keyName, lim, id), () => void load(lim));
+    const r = await ld.run(target, (id) => redis.key(target, keyName, lim, id, all), () => void load(lim, all));
     if (!r) return;
+    setWhole(all);
     setD(r);
     setTtl(r.ttl >= 0 ? String(Math.round(r.ttl / 1000)) : "");
     if (r.type === "string") setText(String(r.value ?? ""));
   };
   useEffect(() => {
-    load();
+    load(limit, false);
   }, [keyName]);
+  const preview = d?.type === "string" && d.truncated;
 
   const run = async (args: string[], msg?: string): Promise<boolean> => {
     try {
@@ -510,6 +513,8 @@ function KeyContent({ target, keyName, readOnly, exec, onStatus, onDeleted, onRe
       }
     }
     if (d.type === "string") {
+      // A preview is never written back over the whole value
+      if (d.truncated) return;
       // Keep TTL
       await run(d.ttl > 0 ? ["SET", keyName, v, "KEEPTTL"] : ["SET", keyName, v], "Saved");
       return;
@@ -635,7 +640,10 @@ function KeyContent({ target, keyName, readOnly, exec, onStatus, onDeleted, onRe
       {/* A reload that failed: the value read before stays below */}
       {ld.state.phase === "failed" && <LoadFailed error={ld.state.error} onRetry={() => load()} />}
       {d.type === "string" ? (
-        <ValueEditor text={text} fmt={fmt} setFmt={setFmt} pretty={pretty} readOnly={readOnly} onSave={saveText} big />
+        <>
+          {preview && <ValuePreview size={d.length} onLoad={() => void load(limit, true)} />}
+          <ValueEditor text={text} fmt={fmt} setFmt={setFmt} pretty={pretty} readOnly={readOnly || preview} onSave={saveText} big />
+        </>
       ) : (
         <Group orientation="vertical" defaultLayout={layout.defaultLayout} onLayoutChanged={layout.onLayoutChanged}>
           <Panel id="items" defaultSize="62%" minSize="20%">

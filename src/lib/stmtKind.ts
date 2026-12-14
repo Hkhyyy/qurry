@@ -15,6 +15,16 @@ export function isRead(kind: DbKind, sql: string): boolean {
   }
 }
 
+/** Stopping a run of the statement may roll back a change (the quit question, #262): not a read, sleeps and file reads aside. True
+ *  while the WASM module isn't loaded */
+export function changesData(kind: DbKind, sql: string): boolean {
+  try {
+    return shared().changesData(sql, kind);
+  } catch {
+    return true;
+  }
+}
+
 /**
  * Why Explain Analyse asks before it runs the statement (qurry_shared::guard::explain_analyze_ask, the TUI's words), or undefined.
  * Without the WASM module nothing can be checked, so it asks

@@ -19,7 +19,11 @@ impl Server {
         if kind == DbKind::Redis {
             self.redis_admin_report_allowed(&t, &sql).await?;
         }
-        let r = st.run_read_only(t, sql, limit).await.map_err(e)?;
+        let mut r = st.run_read_only(t, sql, limit).await.map_err(e)?;
+        // Redis reads are measured before they run (redis_read::check_budget); the others after: long values cut, the answer bounded
+        if kind != DbKind::Redis {
+            qurry_core::redis_read::bound_answer(&mut r).map_err(e)?;
+        }
         Ok(result_json(&r))
     }
 
@@ -103,7 +107,7 @@ pub(super) fn result_json(r: &QueryResult) -> Value {
         "truncated": r.truncated,
         "elapsed_ms": r.elapsed_ms
     });
-    // Redis: values cut at redis_read::VALUE_MAX, as [row, column]
+    // Values cut at redis_read::VALUE_MAX, as [row, column]
     if !r.cut.is_empty() {
         v["cut"] = json!(r.cut);
     }
@@ -143,7 +147,7 @@ mod tests {
         (c.host, c.port, c.user, c.database) = (pg[0].into(), pg[1].parse().unwrap(), pg[2].into(), pg[3].into());
         c.ssm = Some(qurry_core::store::SsmConfig { enabled: true, profile: "dev".into(), region: "ap-northeast-2".into(), target: "i-0123456789abcdef0".into() });
         state.store.save(&c).unwrap();
-        let server = Server { state: Arc::new(state), allow_write: false };
+        let server = Server { state: Arc::new(state), allow_write: false, turns: Default::default() };
         let q = json!({ "data_source": "Behind SSM", "sql": "select 1 as one" });
         let starts = || std::fs::read_to_string(bin.join("starts")).unwrap().lines().count();
         assert_eq!(server.call("query", &q).await.expect("connects")["rows"][0][0], json!(1));

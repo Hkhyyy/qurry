@@ -636,7 +636,8 @@ export const redis = {
   keyNames: (id: string, prefix: string, max = 50) => invoke<string[]>("redis_key_names", { id, prefix, max }),
   scan: (id: string, cursor: string, pattern: string, count: number, typeFilter?: string, callId?: string) =>
     invoke<{ cursor: string; keys: RedisKeyRow[] }>("redis_scan", { id, cursor, pattern, count, typeFilter: typeFilter || null, callId: callId ?? null }),
-  key: (id: string, key: string, limit?: number, callId?: string) => invoke<RedisKeyDetail>("redis_key", { id, key, limit: limit ?? null, callId: callId ?? null }),
+  /** A key's value: a collection's first `limit` elements; a long string as its beginning (truncated) unless `whole` */
+  key: (id: string, key: string, limit?: number, callId?: string, whole = false) => invoke<RedisKeyDetail>("redis_key", { id, key, limit: limit ?? null, whole, callId: callId ?? null }),
   exec: (id: string, args: string[], callId?: string) => invoke<RedisReply>("redis_exec", { id, args, callId: callId ?? null }),
   execLine: (id: string, line: string, callId?: string) => invoke<RedisReply>("redis_exec_line", { id, line, callId: callId ?? null }),
 };

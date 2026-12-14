@@ -10,7 +10,7 @@ pub const COUNT_CANCELLED: &str = "Count cancelled";
 const NOT_ONE_READ: &str = "only one statement that returns rows (SELECT, WITH, VALUES, TABLE) can be counted";
 /// Why it can't be counted: running it again could change something or lock rows (the rules reopening a result has: session::plain_read)
 /// How often a stopped count's cancel is sent again while its statement still runs
-const CANCEL_AGAIN: std::time::Duration = std::time::Duration::from_millis(250);
+pub(super) const CANCEL_AGAIN: std::time::Duration = std::time::Duration::from_millis(250);
 const NOT_PLAIN: &str = "it isn't a plain read. Counting runs it again, and it calls a function with side effects such as nextval, or locks rows with FOR UPDATE, LOCK IN SHARE MODE …";
 
 /// A table tab's count: its table and the filter it shows (WHERE), without its ORDER BY and the page limit
@@ -170,6 +170,14 @@ impl AppState {
             (Some(pid), Some(p)) => dispatch!(p, b => b.cancel(pid).await),
             _ => Ok(true),
         }
+    }
+
+    /// Every count under way stops on its server (quitting: AppState::cancel_running). → how many
+    pub(super) async fn stop_all_counts(&self) -> usize {
+        let gone: Vec<Counting> = self.counting.lock().unwrap().drain().map(|(_, c)| c).collect();
+        let n = gone.len();
+        futures::future::join_all(gone.into_iter().map(|c| self.stop_count(c))).await;
+        n
     }
 
     /// The counts on data source `id` that is closing (close_all): each stops, on the server too unless its tunnel is `dead` (its

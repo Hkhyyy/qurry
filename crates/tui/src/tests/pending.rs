@@ -224,3 +224,80 @@ async fn quitting_with_a_console_in_a_transaction_submits_the_others() {
     assert_eq!(*SEEN.lock().unwrap(), ["UPDATE public.users SET name = 'x' WHERE id = '1'"]);
     assert!(h.app.quit);
 }
+
+/// The active console, as if a run were under way (`writes`: with a statement that changes data)
+fn running(h: &mut Harness, writes: bool) {
+    if let TabKind::Console(c) = &mut h.app.tabs[h.app.active].kind {
+        (c.running, c.run_writes) = (true, writes);
+    }
+}
+
+fn confirm(h: &Harness) -> &str {
+    let Some(Popup::Confirm { text, .. }) = &h.app.popup else { panic!("no question: {}", h.app.status) };
+    text
+}
+
+/// #262: quitting while a statement runs asks (quitting stops it on the server); n keeps it running, y quits. Nothing running:
+/// it quits at once, as before
+#[tokio::test]
+async fn quitting_while_a_statement_runs_asks_first() {
+    let mut h = source(|_| Ok(one_row())).await;
+    h.console_tab();
+    running(&mut h, false);
+    h.app.run_action(Action::Quit);
+    assert_eq!(confirm(&h), "1 statement is still running: quitting stops it.\n\nQuit?");
+    h.key("n");
+    assert!(!h.app.quit && h.app.popup.is_none());
+    // A table loading in another tab counts too; a run that changes data says what stopping it does
+    running(&mut h, true);
+    h.table_tab("users", &["id"], &[&["1"]], &["id"]);
+    if let TabKind::Table(tt) = &mut h.app.tabs[h.app.active].kind {
+        tt.running = true;
+    }
+    h.app.run_action(Action::Quit);
+    assert_eq!(confirm(&h), "2 statements are still running: quitting stops them. 1 of them may change data: what a stopped one has done so far is rolled back.\n\nQuit?");
+    let s = h.screen(120, 30);
+    assert!(s.contains("2 statements are still running: quitting stops them."), "{s}");
+    h.key("y");
+    assert!(h.app.quit);
+
+    let mut h = source(|_| Ok(one_row())).await;
+    h.console_tab();
+    h.app.run_action(Action::Quit);
+    assert!(h.app.quit && h.app.popup.is_none());
+}
+
+/// One question for all of it: the running statements are named with the open transaction, and with the unsaved edits
+#[tokio::test]
+async fn quitting_names_running_statements_in_the_same_question() {
+    let mut h = source(|_| Ok(one_row())).await;
+    h.console_tab();
+    running(&mut h, true);
+    if let TabKind::Console(c) = &mut h.app.tabs[h.app.active].kind {
+        c.in_tx = true;
+    }
+    h.app.run_action(Action::Quit);
+    assert_eq!(confirm(&h), "1 statement is still running: quitting stops it. It may change data: what it has done so far is rolled back.\n\n1 console(s) have uncommitted changes. Roll them back and quit?");
+    h.key("Esc");
+    edited(&mut h, "users", "x");
+    h.app.run_action(Action::Quit);
+    assert!(question(&h).starts_with("1 pending change(s) are not saved to the database."), "{}", question(&h));
+    assert!(question(&h).ends_with("quitting rolls them back.\n\n1 statement is still running: quitting stops it. It may change data: what it has done so far is rolled back."), "{}", question(&h));
+    assert!(!h.screen(120, 30).contains("Terminal too small"));
+    h.key("d");
+    assert!(h.app.quit);
+}
+
+/// Under 'Terminal too small' no question can show: the message says a statement runs, and the quit key twice stops it and quits
+#[tokio::test]
+async fn too_small_terminal_quit_twice_with_a_statement_running() {
+    let mut h = source(|_| Ok(one_row())).await;
+    h.console_tab();
+    running(&mut h, false);
+    let s = h.screen(100, 9);
+    assert!(s.contains("1 statement(s) are still running: make the window larger to answer"), "{s}");
+    h.key("Ctrl+Q");
+    assert!(!h.app.quit && h.app.popup.is_none());
+    h.key("Ctrl+Q");
+    assert!(h.app.quit);
+}

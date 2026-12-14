@@ -8,11 +8,11 @@ pub(super) struct LostTx {
     pub(super) busy: bool,
 }
 
-/// How long a Production console's transaction may sit open and unused before the console reminds about it (#106)
+/// How long a console's transaction may sit open and unused before the console reminds about it (#106 on Production, #267 everywhere)
 pub const TX_IDLE_REMIND: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 impl AppState {
-    /// The consoles of Production data sources whose transaction has been open and unused for TX_IDLE_REMIND: (tab id, what to
+    /// The consoles whose transaction has been open and unused for TX_IDLE_REMIND: (tab id, what to
     /// tell them, qurry_shared::errors::tx_idle_reminder). Once per stretch: a statement, Commit or Roll back starts a new one.
     /// GUI and TUI ask on their housekeeping beat
     pub async fn tx_reminders(&self) -> Vec<(String, String)> {
@@ -29,7 +29,7 @@ impl AppState {
             let Some(changed) = sess.try_lock().ok().filter(|s| s.in_tx()).map(|s| s.tx_changed()) else { continue };
             // UNIX_EPOCH: a slow session marked to be checked again on its next use (tab_session), not one unused since 1970
             let checking = used == std::time::SystemTime::UNIX_EPOCH;
-            if !cfg.options.confirm_changes || checking || !idle_for(used, after) || self.reminded.lock().unwrap().get(&tab) == Some(&used) {
+            if checking || !idle_for(used, after) || self.reminded.lock().unwrap().get(&tab) == Some(&used) {
                 continue;
             }
             self.reminded.lock().unwrap().insert(tab.clone(), used);
@@ -37,7 +37,7 @@ impl AppState {
             // Keep-alive pings the console's session too, which restarts the server's clock: then the server doesn't end it
             let keep_alive = cfg.options.keep_alive_secs.filter(|k| *k > 0).map(|k| k as u64);
             let timeout = self.idle_tx_timeout(&conn).await.filter(|t| keep_alive.is_none_or(|k| k >= *t)).map(|s| (cfg.kind == store::DbKind::Mysql, s));
-            out.push((tab, qurry_shared::errors::tx_idle_reminder(&cfg.name, minutes, changed, timeout)));
+            out.push((tab, qurry_shared::errors::tx_idle_reminder(&cfg.name, cfg.options.confirm_changes, minutes, changed, timeout)));
         }
         let live = self.sessions.read().await.keys().cloned().collect::<std::collections::HashSet<_>>();
         self.reminded.lock().unwrap().retain(|t, _| live.contains(t));
@@ -198,8 +198,8 @@ mod tests {
         }
     }
 
-    /// A Production console's transaction left open and unused is reminded about once per stretch, with the server's limit for
-    /// it (#106); a source that isn't Production, a console without a transaction and one that ended it aren't
+    /// A console's transaction left open and unused is reminded about once per stretch, with the server's limit for it (#106), on
+    /// every data source (#267); a console without a transaction and one that ended it aren't
     #[tokio::test]
     #[ignore]
     async fn idle_production_transaction_is_reminded_once() {
@@ -217,12 +217,12 @@ mod tests {
         st.save_connection(ConnectionConfig { id: "d".into(), name: "dev".into(), ..cfg }, password, None).await.unwrap();
         let now = std::time::Duration::ZERO;
         let change = "create temp table qurry_reminded (a int)";
-        // A read in a Production console's Manual mode opens no transaction: nothing to remind about
+        // A read in a console's Manual mode opens no transaction: nothing to remind about
         st.set_tx_mode("p".into(), "tx".into(), true).await.unwrap();
         let r = st.run_query("p".into(), "select 1".into(), None, Some("tx".into())).await.unwrap();
         assert!(!r.in_transaction && !st.tx_state("tx".into()).await);
         assert!(st.tx_reminders_after(now).await.is_empty());
-        // A change opens it; a typed BEGIN in Auto with only a read in it, and keep-alive's source, too; a Dev source's isn't reminded
+        // A change opens it; a typed BEGIN in Auto with only a read in it, keep-alive's source and a Dev source's, too
         for (src, tab, sql) in [("p", "tx", change), ("d", "dev", change), ("k", "kept", change), ("p", "auto", "begin")] {
             if tab != "auto" {
                 st.set_tx_mode(src.into(), tab.into(), true).await.unwrap();
@@ -232,9 +232,10 @@ mod tests {
         st.run_query("p".into(), "select 1".into(), None, Some("auto".into())).await.unwrap();
         let mut r = st.tx_reminders_after(now).await;
         r.sort();
-        assert_eq!(r.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["auto", "kept", "tx"], "{r:?}");
+        assert_eq!(r.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["auto", "dev", "kept", "tx"], "{r:?}");
         let says = |tab: &str| r.iter().find(|(t, _)| t == tab).unwrap().1.clone();
         let m = says("tx");
+        assert!(says("dev").starts_with("A transaction on \"dev\" has been open") && m.starts_with("A transaction on Production \"prod\""), "{r:?}");
         assert!(m.contains("\"prod\"") && m.contains("rows it changed stay locked") && m.contains("10 min idle (idle_in_transaction_session_timeout)"), "{m}");
         let read = says("auto");
         assert!(read.contains("nothing was changed") && !read.contains("rows it changed"), "{read}");

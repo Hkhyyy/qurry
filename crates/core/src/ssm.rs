@@ -289,6 +289,12 @@ pub fn kill_on_panic() {
 
 /// Waits for SIGTERM / SIGINT / SIGHUP (an MCP host stopping the server, the terminal closing), stops the SSM processes and exits
 pub async fn kill_on_signals() {
+    kill_on_signals_after(async {}).await
+}
+
+/// kill_on_signals, with `before` run once the signal came and before the tunnels stop (the apps' AppState::cancel_running: its
+/// cancels go through them)
+pub async fn kill_on_signals_after(before: impl std::future::Future<Output = ()>) {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -298,9 +304,12 @@ pub async fn kill_on_signals() {
             _ = int.recv() => libc::SIGINT,
             _ = hup.recv() => libc::SIGHUP,
         };
+        before.await;
         kill_all();
         std::process::exit(128 + code);
     }
+    #[cfg(not(unix))]
+    drop(before);
 }
 
 fn cli_missing() -> AppError {
@@ -329,10 +338,23 @@ async fn open_with(aws: &Path, path: Option<OsString>, ssm: &SsmConfig, host: &s
     }
     #[cfg(unix)]
     cmd.process_group(0);
-    let mut child = cmd.spawn().map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => cli_missing(),
-        _ => AppError::Msg(format!("Couldn't run the AWS CLI ({}): {e}", aws.display())),
-    })?;
+    // "Text file busy": a file just written (the tests' fake CLI) can't run while a process forked meanwhile still holds it open for
+    // writing; that ends at once, so try again shortly
+    let mut busy = 0;
+    let mut child = loop {
+        match cmd.spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && busy < 10 => {
+                busy += 1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            r => {
+                break r.map_err(|e| match e.kind() {
+                    std::io::ErrorKind::NotFound => cli_missing(),
+                    _ => AppError::Msg(format!("Couldn't run the AWS CLI ({}): {e}", aws.display())),
+                })?;
+            }
+        }
+    };
     // Read the output for as long as the CLI runs (the plugin writes a line per connection; a full pipe would stop it)
     let tail = Arc::new(Mutex::new(String::new()));
     let heard = ender.heard.clone();
@@ -760,11 +782,13 @@ pub(crate) mod tests {
     /// and the session is ended on the AWS side
     #[tokio::test]
     async fn a_session_stuck_at_starting_says_so_and_is_terminated() {
-        let (dir, t) = open_fake("stuck", "db.internal", 5432, Duration::from_secs(2)).await;
+        // Long enough for the fake CLI to say "Starting session" on a loaded machine (with 2 s it sometimes hadn't yet, and the
+        // error was the one for a session that never started)
+        let (dir, t) = open_fake("stuck", "db.internal", 5432, Duration::from_secs(5)).await;
         let e = t.err().unwrap().to_string();
         assert_eq!(
             e,
-            "The AWS SSM session to i-0123456789abcdef0 started, but its data channel didn't open within 2s. Check the instance's SSM agent: it may have too many open sessions (they time out on their own)."
+            "The AWS SSM session to i-0123456789abcdef0 started, but its data channel didn't open within 5s. Check the instance's SSM agent: it may have too many open sessions (they time out on their own)."
         );
         gone(dir.path()).await;
         assert_eq!(terminated(dir.path()).await, [TERMINATED]);
@@ -988,7 +1012,11 @@ pub(crate) mod tests {
         }
         let starts = || std::fs::read_to_string(fake.path().join("starts")).unwrap().lines().count();
         let before = starts();
-        st.warm_search_cache(saved.id.clone()).await.unwrap();
+        let open = |db: &str| st.list_schemas(format!("{}::{db}", saved.id));
+        let (a, b, warmed) = tokio::join!(open("qurry_ssm_a"), open("qurry_ssm_b"), st.warm_search_cache(saved.id.clone()));
+        a.unwrap();
+        b.unwrap();
+        warmed.unwrap();
         assert!(st.pools.read().await.len() >= 3, "the default DB and the two new ones");
         assert_eq!(st.tunnels.read().await.len(), 1, "one tunnel for the source");
         assert_eq!(starts(), before, "no other aws CLI was started");
@@ -1060,9 +1088,11 @@ pub(crate) mod tests {
         assert!(!old.split_whitespace().any(alive), "the old session's CLI and plugin are stopped: {old}");
         assert_eq!(st.tunnels.read().await.len(), 1);
 
-        // New connects (databases not open yet) that time out together: one new session, all of them connect
+        // New connects (databases not open yet: the default one is, under both its ids) that time out together: one new
+        // session, all of them connect
+        let _ = st.run_query(id.clone(), "create database qurry_ssm_dead".into(), None, None).await;
         stop_forwarding(fake.path());
-        let targets = [format!("{id}::template1"), format!("{id}::{}", pg.database), format!("{id}::template1")];
+        let targets = [format!("{id}::template1"), format!("{id}::qurry_ssm_dead"), format!("{id}::template1")];
         let t = Instant::now();
         for p in futures::future::join_all(targets.iter().map(|t| crate::app::ensure_pool(&st, t))).await {
             assert!(p.expect("reconnects").server_version().await.is_ok());
@@ -1669,6 +1699,7 @@ pub(crate) mod tests {
 
         // Read in a transaction: not reopened, it says the transaction went with the connection; once found, so does the next try
         st.set_tx_mode(id.clone(), "m".into(), true).await.unwrap();
+        q("begin", "m").await.unwrap().unwrap();
         assert!(q(select, "m").await.unwrap().unwrap().truncated);
         end().await;
         let e = more("m").await.expect("doesn't hang").expect_err("not reopened").to_string();

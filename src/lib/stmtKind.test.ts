@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { askedStatements, explainAnalyzeAsk, explainAnalyzeNote, impactLine, isDdl, isRead, unsafeReason } from "./stmtKind";
+import { askedStatements, changesData, explainAnalyzeAsk, explainAnalyzeNote, impactLine, isDdl, isRead, unsafeReason } from "./stmtKind";
 
 describe("stmtKind (core guard through WASM)", () => {
   it("reads the statement as the TUI does (D1)", () => {
@@ -25,6 +25,12 @@ describe("stmtKind (core guard through WASM)", () => {
     expect(isRead("postgres", "select * into newtab from t")).toBe(false);
     expect(isRead("mysql", "select * from t into outfile '/tmp/x'")).toBe(false);
     expect(isRead("postgres", "select nextval('s')")).toBe(false);
+  });
+
+  it("a sleep changes no data, though it isn't a read; a change does (the quit question, #262)", () => {
+    expect(changesData("postgres", "select pg_sleep(300)")).toBe(false);
+    expect(changesData("mysql", "select sleep(300)")).toBe(false);
+    expect(changesData("postgres", "update users set user_name = 'x' where id = 1 and pg_sleep(30) is not null")).toBe(true);
   });
 
   it("text with several statements is a read only if every one is", () => {

@@ -97,15 +97,23 @@ async fn main() -> std::io::Result<()> {
     qurry_core::ssm::kill_on_panic();
     // First, into the log (the screen hid stderr until the hooks above restore it)
     qurry_core::logfile::log_panics();
-    tokio::spawn(qurry_core::ssm::kill_on_signals());
+    // and what runs on the servers is cancelled first (#262)
+    let st = state.clone();
+    tokio::spawn(qurry_core::ssm::kill_on_signals_after(async move {
+        st.cancel_running().await;
+    }));
     let mut term = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
-    let res = run(&mut term, state, check_update.then_some(cfg_dir), start).await;
+    let res = run(&mut term, state.clone(), check_update.then_some(cfg_dir), start).await;
     if enhanced {
         let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
     }
-    restore()?;
+    let restored = restore();
+    // What still runs on the servers is cancelled (#262), within QUIT_CANCEL: the terminal is back first, and the tunnels stop
+    // after. Also when the terminal is gone (it closed: restore fails, and the SIGHUP task's own cancel may not be through yet)
+    state.cancel_running().await;
     // Background tasks may still hold the state (and its tunnels), and exec() drops nothing
     qurry_core::ssm::kill_all();
+    restored?;
     // After an in-app update, relaunch the new executable with the same arguments
     if res? {
         let exe = selfupdate::current_exe().ok_or_else(|| std::io::Error::other("cannot find this executable"))?;

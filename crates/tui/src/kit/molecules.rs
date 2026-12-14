@@ -19,8 +19,9 @@ pub fn key_hints(items: &[(&str, &str)]) -> Line<'static> {
     Line::from(spans)
 }
 
-/// An error where it happened (#240, the GUI's ErrorLine): ✗ and its one line (qurry_shared::error_text) cut with … so the keys
-/// after it always fit in `width`; `i details` first when Details say more than the line (`details` = that key, None where i types)
+/// An error where it happened (#240, the GUI's ErrorLine): ✗ and its one line (qurry_shared::error_text) cut with … so the hints
+/// after it fit in `width`; `i details` first when Details say more than the line (`details` = that key, None where i types), then
+/// `keys`, which give way before the line is cut (#244)
 pub fn error_line(text: &str, details: Option<&str>, keys: &[(&str, &str)], width: u16) -> Line<'static> {
     use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
     let v = qurry_shared::error_text::error_view(text, None);
@@ -28,9 +29,18 @@ pub fn error_line(text: &str, details: Option<&str>, keys: &[(&str, &str)], widt
     if let Some(k) = details.filter(|_| v.details.trim() != v.summary.trim()) {
         all.push((k, "details"));
     }
+    let own = all.len();
     all.extend_from_slice(keys);
-    let hints = if all.is_empty() { Line::default() } else { key_hints(&all) };
-    let room = (width as usize).saturating_sub(hints.width() + if all.is_empty() { 2 } else { 4 });
+    let fit = |all: &[(&str, &str)]| {
+        let hints = if all.is_empty() { Line::default() } else { key_hints(all) };
+        let room = (width as usize).saturating_sub(hints.width() + if all.is_empty() { 2 } else { 4 });
+        (hints, room)
+    };
+    let (mut hints, mut room) = fit(&all);
+    if v.summary.width() > room {
+        all.truncate(own);
+        (hints, room) = fit(&all);
+    }
     let cut = |t: &str, room: usize| -> String {
         if t.width() <= room {
             return t.to_string();

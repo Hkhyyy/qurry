@@ -76,6 +76,7 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("t", "Set TTL (empty = persist)"),
         (":", "Command line: Tab completes commands (with arguments) and key names, ↑↓ history, HELP command; read-only runs reads only, Production asks before writes, FLUSHDB / DEL always ask"),
         ("e / Enter (value)", "Edit selected element / string"),
+        ("m (value)", "Load more elements · the whole value of a long string (shown as a read-only preview until then)"),
         ("a (value)", "Add element"),
         ("x / Delete (value)", "Delete element"),
         ("Esc / Tab / ← (value)", "Back to keys"),

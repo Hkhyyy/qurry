@@ -606,6 +606,13 @@ pub async fn view_key(m: &RedisConn, key: &[u8], limit: usize) -> AppResult<Quer
     let r = match ty.as_str() {
         "none" => return Err(AppError::Msg(format!("Key not found: {}", String::from_utf8_lossy(key)))),
         "string" => {
+            // The size first (#269): a long string isn't read whole to show in a cell
+            let n: i64 = q("STRLEN").arg(key).query_async(&mut mgr).await.map_err(err)?;
+            let max = crate::redis_read::VALUE_MAX as i64;
+            if n > max {
+                let k = String::from_utf8_lossy(key);
+                return Err(AppError::Msg(format!("{k} is a string of {n} bytes: the viewer shows strings up to {max}. Open it in the Redis browser, or read a part with GETRANGE {k} 0 {}", max - 1)));
+            }
             let v: RV = q("GET").arg(key).query_async(&mut mgr).await.map_err(err)?;
             table(&["value"], vec![vec![cell(&v)]], 1, start)
         }
@@ -823,46 +830,6 @@ pub async fn object_index(m: &RedisConn, db: &str) -> AppResult<Vec<IndexEntry>>
         .collect())
 }
 
-/// Go to DDL: commands that recreate the key
-pub async fn key_ddl(m: &RedisConn, key: &str) -> AppResult<String> {
-    let mut mgr = m.clone();
-    let k = key.as_bytes();
-    let ty = key_type(&mut mgr, k).await?;
-    let qk = quote_arg(key);
-    let qv = |v: &RV| quote_arg(&text_of(v));
-    let mut lines = Vec::new();
-    match ty.as_str() {
-        "string" => {
-            let v: RV = redis::cmd("GET").arg(k).query_async(&mut mgr).await.map_err(err)?;
-            lines.push(format!("SET {qk} {}", qv(&v)));
-        }
-        "hash" => {
-            let xs: Vec<RV> = redis::cmd("HGETALL").arg(k).query_async(&mut mgr).await.map_err(err)?;
-            lines.push(format!("HSET {qk} {}", xs.iter().map(qv).collect::<Vec<_>>().join(" ")));
-        }
-        "list" => {
-            let xs: Vec<RV> = redis::cmd("LRANGE").arg(k).arg(0).arg(-1).query_async(&mut mgr).await.map_err(err)?;
-            lines.push(format!("RPUSH {qk} {}", xs.iter().map(qv).collect::<Vec<_>>().join(" ")));
-        }
-        "set" => {
-            let xs: Vec<RV> = redis::cmd("SMEMBERS").arg(k).query_async(&mut mgr).await.map_err(err)?;
-            lines.push(format!("SADD {qk} {}", xs.iter().map(qv).collect::<Vec<_>>().join(" ")));
-        }
-        "zset" => {
-            let xs: Vec<RV> = redis::cmd("ZRANGE").arg(k).arg(0).arg(-1).arg("WITHSCORES").query_async(&mut mgr).await.map_err(err)?;
-            let parts: Vec<String> = xs.chunks(2).map(|c| format!("{} {}", text_of(&c[1]), qv(&c[0]))).collect();
-            lines.push(format!("ZADD {qk} {}", parts.join(" ")));
-        }
-        "none" => return Err(AppError::Msg(format!("Key not found: {key}"))),
-        other => lines.push(format!("# {other} key: use DUMP / RESTORE")),
-    }
-    let ttl: i64 = redis::cmd("PTTL").arg(k).query_async(&mut mgr).await.map_err(err)?;
-    if ttl > 0 {
-        lines.push(format!("PEXPIRE {qk} {ttl}"));
-    }
-    Ok(lines.join("\n"))
-}
-
 pub async fn export(m: &RedisConn, line: &str, out: &mut crate::transfer::Exporter) -> AppResult<()> {
     let r = run(m, line, 1_000_000).await?;
     out.header(&r.columns).await?;
@@ -979,9 +946,6 @@ fn raw_text(v: &RV) -> Value {
     }
 }
 
-/// Max bytes of a string value shown in key details (only the beginning if over, truncated)
-pub const STRING_PREVIEW_MAX: i64 = 1 << 20;
-
 /// Memory used by the key (bytes, 0 if missing), sampling `samples` elements of a collection (0 = every element: exact but O(N);
 /// Redis's default 5 under-counts when the sampled elements are small). Pass 0 only after the element count was checked
 pub async fn memory_usage(m: &RedisConn, key: &[u8], samples: u32) -> AppResult<i64> {
@@ -1071,8 +1035,8 @@ pub(crate) async fn check_mcp_write(m: &RedisConn, lines: &[String]) -> AppResul
     Ok(())
 }
 
-/// Who reads a key's details: the app (whole elements, a string's first STRING_PREVIEW_MAX bytes, text read lossily) or MCP
-/// (redis_read: elements within its byte budget, each cut to VALUE_MAX, bytes that aren't UTF-8 as base64)
+/// Who reads a key's details: the app (text read lossily) or MCP (redis_read: elements within its byte budget, each cut to
+/// VALUE_MAX, bytes that aren't UTF-8 as base64). Both get a string over VALUE_MAX as its first VALUE_MAX bytes
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Reader {
     App,
@@ -1080,12 +1044,6 @@ pub(crate) enum Reader {
 }
 
 impl Reader {
-    fn preview(self) -> i64 {
-        match self {
-            Reader::App => STRING_PREVIEW_MAX,
-            Reader::Mcp => crate::redis_read::VALUE_MAX as i64,
-        }
-    }
     fn value(self, v: &RV) -> Value {
         match self {
             Reader::App => raw_text(v),
@@ -1094,11 +1052,14 @@ impl Reader {
     }
 }
 
-pub async fn key_detail(m: &RedisConn, key: &str, limit: usize) -> AppResult<KeyDetail> {
-    key_detail_with(m, key.as_bytes(), limit, Reader::App).await
+/// The browser's read of a key (#269): its type, TTL and size, then a string up to VALUE_MAX whole and a longer one as its first
+/// VALUE_MAX bytes (truncated; `whole` reads it all: the browser's Load whole value), and a collection's first `limit` elements
+/// in pages (redis_paged::elements)
+pub async fn key_detail(m: &RedisConn, key: &str, limit: usize, whole: bool) -> AppResult<KeyDetail> {
+    key_detail_with(m, key.as_bytes(), limit, Reader::App, whole).await
 }
 
-pub(crate) async fn key_detail_with(m: &RedisConn, k: &[u8], limit: usize, reader: Reader) -> AppResult<KeyDetail> {
+pub(crate) async fn key_detail_with(m: &RedisConn, k: &[u8], limit: usize, reader: Reader, whole: bool) -> AppResult<KeyDetail> {
     let mut mgr = m.clone();
     let key = String::from_utf8_lossy(k);
     let ty = key_type(&mut mgr, k).await?;
@@ -1122,12 +1083,13 @@ pub(crate) async fn key_detail_with(m: &RedisConn, k: &[u8], limit: usize, reade
         Reader::Mcp if !matches!(len_cmd, "" | "STRLEN") => crate::redis_read::elements_within_budget(m, k, &ty, length, limit).await?,
         _ => limit,
     };
-    let lim = limit as i64;
     let raw_text = |v: &RV| reader.value(v);
-    let preview = reader.preview();
+    let preview = crate::redis_read::VALUE_MAX as i64;
+    let cut = ty == "string" && length > preview && !whole;
+    let pair = |c: &[RV]| Value::Array(vec![raw_text(&c[0]), c.get(1).map(raw_text).unwrap_or(Value::Null)]);
     let value = match ty.as_str() {
-        // Only the beginning of large strings (reading it whole would use up MCP · app memory)
-        "string" if length > preview => {
+        // Only the beginning of a long string (reading it whole takes the server's time and the app's memory with its size)
+        "string" if cut => {
             let v: RV = redis::cmd("GETRANGE").arg(k).arg(0).arg(preview - 1).query_async(&mut mgr).await.map_err(err)?;
             match (reader, &v) {
                 (Reader::Mcp, RV::BulkString(b)) => crate::redis_read::value_json(b, length as usize),
@@ -1138,60 +1100,19 @@ pub(crate) async fn key_detail_with(m: &RedisConn, k: &[u8], limit: usize, reade
             let v: RV = redis::cmd("GET").arg(k).query_async(&mut mgr).await.map_err(err)?;
             raw_text(&v)
         }
-        "hash" => {
-            let mut rows = Vec::new();
-            let mut cur = 0u64;
-            loop {
-                let (next, items): (u64, Vec<RV>) = redis::cmd("HSCAN").arg(k).arg(cur).arg("COUNT").arg(limit.min(500)).query_async(&mut mgr).await.map_err(err)?;
-                rows.extend(items.chunks(2).map(|c| Value::Array(vec![raw_text(&c[0]), c.get(1).map(raw_text).unwrap_or(Value::Null)])));
-                cur = next;
-                if cur == 0 || rows.len() >= limit {
-                    break;
-                }
+        "hash" | "list" | "set" | "zset" | "stream" => {
+            let xs = super::redis_paged::elements(&mut mgr, k, &ty, limit, i64::MAX).await?;
+            let mut rows: Vec<Value> = match ty.as_str() {
+                "hash" | "zset" => xs.chunks(2).map(pair).collect(),
+                "stream" => xs.iter().map(|e| stream_entry(e, &raw_text)).collect(),
+                _ => xs.iter().map(raw_text).collect(),
+            };
+            match ty.as_str() {
+                "hash" => rows.sort_by(|a, b| a[0].as_str().cmp(&b[0].as_str())),
+                "set" => rows.sort_by(|a, b| a.as_str().cmp(&b.as_str())),
+                _ => {}
             }
-            rows.truncate(limit);
-            rows.sort_by(|a, b| a[0].as_str().cmp(&b[0].as_str()));
             Value::Array(rows)
-        }
-        "list" => {
-            let xs: Vec<RV> = redis::cmd("LRANGE").arg(k).arg(0).arg(lim - 1).query_async(&mut mgr).await.map_err(err)?;
-            Value::Array(xs.iter().map(raw_text).collect())
-        }
-        "set" => {
-            let mut rows = Vec::new();
-            let mut cur = 0u64;
-            loop {
-                let (next, items): (u64, Vec<RV>) = redis::cmd("SSCAN").arg(k).arg(cur).arg("COUNT").arg(limit.min(500)).query_async(&mut mgr).await.map_err(err)?;
-                rows.extend(items.iter().map(raw_text));
-                cur = next;
-                if cur == 0 || rows.len() >= limit {
-                    break;
-                }
-            }
-            rows.truncate(limit);
-            rows.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
-            Value::Array(rows)
-        }
-        "zset" => {
-            let xs: Vec<RV> = redis::cmd("ZRANGE").arg(k).arg(0).arg(lim - 1).arg("WITHSCORES").query_async(&mut mgr).await.map_err(err)?;
-            Value::Array(xs.chunks(2).map(|c| Value::Array(vec![raw_text(&c[0]), c.get(1).map(raw_text).unwrap_or(Value::Null)])).collect())
-        }
-        "stream" => {
-            let xs: Vec<RV> = redis::cmd("XRANGE").arg(k).arg("-").arg("+").arg("COUNT").arg(lim).query_async(&mut mgr).await.map_err(err)?;
-            Value::Array(
-                xs.iter()
-                    .map(|e| match e {
-                        RV::Array(p) if p.len() == 2 => {
-                            let f = match &p[1] {
-                                RV::Array(f) => Value::Object(f.chunks(2).map(|c| (text_of(&c[0]), c.get(1).map(raw_text).unwrap_or(Value::Null))).collect()),
-                                o => cell(o),
-                            };
-                            Value::Array(vec![raw_text(&p[0]), f])
-                        }
-                        o => cell(o),
-                    })
-                    .collect(),
-            )
         }
         _ => Value::Null,
     };
@@ -1199,8 +1120,22 @@ pub(crate) async fn key_detail_with(m: &RedisConn, k: &[u8], limit: usize, reade
         Value::Array(a) => a.len() as i64,
         _ => length,
     };
-    let truncated = (ty_is_collection(&value) && shown < length) || (ty == "string" && length > preview);
+    let truncated = (ty_is_collection(&value) && shown < length) || cut;
     Ok(KeyDetail { ty, ttl, length, memory, encoding, value, truncated })
+}
+
+/// A stream entry as [id, {field: value}]
+fn stream_entry(e: &RV, raw_text: &impl Fn(&RV) -> Value) -> Value {
+    match e {
+        RV::Array(p) if p.len() == 2 => {
+            let f = match &p[1] {
+                RV::Array(f) => Value::Object(f.chunks(2).map(|c| (text_of(&c[0]), c.get(1).map(raw_text).unwrap_or(Value::Null))).collect()),
+                o => cell(o),
+            };
+            Value::Array(vec![raw_text(&p[0]), f])
+        }
+        o => cell(o),
+    }
 }
 fn ty_is_collection(v: &Value) -> bool {
     v.is_array()
@@ -1387,8 +1322,8 @@ mod tests {
         let _: () = redis::cmd("HSET").arg("qurry:h").arg("f").arg(&big).query_async(&mut c).await.unwrap();
         assert!(st.run_read_only("rd::db4".into(), "HGET qurry:h f".into(), 10).await.is_err());
         let _: () = redis::cmd("DEL").arg("qurry:h").query_async(&mut c).await.unwrap();
-        let d = key_detail(m, "qurry:big", 10).await.unwrap();
-        assert!(d.truncated && d.value.as_str().unwrap().len() as i64 == STRING_PREVIEW_MAX);
+        let d = key_detail(m, "qurry:big", 10, false).await.unwrap();
+        assert!(d.truncated && d.value.as_str().unwrap().len() == crate::redis_read::VALUE_MAX);
         let _: () = redis::cmd("DEL").arg("qurry:big").arg("qurry:small").query_async(&mut c).await.unwrap();
     }
 
@@ -1721,11 +1656,11 @@ mod tests {
         assert!(nm.ty == "string" && nm.ttl > 0);
         let only_hash = scan_page(m, "0", "*", 100, Some("hash")).await.unwrap();
         assert_eq!(only_hash.keys.len(), 1);
-        let d = key_detail(m, "user:1", 1000).await.unwrap();
+        let d = key_detail(m, "user:1", 1000, false).await.unwrap();
         assert_eq!(d.ty, "hash");
         assert_eq!(d.length, 3);
         assert_eq!(d.value[0][0], "age");
-        let d = key_detail(m, "rank", 1).await.unwrap();
+        let d = key_detail(m, "rank", 1, false).await.unwrap();
         assert!(d.truncated && d.length == 2);
         let r = exec_args(m, &["HSET".into(), "user:1".into(), "age".into(), "31".into()]).await.unwrap();
         assert_eq!(r, 0);
@@ -1834,7 +1769,7 @@ mod tests {
         let objs = crate::meta::list_objects(&p, "db0").await.unwrap();
         assert!(objs.relations.iter().any(|r| r.name == "ch:1" && r.comment.as_deref() == Some("hash")));
         assert_eq!(crate::meta::list_databases(&p).await.unwrap(), vec!["db0".to_string()]);
-        let d = key_detail(m, "ch:1", 100).await.unwrap();
+        let d = key_detail(m, "ch:1", 100, false).await.unwrap();
         assert_eq!(d.length, 2);
         assert!(crate::meta::object_index(&p).await.unwrap().len() >= 61);
         // A blocking command on a cluster connection of its own: it ends at its timeout, and a GET meanwhile answers

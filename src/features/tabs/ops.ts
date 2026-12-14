@@ -84,7 +84,7 @@ const buildTab = (
     ddlOf: opts.ddlOf,
     results: [],
     activeResult: "output",
-    output: kind === "console" && productionStartsManual(c) ? productionManualNote(c.id) : [],
+    output: kind !== "console" ? [] : productionStartsManual(c) ? productionManualNote(c.id) : startsManual(c) && !c.options?.confirmChanges ? manualReadsNote(c.id) : [],
     txManual: kind === "console" && startsManual(c),
     inTx: false,
   };
@@ -102,6 +102,15 @@ const productionManualNote = (connId: string): OutputLine[] => {
   if (toldManual.has(connId)) return [];
   toldManual.add(connId);
   const text = sharedOr("Production: this console starts in Tx: Manual, so changes stay pending until you Commit or Roll back.", (s) => s.productionManual());
+  return [{ ts: new Date().toLocaleString("sv").slice(0, 19), level: "info", text }];
+};
+/** Data sources whose Manual console said that a plain SELECT doesn't open the transaction (#267): once per source while the app
+ *  runs, when a console of a source that isn't Production starts in Manual or is switched to it */
+const toldReads = new Set<string>();
+export const manualReadsNote = (connId: string): OutputLine[] => {
+  if (toldReads.has(connId)) return [];
+  toldReads.add(connId);
+  const text = sharedOr("Tx: Manual: a plain SELECT run before the first change doesn't open the transaction. Run BEGIN first when several reads must see one snapshot.", (s) => s.manualReads());
   return [{ ts: new Date().toLocaleString("sv").slice(0, 19), level: "info", text }];
 };
 

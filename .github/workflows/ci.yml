@@ -363,7 +363,9 @@ jobs:
           retention-days: 7
 
   # One check per browser, named as before the e2e tests were sharded: passes when both shards of that browser passed, or when the
-  # pull request only changes docs. A job's matrix legs share one result, so the shards are looked up by name in this run
+  # pull request only changes docs. A job's matrix legs share one result, so the shards are looked up by name in this run.
+  # `needs` has waited for every shard, but the jobs API can list one that ended seconds ago with no conclusion yet (#253), so
+  # the step asks again until both have one
   e2e:
     name: e2e (${{ matrix.project }})
     needs: [changes, e2e-shard]
@@ -372,6 +374,8 @@ jobs:
     permissions:
       actions: read
     strategy:
+      # One browser's result doesn't cancel the other's check
+      fail-fast: false
       matrix:
         project: [chromium, webkit]
     steps:
@@ -381,9 +385,20 @@ jobs:
           PROJECT: ${{ matrix.project }}
         run: |
           if [ "$CODE" = false ]; then echo "Docs-only change: e2e skipped"; exit 0; fi
-          shards=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
-            --jq '.jobs[] | select(.name | startswith("e2e ('"$PROJECT"' ")) | "\(.name): \(.conclusion)"')
-          printf '%s\n' "$shards"
+          # Up to 5 minutes (30 tries, 10 s apart) for both shards to be listed with a conclusion; a failed API call is one try
+          try=1
+          while :; do
+            shards=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
+              --jq '.jobs[] | select(.name | startswith("e2e ('"$PROJECT"' ")) | "\(.name): \(.conclusion)"') || shards=
+            printf '%s\n' "$shards"
+            if [ "$(printf '%s\n' "$shards" | grep -c .)" = 2 ] && ! printf '%s\n' "$shards" | grep -q ': null$'; then break; fi
+            if [ "$try" = 30 ]; then
+              echo "::error::The $PROJECT e2e shards had no result after 5 minutes (listed above): re-run this job"
+              exit 1
+            fi
+            try=$((try + 1))
+            sleep 10
+          done
           if [ "$(printf '%s\n' "$shards" | grep -c ': success$')" != 2 ]; then
             echo "::error::A $PROJECT e2e shard did not pass: open its job above for the failing tests (traces: the playwright-traces-$PROJECT-<shard> artifact)"
             exit 1

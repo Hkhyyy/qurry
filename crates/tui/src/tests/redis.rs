@@ -115,3 +115,60 @@ async fn a_sent_line_whose_reconnect_failed_says_to_run_it_again() {
     assert_eq!(h.app.status, "Couldn't reconnect [DEV] cache · run it again");
     drop(shown);
 }
+
+/// The tab with `key` picked and its value read, the value panel focused
+fn shown(h: &mut Harness, id: u64, key: &str, d: qurry_core::redisdb::KeyDetail) {
+    let r = tab(h, id);
+    r.value = crate::app::redis_grid(&d);
+    r.text = d.value.as_str().map(String::from);
+    r.detail = Some((key.into(), d));
+    r.focus_value = true;
+}
+
+fn detail(ty: &str, length: i64, value: serde_json::Value, truncated: bool) -> qurry_core::redisdb::KeyDetail {
+    qurry_core::redisdb::KeyDetail { ty: ty.into(), ttl: -1, length, memory: None, encoding: None, value, truncated }
+}
+
+/// #269: a long string is a preview: the title says of how much and that m loads it whole; e / Enter edit nothing (a SET of the
+/// preview would replace the value with its beginning) and say why; m asks for the whole value
+#[tokio::test]
+async fn a_previewed_string_is_read_only_until_m_loads_it_whole() {
+    let mut h = Harness::new().await;
+    let id = redis_tab(&mut h).await;
+    shown(&mut h, id, "big:report", detail("string", 20 << 20, "report line ".repeat(100).into(), true));
+    let s = h.screen(120, 20);
+    assert!(s.contains("STRING preview of 20.0 MB · m whole value · big:"), "{s}");
+    for k in ["Enter", "e"] {
+        h.key(k);
+        assert!(h.app.popup.is_none(), "{k} opens no editor");
+        assert_eq!(h.app.status, crate::app::REDIS_PREVIEW_READ_ONLY);
+    }
+    h.key("m");
+    assert_eq!(tab(&mut h, id).loading.as_deref(), Some("big:report"));
+
+    // Loaded whole (or short): its size, and it edits as before
+    let mut h = Harness::new().await;
+    let id = redis_tab(&mut h).await;
+    shown(&mut h, id, "user:1:name", detail("string", 5, "Alice".into(), false));
+    assert!(h.screen(120, 20).contains("STRING user:1:name · no TTL · 5 bytes"));
+    h.key("m");
+    assert!(tab(&mut h, id).loading.is_none(), "nothing more to load");
+    h.key("e");
+    assert!(matches!(&h.app.popup, Some(crate::app::Popup::Input { title, .. }) if title == "SET user:1:name"));
+}
+
+/// #269: a collection shows its first elements: the title says how many of how many, and m reads more
+#[tokio::test]
+async fn a_big_collection_says_how_much_is_shown_and_m_loads_more() {
+    let mut h = Harness::new().await;
+    let id = redis_tab(&mut h).await;
+    let rows: Vec<serde_json::Value> = (0..1000).map(|i| serde_json::json!([format!("user:{i:06}"), "1"])).collect();
+    shown(&mut h, id, "big:visits", detail("hash", 200_000, rows.into(), true));
+    let s = h.screen(120, 20);
+    assert!(s.contains("HASH 1000 of 200000 items · m more · big:visits"), "{s}");
+    // In a narrow window the title is cut after how much is shown, never wrapped over the grid
+    let small = h.screen(80, 16);
+    assert!(small.contains("HASH 1000 of 200000 items"), "{small}");
+    h.key("m");
+    assert_eq!(tab(&mut h, id).loading.as_deref(), Some("big:visits"));
+}

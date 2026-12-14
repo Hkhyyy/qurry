@@ -9,6 +9,11 @@ pub(super) fn redis_key(app: &mut App, id: u64, k: KeyEvent) {
             KeyCode::Esc | KeyCode::Tab | KeyCode::Left if r.value.is_none() || k.code != KeyCode::Left => {
                 r.focus_value = false;
             }
+            KeyCode::Char('m') => app.redis_load_more(id),
+            // A preview is never written back over the whole value (#269)
+            KeyCode::Enter | KeyCode::Char('e') if cur_ty == "string" && r.detail.as_ref().is_some_and(|d| d.1.truncated) => {
+                app.status = crate::app::REDIS_PREVIEW_READ_ONLY.into();
+            }
             KeyCode::Enter | KeyCode::Char('e') => {
                 let Some(key) = cur_key else { return };
                 // Edit the selected element
