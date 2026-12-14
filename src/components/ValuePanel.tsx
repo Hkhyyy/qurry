@@ -41,6 +41,14 @@ export function ValuePanel(p: Props) {
   const editorFont = useFonts().editor;
   const editor = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
   const area = useRef<HTMLTextAreaElement>(null);
+  // @monaco-editor/react echoes a new `value` of a read-only editor to the onChange of the render before (the cell the selection
+  // left), so a cell's text could become another cell's draft (#279). Only an edit of this cell's text, while it can be edited, goes on
+  const latest = useRef(p);
+  latest.current = p;
+  const edited = (text: string) => {
+    const now = latest.current;
+    if (!now.readOnly && text !== now.text) now.onChange(text);
+  };
   // A focus asked for before Monaco mounted is done in onMount
   const wantFocus = useRef(false);
   useEffect(() => {
@@ -82,7 +90,7 @@ export function ValuePanel(p: Props) {
             language="json"
             value={p.text}
             theme={MONACO_THEME}
-            onChange={(v) => p.onChange(v ?? "")}
+            onChange={(v) => edited(v ?? "")}
             options={{
               readOnly: p.readOnly,
               wordWrap: wrap ? "on" : "off",
@@ -115,7 +123,7 @@ export function ValuePanel(p: Props) {
           className={"ve-text" + (wrap ? "" : " nowrap")}
           value={p.text}
           placeholder={p.isNull ? "<null>" : undefined}
-          onChange={(e) => p.onChange(e.target.value)}
+          onChange={(e) => edited(e.target.value)}
         />
       )}
       {p.note && <Notice className="ve-note">{p.note}</Notice>}

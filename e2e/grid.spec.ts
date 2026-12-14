@@ -510,6 +510,26 @@ test.describe("Value Editor panel", () => {
     await expect(pending(page)).toContainText("1 pending");
   });
 
+  test("moving from an editable jsonb cell to a read-only one leaves both as they were (#279)", async ({ page }) => {
+    await treeItem(page, "payments").first().dblclick();
+    const DATA_2 = DATA_1.replace("10.0.0.1", "10.0.0.2").replace("[0, 1]", "[1, 2]");
+    // Row 2 deleted: its cells are read-only in the panel
+    await cell(page, DATA_2).click();
+    await work(page).getByRole("button", { name: /^Delete Row/ }).click();
+    await cell(page, DATA_1).click();
+    await page.keyboard.press("Shift+Enter");
+    await expect(panel(page).locator(".monaco-editor textarea")).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(gridScroll(page)).toBeFocused();
+    await page.keyboard.press("ArrowDown");
+    await expect(panel(page).locator(".ve-foot")).toContainText("Read-only");
+    await page.keyboard.press("ArrowUp");
+    await page.keyboard.press("ArrowDown");
+    await expect(panel(page).locator(".ve-error")).toHaveCount(0);
+    await expect(cell(page, DATA_1)).toBeVisible();
+    await expect(pending(page)).toContainText("1 pending");
+  });
+
   test("invalid JSON in a jsonb column is refused with the reason", async ({ page }) => {
     await treeItem(page, "payments").first().dblclick();
     await cell(page, DATA_1).click();
