@@ -225,6 +225,12 @@ fn csv_field(s: &str) -> String {
     if s.is_empty() || s.contains([',', '"', '\t', '\n', '\r']) { quoted(s) } else { s.to_string() }
 }
 
+/// A CSV field of a JSON column: the JSON as it is, so it reads as JSON where it is pasted (DataGrip); quoted like any other
+/// field only when it has a line break or is an empty string, which would end the row or read back as NULL
+fn json_field(s: &str) -> String {
+    if s.is_empty() || s.contains(['\n', '\r']) { quoted(s) } else { s.to_string() }
+}
+
 /// A TSV field: as it is unless paste_cells would read it otherwise (a tab or line break, a leading quote, an empty string). Quotes
 /// elsewhere stay as they are, so JSON text copies as JSON
 fn tsv_field(s: &str) -> String {
@@ -369,7 +375,19 @@ pub fn rows(fmt: Format, x: &Rows, kind: DbKind, opts: Options) -> String {
         ),
         Format::Csv => lines(
             x.header.then(|| x.names.iter().map(|n| csv_field(n)).collect::<Vec<_>>().join(",")),
-            x.vals.iter().map(|v| v.iter().map(|c| delimited(c, opts, csv_field)).collect::<Vec<_>>().join(",")).collect(),
+            x.vals
+                .iter()
+                .map(|v| {
+                    v.iter()
+                        .enumerate()
+                        .map(|(j, c)| {
+                            let json = x.types.get(j).is_some_and(|t| crate::format::is_json_type(t));
+                            delimited(c, opts, if json { json_field } else { csv_field })
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .collect(),
         ),
         Format::SqlInserts => x
             .vals
@@ -590,6 +608,24 @@ mod tests {
         // TSV leaves JSON's quotes as they are
         let json = Rows { vals: vec![vec![json!("{\"k\": 1}"), Value::Null]], ..Default::default() };
         assert_eq!(rows(Format::Tsv, &json, DbKind::Postgres, Options::default()), "{\"k\": 1}\t");
+    }
+
+    /// CSV copy writes a JSON column's value as JSON (#277); a text column's JSON-looking text keeps CSV's quotes
+    #[test]
+    fn csv_copy_leaves_json_columns_as_json() {
+        let x = Rows {
+            names: vec!["id".into(), "body".into(), "doc".into(), "note".into()],
+            types: vec!["int8".into(), "jsonb".into(), "JSON".into(), "text".into()],
+            vals: vec![
+                vec![json!(1), json!("{\"code\": \"S-0\", \"list\": [1, 2]}"), Value::Null, json!("{\"a\": 1}")],
+                vec![json!(2), json!("{\n  \"k\": 1\n}"), json!(""), json!("x")],
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            rows(Format::Csv, &x, DbKind::Postgres, Options::default()),
+            "1,{\"code\": \"S-0\", \"list\": [1, 2]},,\"{\"\"a\"\": 1}\"\n2,\"{\n  \"\"k\"\": 1\n}\",\"\",x"
+        );
     }
 
     #[test]

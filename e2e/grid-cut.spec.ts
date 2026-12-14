@@ -133,6 +133,28 @@ test("{ } pressed while the whole value loads leaves no draft of the cut text: t
   await expect(panel(page).locator(".ve-monaco .view-line").first()).toHaveText("{");
 });
 
+test("moving from an editable JSON cell to a cut one writes nothing: the cut text never becomes the left cell's draft (#279)", async ({ page }) => {
+  await run(page, "select * from cut_demo");
+  const doc = (n: number) => work(page).getByRole("gridcell").filter({ hasText: `{"id":${n},` });
+  // Row 4's doc: whole and editable; row 3's (above it) is cut
+  await doc(4).click();
+  await page.keyboard.press("Shift+Enter");
+  await expect(panel(page).locator(".ve-foot")).not.toContainText("Read-only");
+  await expect(panel(page).locator(".ve-monaco textarea")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(work(page).locator(".grid-scroll")).toBeFocused();
+  const release = await heldFetch(page);
+  await page.keyboard.press("ArrowUp");
+  await expect(panel(page).locator(".ve-note")).toHaveText("Loading the whole value…");
+  await release();
+  await expect(panel(page).locator(".ve-note")).toHaveCount(0);
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("ArrowDown");
+  await expect(panel(page).locator(".ve-error")).toHaveCount(0);
+  await expect(doc(4)).toHaveText('{"id":4,"ok":true}');
+  await expect(work(page).locator(".cell.changed")).toHaveCount(0);
+});
+
 test("Copy of a cut cell whose read failed says the read failed, not that there is no key", async ({ page }) => {
   await run(page, "select * from cut_demo");
   await slowFetch(page, 0, "connection reset by peer");

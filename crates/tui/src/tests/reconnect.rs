@@ -154,7 +154,9 @@ async fn a_load_without_a_reconnect_leaves_nothing_behind() {
     let mut h = Harness::new().await;
     let id = source(&mut h).await;
     h.app.reload_table(id);
-    for _ in 0..50 {
+    // The load ends at its own pace on a busy CI runner: wait on the load, not a count of settles
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while std::time::Instant::now() < until {
         h.settle().await;
         if h.app.waits.is_empty() {
             break;
