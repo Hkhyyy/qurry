@@ -301,7 +301,7 @@ const testsRunning: Record<string, () => void> = {};
 /** window.__mockReconnect = { id, fail?, own?, after?, listFor? } (e2e, stories): that data source reconnects. Its table_detail and
  *  list_objects wait until cancel_call, or `after` ms and then answer, or fail: with `fail` after the core's "Couldn't reconnect …: "
  *  (the tunnel didn't open), or as it is when `own` (the load's own error once the source is back). `reconnecting` lists it while
- *  one waits, or for the first `listFor` ms of it */
+ *  one waits, or for the first `listFor` ms of it (0: never) */
 const reconnectWaits: Record<string, () => void> = {};
 let reconnectWaiting = 0;
 const reconnectWait = async (a: any) => {
@@ -310,7 +310,9 @@ const reconnectWait = async (a: any) => {
   reconnectWaiting++;
   let listed = true;
   const unlist = () => listed && (reconnectWaiting--, (listed = false));
-  if (r.listFor != null) setTimeout(unlist, r.listFor);
+  // 0 unlists it at once, before any poll can see it
+  if (r.listFor === 0) unlist();
+  else if (r.listFor != null) setTimeout(unlist, r.listFor);
   try {
     await new Promise<void>((ok, fail) => {
       if (a.callId) reconnectWaits[a.callId] = () => fail("Cancelled");
@@ -493,9 +495,16 @@ const handlers: Record<string, (a: any) => unknown> = {
     { schema: "public", name: "users_id_seq", kind: "sequence" },
     { schema: "public", name: "calc_fee", kind: "function" },
   ],
-  full_text_search: (a: any) => [
-    { schema: "public", table: "users", whereClause: `"user_name"::text ilike '%${a.req.text}%'`, result: { ...result, rows: result.rows.slice(0, 3), truncated: false } },
-  ],
+  // window.__mockFtsLeftOut: one table times out and one fails (#272)
+  full_text_search: (a: any) => ({
+    hits: [{ schema: "public", table: "users", whereClause: `"user_name"::text ilike '%${a.req.text}%'`, result: { ...result, rows: result.rows.slice(0, 3), truncated: false } }],
+    searched: 4,
+    ...((globalThis as any).__mockFtsLeftOut
+      ? { timedOut: ["public.payments"], failed: [["public.audit_log", "[42501] ERROR: permission denied for table audit_log"]] }
+      : { timedOut: [], failed: [] }),
+    skipped: [],
+    notSearched: [],
+  }),
   // window.__mockSchemaReads: the target of each schema list read (e2e); a CREATE SCHEMA run through run_ddl or a console adds one
   list_schemas: (a: any) => (
     ((globalThis as any).__mockSchemaReads ??= []).push(a.id),

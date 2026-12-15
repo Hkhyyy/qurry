@@ -216,6 +216,16 @@ pub(crate) fn row_bytes(row: &[Value]) -> usize {
         .sum()
 }
 
+/// row_bytes of a row as an MCP answer carries it: a text value counts as cut at redis_read::VALUE_MAX (redis_read::bound_answer)
+pub(crate) fn answer_bytes(row: &[Value]) -> usize {
+    row.iter()
+        .map(|v| match v {
+            Value::String(s) => s.len().min(crate::redis_read::VALUE_MAX),
+            other => row_bytes(std::slice::from_ref(other)),
+        })
+        .sum()
+}
+
 pub async fn connect(cfg: &ConnectionConfig, password: Option<&str>) -> AppResult<Pool> {
     connect_via(cfg, password, None).await
 }
@@ -278,6 +288,15 @@ mod version_tests {
 }
 
 impl Pool {
+    /// A PostgreSQL / MySQL pool holds POOL_MAX connections: a caller waits for one of them, no new one is opened
+    pub fn full(&self) -> bool {
+        match self {
+            Pool::Pg(p) => p.size() >= POOL_MAX,
+            Pool::My(p) => p.size() >= POOL_MAX,
+            _ => false,
+        }
+    }
+
     pub async fn server_version(&self) -> AppResult<String> {
         dispatch!(self, b => b.server_version().await)
     }
@@ -427,10 +446,18 @@ pub(crate) async fn run_pg_on(conn: &mut sqlx::PgConnection, sql: &str, limit: u
 
 /// Run a SELECT on an already acquired connection, in its open transaction, into a QueryResult (for Full-text Search)
 pub async fn run_on(conn: &mut sqlx::PgConnection, sql: &str, limit: usize) -> AppResult<QueryResult> {
+    run_on_within(conn, sql, limit, usize::MAX).await
+}
+
+/// run_on that also stops before the row that would take its values past `max_bytes` (each counted as answer_bytes counts it,
+/// from the bytes the server sent), so a result of wide rows isn't read whole first (#270). Stopped so: truncated, with fewer
+/// than `limit` rows, and the rest unread on the connection
+pub(crate) async fn run_on_within(conn: &mut sqlx::PgConnection, sql: &str, limit: usize, max_bytes: usize) -> AppResult<QueryResult> {
     let start = Instant::now();
     let mut columns = Vec::new();
     let mut rows: Vec<PgRow> = Vec::new();
     let mut truncated = false;
+    let mut bytes = 0;
     {
         let mut stream = sqlx::query(sql).persistent(false).fetch(&mut *conn);
         while let Some(row) = stream.try_next().await? {
@@ -438,6 +465,11 @@ pub async fn run_on(conn: &mut sqlx::PgConnection, sql: &str, limit: usize) -> A
                 columns = pg_columns(&row);
             }
             if rows.len() >= limit {
+                truncated = true;
+                break;
+            }
+            bytes += (0..row.len()).map(|i| row.try_get_raw(i).ok().and_then(|v| v.as_bytes().ok()).map_or(4, |b| b.len().min(crate::redis_read::VALUE_MAX))).sum::<usize>();
+            if bytes > max_bytes && !rows.is_empty() {
                 truncated = true;
                 break;
             }

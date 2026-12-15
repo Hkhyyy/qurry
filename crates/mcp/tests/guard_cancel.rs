@@ -1,7 +1,9 @@
 //! PostgreSQL and MySQL through the real stdio server (qurry-mcp): a read can't lock rows or lift its time limit (#261), a
 //! cancelled or abandoned call stops on the server and at most 4 calls run at once on a data source (#263), and nothing a read
-//! does stays on the pooled connection (#265); a cancelled execute stops before its COMMIT (#263 review).
-//! QURRY_TEST_PG=host:port:user:db QURRY_TEST_MY=host:port:user:password:db cargo test -p qurry-mcp --test guard_cancel -- --ignored --nocapture
+//! does stays on the pooled connection (#265); a cancelled execute stops before its COMMIT (#263 review). On MySQL and MariaDB a
+//! read that runs past 60 s is stopped there (#271: MariaDB has its own setting, and every read used to fail on it).
+//! QURRY_TEST_PG=host:port:user:db QURRY_TEST_MY=host:port:user:password:db QURRY_TEST_MARIADB=(as QURRY_TEST_MY)
+//! cargo test -p qurry-mcp --test guard_cancel -- --ignored --nocapture
 //! Own objects: schema qurry_mcp_load (PostgreSQL), tables and a function named qurry_mcp_load_* (MySQL). MySQL 5.7 runs it too.
 
 use qurry_core::store::DbKind;
@@ -159,9 +161,10 @@ fn sql(kind: DbKind) -> Sql {
 /// The tests of this file count the statements and connections on their server: they run one at a time
 static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-async fn checks(kind: DbKind) {
+async fn checks(server: Option<qurry_core::testenv::Server>) {
     let _one = ONE_AT_A_TIME.lock().await;
-    let Some(server) = qurry_core::testenv::server(kind) else { return };
+    let Some(server) = server else { return };
+    let kind = server.cfg.kind;
     let dir = std::env::temp_dir().join(format!("qurry-mcp-load-{kind:?}-{}-{}", std::process::id(), std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()));
     let config = dir.join("config");
     let st = qurry_core::open_state(Some(config.clone())).unwrap();
@@ -178,6 +181,7 @@ async fn checks(kind: DbKind) {
     let version = version.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
     // FOR SHARE is MySQL 8.0's; 5.7 has LOCK IN SHARE MODE only
     let old_mysql = !pg && version.starts_with("5.");
+    let mariadb = version.contains("MariaDB");
     let fixture: &[&str] = if pg {
         &[
             "drop schema if exists qurry_mcp_load cascade",
@@ -233,6 +237,8 @@ async fn checks(kind: DbKind) {
             "select sleep(1)".into(),
             "select @qurry_mcp_load := 1".into(),
             "select 1 into @qurry_mcp_load".into(),
+            // MariaDB's way to lift the limit for one statement
+            format!("set statement max_statement_time = 0 for select count(*) from {d}"),
         ]
     };
     if !pg && !old_mysql {
@@ -253,7 +259,7 @@ async fn checks(kind: DbKind) {
         let id = m.query(&format!("{} {share}", s.slow.replace("count(*)", "t0.n")));
         let (err, t) = m.reply(id, Duration::from_secs(10)).expect("refused at once");
         assert!(err && t.contains("locks rows"), "{t}");
-        if !old_mysql {
+        if !old_mysql && !mariadb {
             println!("{kind:?} {version}: record locks of the locking read: {}", count("select count(*) from performance_schema.data_locks").await);
         }
     }
@@ -273,6 +279,20 @@ async fn checks(kind: DbKind) {
     println!("{kind:?} {version}: after notifications/cancelled the statement ran on for {took:?}");
     assert!(m.reply(id, Duration::from_millis(500)).is_none(), "a cancelled request gets no answer");
     assert!(!m.call("select 1").0, "the server answers on");
+
+    // #271: a read that runs past 60 s is stopped there by the server's own limit (MySQL's max_execution_time, MariaDB's
+    // max_statement_time; Qurry's own would stop it at 63 s)
+    if !pg {
+        let id = m.query(&s.slow);
+        let t = Instant::now();
+        let (err, text) = m.reply(id, Duration::from_secs(75)).expect("answered within 75 s");
+        let took = t.elapsed();
+        // At 60 s, before Qurry's own 63 s: the server's limit was set
+        assert!(err && took > Duration::from_secs(55) && took < Duration::from_secs(62), "{took:?}: {text}");
+        until(s.running, 0, stops).await.expect("not running after its answer");
+        println!("{kind:?} {version}: a read past the limit answered after {took:?}: {text}");
+        assert!(!m.call("select 1").0, "the server answers on");
+    }
 
     // #263: at most 4 calls at once on a data source, the rest wait their turn and all answer
     let before = count(s.connections).await;
@@ -348,13 +368,19 @@ async fn checks(kind: DbKind) {
 #[tokio::test]
 #[ignore]
 async fn pg_guard_cancel_and_turns() {
-    checks(DbKind::Postgres).await;
+    checks(qurry_core::testenv::pg()).await;
 }
 
 #[tokio::test]
 #[ignore]
 async fn mysql_guard_cancel_and_turns() {
-    checks(DbKind::Mysql).await;
+    checks(qurry_core::testenv::my()).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn mariadb_guard_cancel_and_turns() {
+    checks(qurry_core::testenv::mariadb()).await;
 }
 
 /// #263 review: an execute (--allow-write) the client cancels before its COMMIT stops on the server, rolls back and lets go of

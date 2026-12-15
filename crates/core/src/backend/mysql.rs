@@ -311,7 +311,7 @@ impl Backend for MySqlPool {
     /// closed, in place of reading the rest (mysql::run_bounded_on, #260)
     async fn run_query(&self, sql: &str, limit: usize) -> AppResult<QueryResult> {
         let mut conn = self.acquire().await?;
-        let (r, unread) = crate::mysql::run_bounded_on(&mut conn, sql, limit, false).await?;
+        let (r, unread) = crate::mysql::run_bounded_on(&mut conn, sql, limit, false, usize::MAX).await?;
         if unread {
             conn.close_on_drop();
         }
@@ -331,21 +331,21 @@ impl Backend for MySqlPool {
 
     /// The prepared protocol (the server accepts only one statement), in a READ ONLY transaction with a time limit, as run_query
     async fn run_read_only(&self, sql: &str, limit: usize) -> AppResult<QueryResult> {
-        let mut conn = begin_read_only(self).await?;
+        let (mut conn, session) = begin_read_only(self).await?;
         let Some(r) = read_limit::within(crate::mysql::run_read_only_on(&mut conn, sql, limit)).await else { return Err(read_limit::over_limit()) };
         // Rows left unread: the ROLLBACK would first read them all. Dropped, the connection is closed and its statement killed
         if !matches!(r, Ok((_, true))) {
-            end_read_only(conn).await;
+            end_read_only(conn, &session).await;
         }
         r.map(|(r, _)| r)
     }
 
     async fn export_read_only(&self, sql: &str, out: &mut Exporter) -> AppResult<()> {
-        let mut conn = begin_read_only(self).await?;
+        let (mut conn, session) = begin_read_only(self).await?;
         let Some(r) = read_limit::within(crate::mysql::export_on(&mut conn, sql, out, true)).await else { return Err(read_limit::over_limit()) };
         // Stopped before the statement's end (the size cap): dropped as above, not read to the end for the ROLLBACK
         if r.is_ok() {
-            end_read_only(conn).await;
+            end_read_only(conn, &session).await;
         }
         r
     }
@@ -494,23 +494,78 @@ async fn batch_on(conn: &mut sqlx::MySqlConnection, statements: &[String], exact
     Ok((affected, shots))
 }
 
-/// MCP reads and MCP CSV exports: a READ ONLY transaction with a 60-second limit (end_read_only rolls it back). The connection's
-/// id first: read_limit stops the statement by it, since a hint in the statement lifts max_execution_time (#261) and the limit
-/// doesn't apply to every statement
-pub(super) async fn begin_read_only(pool: &MySqlPool) -> AppResult<ReadConn<sqlx::MySql>> {
-    let mut conn = ReadConn::new(pool.acquire().await?, crate::db::Pool::My(pool.clone()));
-    conn.id = sqlx::query_scalar::<_, u64>("select connection_id()").fetch_one(&mut *conn).await? as i64;
-    conn.execute("SET SESSION max_execution_time = 60000").await?;
-    conn.execute("START TRANSACTION READ ONLY").await?;
-    Ok(conn)
+/// The server's own time limit on an MCP read (read_limit::READ_TIMEOUT, Qurry's own, is a little longer)
+const READ_LIMIT_MS: u128 = 60_000;
+
+/// What a read sets on its session and how it leaves it, by server (#271). MySQL limits a statement's time with
+/// max_execution_time in ms, MariaDB with max_statement_time in seconds; the session's own value comes back when the read ends.
+/// RELEASE_ALL_LOCKS() is MySQL 5.7's and MariaDB 10.5.2's
+#[derive(Debug)]
+pub(super) struct ReadSession {
+    /// The limit's setting and the session's value of it before the read. None: the server has no such setting (MySQL 5.6, some
+    /// MySQL-compatible servers), and only Qurry's own limit holds
+    limit: Option<(&'static str, f64)>,
+    mariadb: bool,
+    release_all: bool,
 }
 
-/// Roll back, put the time limit back to the server's so it does not stay on the pooled connection, and release the named locks
-/// a function took (#265: GET_LOCK outlives a rollback; the guard refuses the call itself) in the same statement. A function's
-/// sql_mode and character sets need nothing: MySQL puts them back when it returns. The connection goes back to the pool only when
-/// both worked
-pub(super) async fn end_read_only(mut conn: ReadConn<sqlx::MySql>) {
-    if conn.execute("ROLLBACK").await.is_ok() && conn.execute("SET SESSION max_execution_time = DEFAULT, @qurry_released = RELEASE_ALL_LOCKS()").await.is_ok() {
+impl ReadSession {
+    /// A read's connection from the pool, with its id (read_limit stops the statement by it) and its session as the server keeps it
+    pub(super) async fn open(pool: &MySqlPool) -> AppResult<(ReadConn<sqlx::MySql>, ReadSession)> {
+        let mut conn = ReadConn::new(pool.acquire().await?, crate::db::Pool::My(pool.clone()));
+        let (id, version): (u64, String) = sqlx::query_as("select connection_id(), cast(version() as char)").fetch_one(&mut *conn).await?;
+        conn.id = id as i64;
+        let build = crate::backup::MyBuild::of(&version);
+        let var = if build.mariadb { "max_statement_time" } else { "max_execution_time" };
+        let was: Option<String> = sqlx::query_scalar(&format!("select cast(@@session.{var} as char)")).fetch_one(&mut *conn).await.ok();
+        Ok((conn, ReadSession::new(&build, var, was.as_deref())))
+    }
+
+    fn new(build: &crate::backup::MyBuild, var: &'static str, was: Option<&str>) -> Self {
+        let was = was.and_then(|w| w.trim().parse::<f64>().ok()).filter(|w| w.is_finite() && *w >= 0.0);
+        let release_all = !build.mariadb || build.version.as_slice() >= [10, 5, 2].as_slice();
+        ReadSession { limit: was.map(|w| (var, w)), mariadb: build.mariadb, release_all }
+    }
+
+    /// The SET for a limit of `ms`, unless the session's own is as strict (0 is none) or the server has no such setting
+    pub(super) fn limit(&self, ms: u128) -> Option<String> {
+        let (var, was) = self.limit?;
+        let unit = if self.mariadb { 1000.0 } else { 1.0 };
+        let ms = ms as f64;
+        (was == 0.0 || was * unit > ms).then(|| format!("SET SESSION {var} = {}", ms / unit))
+    }
+
+    /// The statement after the rollback that puts the session's limit back and releases the named locks a function took (#265:
+    /// GET_LOCK outlives a rollback; the guard refuses the call itself). None: close the connection instead, which releases them
+    /// on a MariaDB before 10.5.2
+    fn end(&self) -> Option<String> {
+        let put_back = self.limit.map(|(var, was)| format!("SESSION {var} = {was}, ")).unwrap_or_default();
+        self.release_all.then(|| format!("SET {put_back}@qurry_released = RELEASE_ALL_LOCKS()"))
+    }
+}
+
+/// MCP reads and MCP CSV exports: a READ ONLY transaction with a 60-second limit (end_read_only rolls it back). Qurry also stops
+/// the statement at its own limit (read_limit), since a hint in the statement lifts max_execution_time (#261) and the limit
+/// doesn't apply to every statement
+pub(super) async fn begin_read_only(pool: &MySqlPool) -> AppResult<(ReadConn<sqlx::MySql>, ReadSession)> {
+    let (mut conn, session) = ReadSession::open(pool).await?;
+    if let Some(set) = session.limit(READ_LIMIT_MS) {
+        conn.execute(set.as_str()).await?;
+    }
+    conn.execute("START TRANSACTION READ ONLY").await?;
+    Ok((conn, session))
+}
+
+/// Roll back and leave the session as it was (ReadSession::end), so nothing of the read stays on the pooled connection. A
+/// function's sql_mode and character sets need nothing: the server puts them back when it returns. The connection goes back to the
+/// pool only when both worked
+pub(super) async fn end_read_only(mut conn: ReadConn<sqlx::MySql>, session: &ReadSession) {
+    let Some(end) = session.end() else {
+        // Closed when dropped; nothing runs on it, so no cancel either
+        conn.id = 0;
+        return;
+    };
+    if conn.execute("ROLLBACK").await.is_ok() && conn.execute(end.as_str()).await.is_ok() {
         conn.keep().await;
     }
 }
@@ -641,6 +696,42 @@ fn is_rustls_error(io: &std::io::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::ReadSession;
+    use crate::backup::MyBuild;
+
+    /// The limit and the end of a read by server (#271): MySQL's max_execution_time in ms, MariaDB's max_statement_time in seconds,
+    /// a stricter limit of the session's own kept, the session's value put back, and RELEASE_ALL_LOCKS() only where it exists
+    #[test]
+    fn read_session_by_server() {
+        let at = |version: &str, was: Option<&str>| {
+            let b = MyBuild::of(version);
+            ReadSession::new(&b, if b.mariadb { "max_statement_time" } else { "max_execution_time" }, was)
+        };
+        let s = at("8.4.13", Some("0"));
+        assert_eq!(s.limit(60_000).as_deref(), Some("SET SESSION max_execution_time = 60000"));
+        assert_eq!(s.end().as_deref(), Some("SET SESSION max_execution_time = 0, @qurry_released = RELEASE_ALL_LOCKS()"));
+        let s = at("10.5.29-MariaDB-ubu2004", Some("0.000000"));
+        assert_eq!(s.limit(60_000).as_deref(), Some("SET SESSION max_statement_time = 60"));
+        assert_eq!(s.limit(14_500).as_deref(), Some("SET SESSION max_statement_time = 14.5"));
+        assert_eq!(s.end().as_deref(), Some("SET SESSION max_statement_time = 0, @qurry_released = RELEASE_ALL_LOCKS()"));
+        // The session's own: a looser one is lifted for the read and put back, a stricter one stays
+        let s = at("5.7.44-log", Some("123000"));
+        assert_eq!(s.limit(60_000).as_deref(), Some("SET SESSION max_execution_time = 60000"));
+        assert_eq!(s.end().as_deref(), Some("SET SESSION max_execution_time = 123000, @qurry_released = RELEASE_ALL_LOCKS()"));
+        assert_eq!(at("8.0.40", Some("5000")).limit(60_000), None);
+        let s = at("11.8.9-MariaDB-ubu2404", Some("12.500000"));
+        assert_eq!(s.limit(60_000), None);
+        assert_eq!(s.end().as_deref(), Some("SET SESSION max_statement_time = 12.5, @qurry_released = RELEASE_ALL_LOCKS()"));
+        // No such setting on the server: Qurry's own limit only
+        let s = at("5.6.51", None);
+        assert_eq!(s.limit(60_000), None);
+        assert_eq!(s.end().as_deref(), Some("SET @qurry_released = RELEASE_ALL_LOCKS()"));
+        // MariaDB before 10.5.2 has no RELEASE_ALL_LOCKS(): the connection is closed instead
+        assert_eq!(at("10.5.1-MariaDB", Some("0.000000")).end(), None);
+        assert_eq!(at("10.4.34-MariaDB-1:10.4.34+maria~ubu2004", Some("0.000000")).end(), None);
+        assert!(at("10.5.2-MariaDB", Some("0.000000")).end().is_some());
+    }
+
     /// Real errors from old servers (sqlx + rustls) count as TLS failures; auth and network errors don't
     #[test]
     fn rustls_handshake_errors_are_tls_failures() {

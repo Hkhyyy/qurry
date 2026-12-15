@@ -618,7 +618,7 @@ export const meta = {
   /** Last known object·column list of a disconnected Data Source (saved each time it is read while connected) */
   cachedIndex: () => invoke<CachedIndex[]>("cached_index"),
   warmSearchCache: (id: string) => invoke<void>("warm_search_cache", { id }),
-  fullTextSearch: (id: string, req: FtsRequest) => invoke<FtsHit[]>("full_text_search", { id, req }),
+  fullTextSearch: (id: string, req: FtsRequest) => invoke<FtsReport>("full_text_search", { id, req }),
 };
 /** Redis DB name: "" / "3" / "db3" → "db3" (qurry_shared::kind::default_db; before the module has loaded, a rough copy) */
 export const redisDb = (database?: string | null) =>
@@ -653,6 +653,16 @@ export interface FtsRequest {
   limit: number;
 }
 export interface FtsHit { schema: string; table: string; whereClause: string; result: QueryResult }
+/** meta::FtsReport: the hits and every table not searched to its end (schema.table), with why. The apps' search has no limits,
+ * so skipped and notSearched stay empty there (MCP's full_text_search fills them) */
+export interface FtsReport {
+  hits: FtsHit[];
+  searched: number;
+  timedOut: string[];
+  failed: [string, string][];
+  skipped: [string, number | null][];
+  notSearched: string[];
+}
 
 /** Reserved words that break syntax unless quoted (same list as RESERVED in core sql.rs) */
 const RESERVED = new Set(

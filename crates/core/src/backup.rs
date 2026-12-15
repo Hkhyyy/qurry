@@ -121,14 +121,14 @@ fn closest<T: Ord + Clone>(mut with_v: Vec<(Vec<u64>, T)>, server: Option<&[u64]
 
 /// A MySQL or MariaDB server or client build. Their version numbers aren't comparable (MariaDB 10.x / 11.x)
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct MyBuild {
-    mariadb: bool,
-    version: Vec<u64>,
+pub(crate) struct MyBuild {
+    pub(crate) mariadb: bool,
+    pub(crate) version: Vec<u64>,
 }
 
 impl MyBuild {
     /// From a client's --version text or the server's VERSION()
-    fn of(text: &str) -> Self {
+    pub(crate) fn of(text: &str) -> Self {
         MyBuild { mariadb: text.contains("MariaDB"), version: version_in(text) }
     }
 

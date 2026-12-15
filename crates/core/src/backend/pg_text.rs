@@ -408,6 +408,16 @@ pub(crate) fn stale_app(e: &crate::error::AppError) -> bool {
     matches!(e, crate::error::AppError::Db(e) if stale(e))
 }
 
+/// Whether a statement read as it is failed because the server can't send a value in the binary format sqlx asks for: a type
+/// with no send function (aclitem: pg_class.relacl, #259), alone or in an array or a composite. Read through `wrap`, the server
+/// writes it as text. By the server's source function, which isn't translated as its message is: the type's lookup for the
+/// row, or the array's, composite's or range's own send
+pub(crate) fn no_binary_send(e: &crate::error::AppError) -> bool {
+    let crate::error::AppError::Db(sqlx::Error::Database(d)) = e else { return false };
+    let routine = d.try_downcast_ref::<sqlx::postgres::PgDatabaseError>().and_then(|d| d.routine());
+    d.code().as_deref() == Some("42883") && routine.is_some_and(|r| r == "getTypeBinaryOutputInfo" || r.ends_with("_send"))
+}
+
 /// The statement's columns as the server describes it now. sqlx's prepare keeps a named statement in the connection's cache and
 /// answers a text it holds from there: the cache is emptied before (a text described on a 0-row result before an ALTER TABLE
 /// would come back with its old columns) and after (so it holds nothing between runs, and the clear before costs no round

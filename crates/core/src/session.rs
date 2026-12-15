@@ -64,7 +64,7 @@ pub struct PgSession {
     /// back to the pool
     restore_path: Option<String>,
     /// The cursor was declared as the statement is, with nothing known of its columns (whole values: no describe): its first rows
-    /// say whether one needs the server's text (fetch_chunk)
+    /// say whether one needs the server's text, or the server's refusal to send them in binary does (fetch_chunk)
     probing: bool,
     /// The statement the cursor is of has such a column: declared through the wrap, whatever the cut (rewrap). With its text,
     /// so the next run of it is declared so at once
@@ -261,7 +261,7 @@ fn tunes_only(sql: &str) -> bool {
         "seq_page_cost", "cpu_tuple_cost", "effective_cache_size", "effective_io_concurrency", "max_parallel_workers_per_gather",
         "parallel_setup_cost", "parallel_tuple_cost", "client_min_messages", "plan_cache_mode", "geqo",
         // MySQL
-        "max_execution_time", "lock_wait_timeout", "innodb_lock_wait_timeout", "net_read_timeout", "net_write_timeout",
+        "max_execution_time", "max_statement_time", "lock_wait_timeout", "innodb_lock_wait_timeout", "net_read_timeout", "net_write_timeout",
         "sort_buffer_size", "join_buffer_size", "tmp_table_size", "max_heap_table_size", "optimizer_switch",
     ];
     let s = strip_comments_lead(sql);
@@ -656,10 +656,12 @@ impl PgSession {
     /// whatever the first rows' functions did) and the statement declared again through the wrap, to be read from where the
     /// cursor began (its start, or after the rows read before a reopen).
     /// The price of no describe before every whole-value read: this statement's first rows are read twice, this once. Only a
-    /// plain read (fetch_chunk)
+    /// plain read (fetch_chunk). A FETCH that failed (fetch_rows) was rolled back already
     async fn rewrap(&mut self) -> AppResult<()> {
         let query = if self.fetched == 0 { strip_trailing_semicolon(&self.cursor_sql).to_string() } else { self.after_fetched() };
-        self.rollback().await;
+        if self.cursor_open {
+            self.rollback().await;
+        }
         self.text_wrap = Some(self.cursor_sql.clone());
         self.columns.clear();
         if let Err(e) = self.declare(&query).await {
@@ -869,17 +871,23 @@ impl PgSession {
     /// The next `n` rows of the open cursor, decoded (the columns read from the first ones, or described when there are none),
     /// and what db::pg_values says of them
     async fn fetch_chunk(&mut self, n: usize) -> AppResult<(Vec<Vec<Value>>, Option<String>)> {
-        let mut rows = self.fetch_rows(n).await?;
-        // The first rows of a statement declared as it is: a column with no decoder here has the statement declared again. Only a
-        // plain read: what another did outside the transaction (nextval, dblink_exec, a session lock) would happen twice, so its
-        // values are asked of the server as a RETURNING's are (pg_values)
-        if std::mem::take(&mut self.probing)
-            && plain_read(&self.cursor_sql, crate::store::DbKind::Postgres)
-            && rows.first().is_some_and(|r| cut_projection("", &pg_columns(r), 0).is_some())
-        {
+        // The first rows of a statement declared as it is: a column with no decoder here, or one the server can't send in the
+        // binary format at all (aclitem, #259: no rows then), has the statement declared again. Only a plain read: what another
+        // did outside the transaction (nextval, dblink_exec, a session lock) would happen twice, so its values are asked of the
+        // server as a RETURNING's are (pg_values)
+        let probing = std::mem::take(&mut self.probing) && plain_read(&self.cursor_sql, crate::store::DbKind::Postgres);
+        let first = self.fetch_rows(n).await;
+        let wrap = probing
+            && match &first {
+                Ok(rows) => rows.first().is_some_and(|r| cut_projection("", &pg_columns(r), 0).is_some()),
+                Err(e) => crate::backend::pg_text::no_binary_send(e),
+            };
+        let rows = if wrap {
             self.rewrap().await?;
-            rows = self.fetch_rows(n).await?;
-        }
+            self.fetch_rows(n).await?
+        } else {
+            first?
+        };
         if self.columns.is_empty() {
             (self.columns, self.origins) = match rows.first() {
                 Some(r) => (pg_columns(r), pg_origins(r.columns())),
@@ -1470,7 +1478,7 @@ mod tests {
     #[test]
     fn tuning_settings_leave_nothing_behind() {
         use crate::store::DbKind::{Mysql, Postgres};
-        for (q, k) in [("SET LOCAL statement_timeout = '120s'", Postgres), ("set statement_timeout to 0", Postgres), ("set work_mem = '64MB'", Postgres), ("set enable_nestloop = off", Postgres), ("set session max_execution_time = 1000", Mysql), ("SET @@session.max_execution_time = 1000", Mysql)] {
+        for (q, k) in [("SET LOCAL statement_timeout = '120s'", Postgres), ("set statement_timeout to 0", Postgres), ("set work_mem = '64MB'", Postgres), ("set enable_nestloop = off", Postgres), ("set session max_execution_time = 1000", Mysql), ("SET @@session.max_execution_time = 1000", Mysql), ("set session max_statement_time = 30", Mysql)] {
             assert_eq!(session_state(q, k), None, "{q}");
         }
         for (q, k) in [("set timezone = 'UTC'", Postgres), ("set role app", Postgres), ("SET LOCAL role app", Postgres), ("set datestyle = 'ISO, DMY'", Postgres), ("set @v = 1", Mysql), ("set session sql_mode = ''", Mysql), ("set max_execution_time = 1, sql_mode = ''", Mysql)] {

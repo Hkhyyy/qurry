@@ -551,8 +551,8 @@ pub(super) async fn with_pool_after<T, Fut: std::future::Future<Output = AppResu
     }
     let base = split_target(id).0;
     // The generation the open pool belongs to (drop_pool closes the pools when it counts up)
-    let open = state.pools.read().await.contains_key(id);
-    let open = open.then(|| state.connecting.lock().unwrap().get(base).map(|c| c.generation.load(SeqCst))).flatten();
+    let was_open = state.pools.read().await.contains_key(id);
+    let open = was_open.then(|| state.connecting.lock().unwrap().get(base).map(|c| c.generation.load(SeqCst))).flatten();
     let again = async || {
         let cfg = state.source(id)?;
         f(ensure_pool(state, id).await?).await.map_err(|e| timeout_error(&cfg, e, true))
@@ -568,6 +568,7 @@ pub(super) async fn with_pool_after<T, Fut: std::future::Future<Output = AppResu
         None
     };
     let pool = ensure_pool(state, id).await?;
+    let full = pool.clone();
     let r = match c {
         Some((c, g)) => {
             // The tunnel is watched from the generation of the pool in hand: ensure_pool may have closed a dead tunnel and opened
@@ -590,6 +591,9 @@ pub(super) async fn with_pool_after<T, Fut: std::future::Future<Output = AppResu
     let cfg = state.source(id)?;
     match open.filter(|_| cfg.tunneled()) {
         Some(g) => f(open_pool(state, id, Some(g)).await?).await.map_err(|e| timeout_error(&cfg, e, true)),
+        // Waited for one of the connections of a pool that was open, not for the server (#270). A new pool's slots may be
+        // connects the server never answered
+        None if was_open && full.full() => Err(full_error(&cfg)),
         None => Err(timeout_error(&cfg, e, false)),
     }
 }
@@ -835,6 +839,17 @@ fn busy_error(cfg: &ConnectionConfig) -> AppError {
     let way = way(cfg).unwrap_or_else(|| "the tunnel".into());
     AppError::Msg(format!(
         "Can't get a connection to {}:{} within 10s, though {way} answers: all {} connections of this data source may be in use (open consoles and tables, exports, imports), or the database is slow to accept new ones, or its startup script (Options) fails or runs long. Close the tabs you don't need or check the startup script, then run it again.",
+        cfg.host,
+        cfg.port,
+        db::POOL_MAX
+    ))
+}
+
+/// A wait for a connection timed out because the pool holds all it may (Pool::full): no connect was tried. Through a tunnel that
+/// was open, drop_dead_tunnel checks it first and says busy_error
+fn full_error(cfg: &ConnectionConfig) -> AppError {
+    AppError::Msg(format!(
+        "Can't get a connection to {}:{} within 10s: all {} connections of this data source are in use (open consoles and tables, exports, imports, AI tools). Close the tabs you don't need or wait for what runs to finish, then run it again.",
         cfg.host,
         cfg.port,
         db::POOL_MAX
@@ -1459,6 +1474,39 @@ mod tests {
         st.tunnels.write().await.insert("src".into(), t);
         assert!(keep_pool(&st, &c, c.generation.load(SeqCst), "src::db_b", Some(port), lazy(port)).await.is_ok());
         drop_pool(&st, "src").await;
+    }
+
+    /// #270: a read that waited 10s while all POOL_MAX connections of a direct source's open pool were in use says so, not that
+    /// the server didn't answer. QURRY_TEST_PG=… QURRY_TEST_MY=… cargo test -p qurry-core a_full_pool_says_so -- --ignored
+    async fn a_full_pool_says_so(kind: crate::store::DbKind) {
+        let Some(server) = crate::testenv::server(kind) else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::open_state(Some(dir.path().to_path_buf())).unwrap();
+        let mut c = server.cfg.clone();
+        c.id = String::new();
+        let id = st.save_connection(c, server.password.clone(), None).await.unwrap().id;
+        let held: Box<dyn std::any::Any> = match ensure_pool(&st, &id).await.unwrap() {
+            Pool::Pg(p) => Box::new(futures::future::try_join_all((0..db::POOL_MAX).map(|_| p.acquire())).await.unwrap()),
+            Pool::My(p) => Box::new(futures::future::try_join_all((0..db::POOL_MAX).map(|_| p.acquire())).await.unwrap()),
+            _ => unreachable!(),
+        };
+        let e = st.run_read_only(id.clone(), "select 1".into(), 1).await.unwrap_err().to_string();
+        assert!(e.contains(&format!("all {} connections of this data source are in use", db::POOL_MAX)) && !e.contains("didn't answer"), "{e}");
+        drop(held);
+        assert!(st.run_read_only(id.clone(), "select 1".into(), 1).await.is_ok());
+        st.disconnect(id).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn a_full_pool_says_so_pg() {
+        a_full_pool_says_so(crate::store::DbKind::Postgres).await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn a_full_pool_says_so_mysql() {
+        a_full_pool_says_so(crate::store::DbKind::Mysql).await;
     }
 
     /// with_pool runs a read once more, on a new pool, when another caller closed its pool under it for a dead tunnel, and only

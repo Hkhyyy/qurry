@@ -123,15 +123,17 @@ fn binary_value(ty: &str, b: &[u8]) -> Option<Value> {
 }
 
 pub async fn run_on(conn: &mut sqlx::MySqlConnection, sql: &str, limit: usize) -> AppResult<QueryResult> {
-    run_on_with(conn, sql, limit, false, true).await
+    run_on_with(conn, sql, limit, false, true, usize::MAX).await
 }
 
 /// Read-only path: run via the prepared protocol (the server accepts only one statement → appending statements with `;` doesn't work as a bypass).
 /// Only statements that can't be prepared (some SHOW etc., error 1295) go over the text protocol — the guard check has already passed by then.
-/// Held to `limit` rows as run_bounded_on holds a read: with the result, whether rows are left unread on the connection
+/// Held to `limit` rows as run_bounded_on holds a read, and to db::PAGE_BYTES of values (#270): with the result, whether rows
+/// are left unread on the connection
 pub async fn run_read_only_on(conn: &mut sqlx::MySqlConnection, sql: &str, limit: usize) -> AppResult<(QueryResult, bool)> {
-    match run_bounded_on(conn, sql, limit, true).await {
-        Err(AppError::Db(sqlx::Error::Database(e))) if e.code().as_deref() == Some("HY000") && e.message().contains("prepared statement protocol") => run_bounded_on(conn, sql, limit, false).await,
+    let bytes = crate::db::PAGE_BYTES;
+    match run_bounded_on(conn, sql, limit, true, bytes).await {
+        Err(AppError::Db(sqlx::Error::Database(e))) if e.code().as_deref() == Some("HY000") && e.message().contains("prepared statement protocol") => run_bounded_on(conn, sql, limit, false, bytes).await,
         r => r,
     }
 }
@@ -140,19 +142,25 @@ pub async fn run_read_only_on(conn: &mut sqlx::MySqlConnection, sql: &str, limit
 /// limit was read to its end, 2,000,000 rows and 327 MB for 100). A plain read (`wrappable`) is held to limit + 1 rows on
 /// the server, by `limited`. Another read (a locking read, SHOW, a statement with RAND() or an optimizer hint) stops being read
 /// at the limit: with the result, whether rows are left unread on the connection, which the caller then closes (that ends the
-/// statement on the server) in place of reading them. A change is read to its end, as before
-pub(crate) async fn run_bounded_on(conn: &mut sqlx::MySqlConnection, sql: &str, limit: usize, prepared: bool) -> AppResult<(QueryResult, bool)> {
+/// statement on the server) in place of reading them. A change is read to its end, as before. A read stopped at `max_bytes`
+/// (run_on_with) leaves rows unread too
+pub(crate) async fn run_bounded_on(conn: &mut sqlx::MySqlConnection, sql: &str, limit: usize, prepared: bool, max_bytes: usize) -> AppResult<(QueryResult, bool)> {
+    let stopped = |r: &QueryResult| r.truncated && r.rows.len() < limit;
     if let Some(q) = limit.checked_add(1).and_then(|n| limited(sql, n)) {
-        match run_on_with(conn, &q, limit, prepared, true).await {
+        match run_on_with(conn, &q, limit, prepared, true, max_bytes).await {
             // Where the wrap can't go (a derived table's duplicate column names: 1060) or the statement doesn't parse (1064): as it
             // is, with its own error
             Err(e) if matches!(error_number(&e), Some(1060 | 1064)) => {}
-            r => return Ok((r?, false)),
+            r => {
+                let r = r?;
+                let unread = stopped(&r);
+                return Ok((r, unread));
+            }
         }
     }
     let read = crate::guard::is_read(sql, crate::store::DbKind::Mysql);
-    let r = run_on_with(conn, sql, limit, prepared, !read).await?;
-    let unread = read && r.truncated;
+    let r = run_on_with(conn, sql, limit, prepared, !read, max_bytes).await?;
+    let unread = (read && r.truncated) || stopped(&r);
     Ok((r, unread))
 }
 
@@ -171,14 +179,16 @@ fn limited(sql: &str, n: usize) -> Option<String> {
 }
 
 /// `drain`: a result past `limit` rows is read to its end, so the connection can run the next statement; without it the read
-/// stops there, and the connection, with rows left on it, is for the caller to close
-async fn run_on_with(conn: &mut sqlx::MySqlConnection, sql: &str, limit: usize, prepared: bool, drain: bool) -> AppResult<QueryResult> {
+/// stops there, and the connection, with rows left on it, is for the caller to close. The read also stops, drain or not, before
+/// the row that would take the values past `max_bytes` (db::answer_bytes): truncated with fewer than `limit` rows
+async fn run_on_with(conn: &mut sqlx::MySqlConnection, sql: &str, limit: usize, prepared: bool, drain: bool, max_bytes: usize) -> AppResult<QueryResult> {
     let start = Instant::now();
     let mut columns = Vec::new();
     let mut rows: Vec<Vec<Value>> = Vec::new();
     let mut affected = 0u64;
     let mut truncated = false;
     let mut has_rs = false;
+    let mut bytes = 0;
     {
         let mut stream = if prepared { conn.fetch_many(sqlx::query(sql)) } else { conn.fetch_many(sqlx::raw_sql(sql)) };
         while let Some(item) = stream.try_next().await? {
@@ -196,7 +206,13 @@ async fn run_on_with(conn: &mut sqlx::MySqlConnection, sql: &str, limit: usize, 
                         }
                         continue; // Must consume up to the next result/OK packet to reuse the connection
                     }
-                    rows.push((0..row.len()).map(|i| value(&row, i, prepared)).collect());
+                    let row: Vec<Value> = (0..row.len()).map(|i| value(&row, i, prepared)).collect();
+                    bytes += crate::db::answer_bytes(&row);
+                    if bytes > max_bytes && !rows.is_empty() {
+                        truncated = true;
+                        break;
+                    }
+                    rows.push(row);
                 }
             }
         }
@@ -1402,10 +1418,9 @@ pub async fn full_text_search(p: &MySqlPool, r: &FtsRequest, limits: &crate::met
     }
     // Dropped half-way (an MCP call cancelled, an error): closed, its statement killed on the server by the connection's id; its
     // transaction and time limit never go back to the pool
-    let mut conn = crate::backend::read_limit::ReadConn::new(p.acquire().await?, crate::db::Pool::My(p.clone()));
-    conn.id = sqlx::query_scalar::<_, u64>("select connection_id()").fetch_one(&mut *conn).await? as i64;
+    let (mut conn, session) = crate::backend::mysql::ReadSession::open(p).await?;
     let started = Instant::now();
-    // The session's time limit (MariaDB has no max_execution_time: the SET fails and nothing limits a table there, as before)
+    // The session's time limit (MySQL's max_execution_time, MariaDB's max_statement_time: ReadSession)
     let mut limit_ms = 0u128;
     // The open transaction: its tables so far, when it began
     let mut tx: Option<(usize, Instant)> = None;
@@ -1416,7 +1431,9 @@ pub async fn full_text_search(p: &MySqlPool, r: &FtsRequest, limits: &crate::met
             break;
         };
         if time != limit_ms {
-            let _ = conn.execute(format!("SET SESSION max_execution_time = {time}").as_str()).await;
+            if let Some(set) = session.limit(time) {
+                let _ = conn.execute(set.as_str()).await;
+            }
             limit_ms = time;
         }
         // READ ONLY and rolled back: a view or function with side effects (an INSERT in a stored function) is refused, not committed
@@ -1451,8 +1468,8 @@ pub async fn full_text_search(p: &MySqlPool, r: &FtsRequest, limits: &crate::met
         }
     }
     report.not_searched.extend(left.map(FtsTable::name));
-    // As an MCP read ends: the time limit back to the server's, and what a function in a searched view left on the session gone
-    crate::backend::mysql::end_read_only(conn).await;
+    // As an MCP read ends: the session's time limit back as it was, and what a function in a searched view left on the session gone
+    crate::backend::mysql::end_read_only(conn, &session).await;
     Ok(report)
 }
 

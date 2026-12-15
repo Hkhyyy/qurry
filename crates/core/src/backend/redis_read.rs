@@ -287,16 +287,32 @@ async fn slowlog(m: &RedisConn, args: &[Vec<u8>], limit: usize) -> AppResult<Que
 
 /// An MCP query's answer from a database that isn't measured before it is read (PostgreSQL, MySQL, a driver), held to the
 /// same bounds (#242: arrays come whole as text, 500 rows of int[10000] were 49 MB of JSON): text cells over VALUE_MAX cut and
-/// listed in `cut`, then at most READ_MAX_BYTES of values in all, or an error that says how to narrow the query
+/// listed in `cut`, then the rows whose values fit a console page (db::PAGE_BYTES), truncated when that leaves some out (#270:
+/// PostgreSQL and MySQL stop reading there already, run_read_only). A first row past it alone is an error that says how to
+/// narrow the query
 pub fn bound_answer(r: &mut QueryResult) -> AppResult<()> {
     cut_cells(r);
-    let bytes: usize = r.rows.iter().map(|row| crate::db::row_bytes(row)).sum();
-    if bytes as i64 > READ_MAX_BYTES {
+    let max = crate::db::PAGE_BYTES;
+    let mut bytes = 0;
+    let fit = r
+        .rows
+        .iter()
+        .take_while(|row| {
+            bytes += crate::db::row_bytes(row);
+            bytes <= max
+        })
+        .count();
+    if fit == 0 && !r.rows.is_empty() {
         return Err(AppError::Msg(format!(
-            "The result's values are about {} — at most {} per MCP query; ask for fewer rows (limit) or columns, or for part of the long values (e.g. left(col::text, 1000))",
+            "The first row's values are about {} — at most {} per MCP query; ask for fewer columns, or for part of the long values (e.g. left(col::text, 1000))",
             mb(bytes as i64),
-            mb(READ_MAX_BYTES)
+            mb(max as i64)
         )));
+    }
+    if fit < r.rows.len() {
+        r.rows.truncate(fit);
+        r.cut.retain(|c| c[0] < fit);
+        r.truncated = true;
     }
     Ok(())
 }
@@ -352,16 +368,20 @@ pub(crate) mod tests {
         assert!(key_arg(None, Some("not base64!")).is_err() && key_arg(Some("a"), Some("YQ==")).is_err() && key_arg(None, None).is_err());
     }
 
-    /// A PostgreSQL / MySQL answer: long values cut and listed, and refused past READ_MAX_BYTES of values with what to do
+    /// A PostgreSQL / MySQL answer: long values cut and listed, then the rows that fit db::PAGE_BYTES, truncated (#270); a first
+    /// row past it alone is refused with what to do
     #[test]
     fn answers_are_bounded() {
         let result = |rows| crate::db::query_result(vec![], rows, 0, false, std::time::Instant::now(), true);
         let mut r = result(vec![vec![json!(1), json!("x".repeat(VALUE_MAX + 9))]; 60]);
         bound_answer(&mut r).unwrap();
-        assert_eq!((r.cut.len(), r.rows[59][1].as_str().unwrap().len()), (60, VALUE_MAX));
-        let mut r = result(vec![vec![json!("x".repeat(VALUE_MAX))]; 65]);
+        assert_eq!((r.cut.len(), r.rows[59][1].as_str().unwrap().len(), r.truncated), (60, VALUE_MAX, false));
+        let mut r = result(vec![vec![json!("x".repeat(VALUE_MAX + 1))]; 65]);
+        bound_answer(&mut r).unwrap();
+        assert_eq!((r.rows.len(), r.cut.len(), r.truncated), (64, 64, true), "64 values of 64 KB are 4 MB");
+        let mut r = result(vec![vec![json!("x".repeat(VALUE_MAX)); 65]]);
         let e = bound_answer(&mut r).unwrap_err().to_string();
-        assert!(e.starts_with("The result's values are about 4.1 MB — at most 4.0 MB per MCP query; ask for fewer rows"), "{e}");
+        assert!(e.starts_with("The first row's values are about 4.1 MB — at most 4.0 MB per MCP query; ask for fewer columns"), "{e}");
     }
 
     #[test]

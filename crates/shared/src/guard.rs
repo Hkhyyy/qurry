@@ -1617,6 +1617,11 @@ mod tests {
         ] {
             assert_eq!(why(s), None, "{s}");
         }
+        // MariaDB lifts its max_statement_time for one statement with SET STATEMENT … FOR (#271): MCP runs no SET, in a comment
+        // only MariaDB runs neither
+        for s in ["SET STATEMENT max_statement_time = 0 FOR select 1", "set statement max_statement_time=600 for select count(*) from events", "/*M!100108 SET STATEMENT max_statement_time = 0 FOR */ select 1"] {
+            assert!(why(s).is_some(), "{s}");
+        }
         // A read-only Data Source's console takes the hint (its statements have no limit of Qurry's)
         assert_eq!(read_only_violation("select /*+ MAX_EXECUTION_TIME(90000) */ 1", Mysql, false), None);
         // PostgreSQL has no such hints: a comment

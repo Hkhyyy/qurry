@@ -780,7 +780,7 @@ impl Backend for PgPool {
 
     /// As run_query, in the read-only transaction: every query is held to the limit there (the guard let only reads in), without a
     /// savepoint (two round trips for every query): a wrap that doesn't parse ends the transaction, and the statement runs as it
-    /// is in a new one
+    /// is in a new one. Rows stop at db::PAGE_BYTES of values too (run_on_within)
     async fn run_read_only(&self, sql: &str, limit: usize) -> AppResult<QueryResult> {
         let (mut again, mut wrap) = (true, true);
         // One connection for every try: its statement cache is the one emptied, and read_limit stops the statement by its pid
@@ -792,8 +792,9 @@ impl Backend for PgPool {
                     if matches!(wrapped, pg_text::Wrap::Unparsed) {
                         return Ok(None);
                     }
-                    let r = crate::db::run_on(&mut conn, wrapped.sql(sql), limit).await?;
-                    let unread = r.truncated && !wrapped.wrapped();
+                    // An MCP answer's values stop at a console page's (#270)
+                    let r = crate::db::run_on_within(&mut conn, wrapped.sql(sql), limit, crate::db::PAGE_BYTES).await?;
+                    let unread = r.truncated && (!wrapped.wrapped() || r.rows.len() < limit);
                     Ok(Some((wrapped.result(r), unread)))
                 }
                 .await;
