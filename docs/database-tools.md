@@ -2,7 +2,7 @@
 
 English | [한국어](ko/database-tools.md)
 
-Admin reports, table structure, diagrams, schema and data comparison, migrations, backups, importing files, test data, copying related rows, charts, query history and explain plans.
+Admin reports, table structure, diagrams, schema and data comparison, migrations, backups, importing files, test data, copying related rows, full-text search, charts, query history and explain plans.
 
 ## Database admin (PostgreSQL, MySQL, MariaDB)
 
@@ -88,6 +88,10 @@ To debug with real data without copying the whole production database: right-cli
 4. Preview shows each table, how many rows and which columns are masked. Copy inserts them parents-first into the target data source (same kind) in one transaction; rows already there are skipped.
 
 The tables must already exist in the target ([Compare & migrate](#compare--migrate) makes the DDL). Up to 50,000 rows per copy.
+
+## Full-text Search (PostgreSQL, MySQL)
+
+GUI only (the TUI has none yet). Select a data source, database, schema or table and press `⌥⇧⌘F`: type the text, pick how it matches (Contains, Starts with, Ends with, Matches, LIKE pattern) and which columns (text, numeric, all), and Search. Every table and view in the scope is searched with one statement each, in a read-only transaction; the **Find** tool window (`⇧⌘F`) lists the matches by table, and a double-click opens the table filtered to them. A table's statement stops after 15 s. A table that stopped there, or whose statement failed (no privilege, a view that errors), is never shown as "no match": a line under the summary counts them (`2 tables not searched: 1 timed out, 1 failed`) and opens into each table with its reason. Search such a table with its filter, or a query with a condition an index can use. MCP's `full_text_search` says the same ([MCP](mcp.md)).
 
 ## Charts
 

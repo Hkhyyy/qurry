@@ -495,9 +495,16 @@ const handlers: Record<string, (a: any) => unknown> = {
     { schema: "public", name: "users_id_seq", kind: "sequence" },
     { schema: "public", name: "calc_fee", kind: "function" },
   ],
-  full_text_search: (a: any) => [
-    { schema: "public", table: "users", whereClause: `"user_name"::text ilike '%${a.req.text}%'`, result: { ...result, rows: result.rows.slice(0, 3), truncated: false } },
-  ],
+  // window.__mockFtsLeftOut: one table times out and one fails (#272)
+  full_text_search: (a: any) => ({
+    hits: [{ schema: "public", table: "users", whereClause: `"user_name"::text ilike '%${a.req.text}%'`, result: { ...result, rows: result.rows.slice(0, 3), truncated: false } }],
+    searched: 4,
+    ...((globalThis as any).__mockFtsLeftOut
+      ? { timedOut: ["public.payments"], failed: [["public.audit_log", "[42501] ERROR: permission denied for table audit_log"]] }
+      : { timedOut: [], failed: [] }),
+    skipped: [],
+    notSearched: [],
+  }),
   // window.__mockSchemaReads: the target of each schema list read (e2e); a CREATE SCHEMA run through run_ddl or a console adds one
   list_schemas: (a: any) => (
     ((globalThis as any).__mockSchemaReads ??= []).push(a.id),

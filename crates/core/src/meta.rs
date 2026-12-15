@@ -227,6 +227,7 @@ pub struct FtsLimits {
 /// A search's hits and what became of every other table in its scope: a table is in `hits`, was searched without a match,
 /// or is in one of the lists (as schema.table), never silently left out
 #[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FtsReport {
     pub hits: Vec<FtsHit>,
     /// Tables searched to their end or to their row limit, with or without a match
@@ -295,8 +296,9 @@ pub(crate) fn fts_time_left(limits: &FtsLimits, started: std::time::Instant) -> 
     }
 }
 
-/// The apps' search: every table in the scope, the hits alone
-pub async fn full_text_search(pool: &Pool, r: &FtsRequest) -> AppResult<Vec<FtsHit>> {
+/// Tests: every table in the scope, the hits alone
+#[cfg(test)]
+pub(crate) async fn full_text_search(pool: &Pool, r: &FtsRequest) -> AppResult<Vec<FtsHit>> {
     Ok(full_text_search_within(pool, r, &FtsLimits::default()).await?.hits)
 }
 
@@ -322,6 +324,16 @@ mod tests {
         assert_eq!(report.skipped, [("s.big".to_string(), Some(500)), ("s.view".to_string(), None)]);
         let (search, report) = fts_plan(&r, &FtsLimits::default(), tables());
         assert_eq!((search.len(), report.skipped.len()), (4, 0));
+    }
+
+    /// The report as the GUI reads it (#272): camelCase, a failed table as [name, reason], a skipped one as [name, rows or null]
+    #[test]
+    fn fts_report_serializes_for_the_gui() {
+        let r = FtsReport { searched: 3, timed_out: vec!["s.big".into()], failed: vec![("s.v".into(), "boom".into())], skipped: vec![("s.x".into(), None)], ..Default::default() };
+        assert_eq!(
+            serde_json::to_value(&r).unwrap(),
+            serde_json::json!({ "hits": [], "searched": 3, "timedOut": ["s.big"], "failed": [["s.v", "boom"]], "skipped": [["s.x", null]], "notSearched": [] })
+        );
     }
 
     #[tokio::test]

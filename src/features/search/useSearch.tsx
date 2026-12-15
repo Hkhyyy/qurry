@@ -4,6 +4,7 @@ import type { FtsRequest } from "../../lib/api";
 import { allThemes, getThemeSettings, setThemePick, SYSTEM } from "../../lib/theme";
 import { saveSnippet } from "../../components/HistoryDialog";
 import { FindPanel, FindRun, FtsScope, FullTextSearchDialog } from "../../components/FullTextSearch";
+import { notSearchedLine } from "./notSearched";
 import { isRelation, NodeInfo, revealInTree } from "../../components/SchemaTree";
 import { ActionItem, DbObject, SearchEverywhere, SeTab } from "../../components/SearchEverywhere";
 import { RecentFiles, Switcher, SwitchItem } from "../../components/Switcher";
@@ -108,13 +109,14 @@ export function useSearch({
     setFtsScope(null);
     const id = crypto.randomUUID();
     const title = `"${req.text}"`;
-    setFindRuns((rs) => [...rs.filter((r) => r.pinned), { id, title, scope, running: true, hits: [], text: req.text, matchCase: req.matchCase }]);
+    setFindRuns((rs) => [...rs.filter((r) => r.pinned), { id, title, scope, running: true, hits: [], timedOut: [], failed: [], text: req.text, matchCase: req.matchCase }]);
     setFindActive(id);
     setFindOpen(true);
     try {
-      const hits = await meta.fullTextSearch(targetId(scope.connId, scope.db), req);
-      setFindRuns((rs) => rs.map((r) => (r.id === id ? { ...r, running: false, hits } : r)));
-      setStatus(`Full-text search: ${hits.reduce((n, h) => n + h.result.rows.length, 0)} matches in ${hits.length} tables`);
+      const { hits, timedOut, failed } = await meta.fullTextSearch(targetId(scope.connId, scope.db), req);
+      setFindRuns((rs) => rs.map((r) => (r.id === id ? { ...r, running: false, hits, timedOut, failed } : r)));
+      const leftOut = notSearchedLine(timedOut.length, failed.length);
+      setStatus(`Full-text search: ${hits.reduce((n, h) => n + h.result.rows.length, 0)} matches in ${hits.length} tables${leftOut ? ` · ${leftOut}` : ""}`);
     } catch (e) {
       setFindRuns((rs) => rs.map((r) => (r.id === id ? { ...r, running: false, error: String(e) } : r)));
     }

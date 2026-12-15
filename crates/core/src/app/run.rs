@@ -644,9 +644,9 @@ impl AppState {
         Ok(crate::search_cache::load_all(&self.store.dir(), |c| ids.iter().any(|i| i == c)))
     }
 
-    pub async fn full_text_search(&self, id: String, req: crate::meta::FtsRequest) -> AppResult<Vec<crate::meta::FtsHit>> {
-        let req = &req;
-        with_pool(self, &id, |p| async move { crate::meta::full_text_search(&p, req).await }).await
+    /// The apps' search (#272): every table in the scope, no limits; the tables that timed out or failed are in the report
+    pub async fn full_text_search(&self, id: String, req: crate::meta::FtsRequest) -> AppResult<crate::meta::FtsReport> {
+        self.full_text_search_within(id, req, Default::default()).await
     }
 
     /// A search held to `limits` (MCP), with what became of each table in its scope

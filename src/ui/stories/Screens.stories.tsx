@@ -18,7 +18,7 @@ import type { StmtMark } from "../../lib/stmtMark";
 import { CopyRowsDialog, GenerateDataDialog } from "../../components/DataTools";
 import { DbaReport } from "../../components/DbaReport";
 import { ErdView } from "../../components/ErdView";
-import { FullTextSearchDialog } from "../../components/FullTextSearch";
+import { FindPanel, FullTextSearchDialog, type FindRun } from "../../components/FullTextSearch";
 import { HistoryDialog } from "../../components/HistoryDialog";
 import { KeymapDialog } from "../../components/KeymapDialog";
 import { MigrateView } from "../../components/MigrateView";
@@ -909,6 +909,33 @@ export const SearchScopePicker: S = {
 };
 export const SearchAllPlaces: S = { name: "Search Everywhere — All Places", render: () => <SearchDemo initialTab="database" initial="all" /> };
 export const FindInData: S = { name: "Full-text Search", render: () => <FullTextSearchDialog scope={{ connId: "dev", connName: "[DEV] shop_app", db: "shop_app", schemas: ["public"], tables: [] }} onClose={noop} onSearch={noop} /> };
+/** Find tool window (⇧⌘F) after a search in which one table timed out and one failed (#272): the line under the summary says
+ * so, and opens into the tables with their reasons; the matches of the other tables still show */
+const FIND_RUN: FindRun = {
+  id: "r1",
+  title: '"kim"',
+  scope: { connId: "dev", connName: "[DEV] shop_app", db: "shop_app", schemas: ["public"], tables: [] },
+  running: false,
+  text: "kim",
+  matchCase: false,
+  hits: [{ schema: "public", table: "users", whereClause: "", result: { columns: [{ name: "id", typeName: "int8" }, { name: "user_name", typeName: "text" }, { name: "email", typeName: "text" }], rows: [[1, "kim", "kim@example.com"], [7, "kimberly", "kimberly@example.com"]], rowsAffected: 0, truncated: false, elapsedMs: 4, hasResultSet: true } }],
+  timedOut: ["public.payments"],
+  failed: [["public.audit_log", "[42501] ERROR: permission denied for table audit_log"]],
+};
+export const FindNotSearched: S = {
+  name: "Full-text Search — tables not searched",
+  render: () => (
+    <div style={{ height: 320 }}>
+      <FindPanel runs={[FIND_RUN]} active="r1" onActive={noop} onClose={noop} onCloseRun={noop} onPin={noop} onOpen={noop} />
+    </div>
+  ),
+  play: async ({ canvasElement }) => {
+    const c = within(canvasElement);
+    await userEvent.click(c.getByRole("button", { name: /2 tables not searched/ }));
+    await expect(c.getByText("public.payments")).toBeTruthy();
+    await expect(c.getByText("public.audit_log")).toBeTruthy();
+  },
+};
 /** Switcher (⌃⇥): drag its title to move it, as a dialog */
 export const SwitcherStory: S = {
   name: "Switcher (⌃⇥)",
