@@ -212,6 +212,9 @@ async fn explorer(h: &mut Harness) {
     h.settle().await;
     let p = "prod";
     h.app.tree.children.insert(p.into(), vec![node("prod|shop", "shop", "default", NodeKind::Db, p)]);
+    // Its schemas as read on connect (#281): the database row's "n of m"
+    let schemas = [("public", false), ("audit", false), ("pg_catalog", true)];
+    h.app.schema_lists.insert("prod::shop".into(), schemas.map(|(n, s)| qurry_core::meta::SchemaInfo { name: n.into(), is_system: s }).to_vec());
     h.app.tree.children.insert("prod|shop".into(), vec![node("prod|shop|public", "public", "", NodeKind::Schema, p)]);
     h.app.tree.children.insert("prod|shop|public".into(), vec![node("prod|shop|public|g", "tables", "66", NodeKind::Group, p)]);
     let tables = [("cart", "장바구니 테이블 (주문 전 담기)"), ("cart_item", "장바구니 상품"), ("coupon", "쿠폰 정보"), ("category", ""), ("product", "상품 테이블"), ("review", "상품 후기 테이블"), ("payment", "결제 카드 정보")];
@@ -1017,7 +1020,7 @@ async fn all_scenes() -> Vec<Value> {
     let mut scenes = vec![atoms(), molecules(), organisms()];
     let mut h = Harness::new().await;
     explorer(&mut h).await;
-    scenes.push(app_scene(&mut h, "Explorer & table", "Explorer (Production color · row color to the left edge · wide-character descriptions), table tab, PROD badge in the status line", 120, 22));
+    scenes.push(app_scene(&mut h, "Explorer & table", "Explorer (Production color · row color to the left edge · a database's schemas shown of all · wide-character descriptions), table tab, PROD badge in the status line", 120, 22));
     // The same screen in each color mode (theme.rs maps the drawn frame; the mode comes from NO_COLOR · COLORTERM · TERM)
     use crate::theme::ColorMode;
     for (mode, name, desc) in [

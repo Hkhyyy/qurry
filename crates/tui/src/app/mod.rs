@@ -1020,6 +1020,12 @@ pub struct App {
     /// Autocomplete metadata (target → tables·columns)
     pub completion: HashMap<String, Arc<complete::Meta>>,
     completion_loading: HashSet<String>,
+    /// Each PostgreSQL database's schemas by target (#281): its explorer row's "n of m" and its expanded schemas. Read on connect
+    /// for every shown database (explorer.rs read_shown_schemas)
+    pub schema_lists: HashMap<String, Vec<qurry_core::meta::SchemaInfo>>,
+    schemas_reading: HashSet<String>,
+    /// Sources seen disconnected after their schemas were read: read again once connected
+    schemas_lost: HashSet<String>,
     /// Value · json key suggestions (per spot, kept briefly) · spot currently loading
     hints: HashMap<String, (std::time::Instant, Vec<qurry_core::hints::Hint>)>,
     hints_loading: HashSet<String>,
@@ -1176,6 +1182,9 @@ impl App {
             drag_pos: (0, 0),
             completion: HashMap::new(),
             completion_loading: HashSet::new(),
+            schema_lists: HashMap::new(),
+            schemas_reading: HashSet::new(),
+            schemas_lost: HashSet::new(),
             hints: HashMap::new(),
             hints_loading: HashSet::new(),
             run_since: HashMap::new(),

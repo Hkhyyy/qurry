@@ -62,7 +62,12 @@ impl App {
         let conn = e.conn.clone();
         let st = self.state.clone();
         let target = sql::target_id(&conn, Some(&db));
-        self.spawn(async move { st.list_schemas(target).await.map_err(err) }, move |a, r| {
+        let t = target.clone();
+        self.spawn(async move { st.list_schemas(t).await.map_err(err) }, move |a, r| {
+            // The explorer's count shows the same list (#281)
+            if let Ok(l) = &r {
+                a.schema_lists.insert(target, l.clone());
+            }
             if let Some(Popup::Scope(e)) = a.popup_under()
                 && e.conn == conn
             {

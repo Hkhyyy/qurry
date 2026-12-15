@@ -185,7 +185,8 @@ test("Enter with several tables opens a tab for each", async ({ page }) => {
 });
 
 test("Manage Shown Schemas: unchecking one schema under All schemas keeps the others; checking it again turns All back on", async ({ page }) => {
-  await page.locator(".ws-explorer.on .scope-badge", { hasText: / of 3$/ }).first().click();
+  // shop_app's count (every shown database has one, #281): the expanded default database
+  await treeItem(page, "shop_app 2 of 3").locator(".scope-badge").click();
   const popup = page.locator(".scope-popup");
   const box = (name: string | RegExp) => popup.getByRole("treeitem", { name, exact: true }).getByRole("checkbox");
   await expect(box("All schemas")).toBeChecked();

@@ -4,7 +4,7 @@ use crate::db::Pool;
 use crate::error::AppResult;
 use serde::{Deserialize, Serialize};
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct SchemaInfo {
     pub name: String,

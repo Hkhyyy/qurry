@@ -1473,7 +1473,8 @@ mod tests {
     }
 
     /// #268: a source's default database is one pool under both its ids (`id` and `id::<default>` were two pools, each with its
-    /// own logins), and filling the search cache on connect logs in to no database that wasn't opened
+    /// own logins), and filling the search cache on connect logs in to no database that wasn't opened. The apps' explorers do log in
+    /// to each shown PostgreSQL database on connect, through list_schemas as below (#281; crates/tui tests/schema_counts.rs)
     async fn only_what_was_asked_for_is_logged_in_to(kind: crate::store::DbKind) {
         let Some(crate::testenv::Server { cfg, password }) = crate::testenv::server(kind) else { return };
         let dir = tempfile::tempdir().unwrap();

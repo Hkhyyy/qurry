@@ -409,7 +409,22 @@ const SCOPES: { name: string; setup?: (page: Page) => Promise<void>; steps: Step
       }],
       // A new row goes to the end and is selected; rows loaded while scrolling to it go before it and the selection follows it, so
       // Revert Selected takes it back. A clone isn't selected (the source row stays so): Submit sends it
-      ["grid.addRow", pending(1)],
+      ["grid.addRow", async (page, key) => {
+        await firstRow(page);
+        await page.keyboard.press(key);
+        // The pending count shows before the rows loaded while scrolling to the new row are in and the selection has followed
+        // it: Revert Selected only once the new row holds the selection, or it reverts the row the selection left (#280)
+        await expect(gridInfo(page)).toHaveText("620 rows · 1 pending");
+        const scroll = work(page).locator(".grid-scroll");
+        await expect
+          .poll(async () => {
+            await scroll.evaluate((el) => (el.scrollTop = el.scrollHeight));
+            return work(page).locator(".grid-row.added .cell.sel").count();
+          })
+          .toBe(1);
+        await page.keyboard.press("Meta+Alt+KeyZ");
+        await expect(gridInfo(page)).not.toContainText("pending");
+      }],
       ["grid.cloneRow", pending(1, false)],
       ["grid.submit", async (page, key) => {
         await firstRow(page);

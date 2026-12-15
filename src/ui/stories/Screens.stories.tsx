@@ -29,6 +29,7 @@ import { RedisBrowser } from "../../components/RedisBrowser";
 import { ResultChart } from "../../components/ResultChart";
 import { ResultGrid } from "../../components/ResultGrid";
 import { SqlBlock } from "../../components/SqlBlock";
+import { SchemaTree } from "../../components/SchemaTree";
 import { SearchEverywhere, type SeTab } from "../../components/SearchEverywhere";
 import { TableEditor } from "../../components/TableEditor";
 import { TableStructureView } from "../../components/TableStructure";
@@ -84,6 +85,22 @@ const Frame = ({ children, h = 560 }: { children: React.ReactNode; h?: number })
 
 /** Whole app (explorer · tabs · console). Right-click the explorer, ⇧⌘A for Find Action, ⌘↩ in the console to run */
 export const FullApp: S = { name: "App (whole window)", render: () => <div style={{ height: "100vh" }}><App /></div> };
+
+/** Database Explorer (#281): every shown PostgreSQL database has its "n of m" schema count without being expanded, read once on
+ *  connect (again on Refresh, a reconnect or a schema change through Qurry). shop_app_test is hidden by the scope: neither listed nor
+ *  read. postgres shows only public, so 1 of 3; a click on a count opens Manage Shown Schemas on that database */
+export const ExplorerSchemaCounts: S = {
+  name: "Database Explorer — schema counts",
+  render: () => (
+    <div className="ws-explorer on" style={{ width: 320, height: 240 }}>
+      <div className="tree" tabIndex={0} data-tree="1">
+        <div className="tree-content">
+          <SchemaTree conn={{ ...DEV, scope: { databases: ["postgres", "shop_app"], schemas: { postgres: ["public"] } } }} filter="" showSystem={false} onActivate={noop} onMenu={noop} onScopeChange={noop} />
+        </div>
+      </div>
+    </div>
+  ),
+};
 
 /** Database Explorer, several nodes: ⌘-click two tables, then right-click one. Go to DDL, Edit Data, Copy Name / Reference, Drop… and
  *  Refresh run for both; the commands for one node are greyed out (their tooltip: click a node without ⌘ or ⇧). ⇧-click selects a range */

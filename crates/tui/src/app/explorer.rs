@@ -13,6 +13,9 @@ impl App {
             Ok(cs) => {
                 // Data Source just connected: reload table tabs left empty by the failed connection
                 let back: Vec<String> = cs.iter().filter(|c| c.connected && a.conn(&c.config.id).is_some_and(|o| !o.connected)).map(|c| c.config.id.clone()).collect();
+                // Seen disconnected (lost, deactivated): its schemas may change before it connects again (#281)
+                let lost: Vec<String> = cs.iter().filter(|c| !c.connected && a.conn(&c.config.id).is_some_and(|o| o.connected)).map(|c| c.config.id.clone()).collect();
+                a.schemas_lost.extend(lost);
                 a.conns = cs;
                 let first = !a.restored;
                 if first {
@@ -30,6 +33,9 @@ impl App {
                 }
                 for c in back {
                     a.retry_failed_tables(&c);
+                    if a.schemas_lost.contains(&c) {
+                        a.read_shown_schemas(&c);
+                    }
                 }
                 if let Some((id, incident)) = a.startup.take() {
                     a.open_start(&id, incident);
@@ -226,6 +232,7 @@ impl App {
                             a.tree.expanded.insert(n.key.clone());
                             a.load_children(n);
                         }
+                        a.read_shown_schemas(&cfg.id);
                     },
                 );
             }
@@ -234,11 +241,16 @@ impl App {
                 let target = sql::target_id(&conn, Some(&db));
                 let flat = kind.flat();
                 let t2 = target.clone();
+                // The list read already (on connect, #281) until a refresh drops it
+                let read = (!flat).then(|| self.schema_lists.get(&target).cloned()).flatten();
                 self.spawn_wait(
-                    &t2,
+                    &t2.clone(),
                     WaitFor::Tree(key.clone()),
                     async move {
-                        let schemas = st.list_schemas(target.clone()).await.map_err(app_err)?;
+                        let schemas = match read {
+                            Some(l) => l,
+                            None => st.list_schemas(target.clone()).await.map_err(app_err)?,
+                        };
                         if flat {
                             let s = schemas.first().map(|s| s.name.clone()).unwrap_or_else(|| db.clone());
                             let objs = st.list_objects(target, s.clone()).await.map_err(app_err)?;
@@ -249,6 +261,7 @@ impl App {
                     },
                     move |a, r, seen| match r {
                         Err(e) => {
+                            a.schema_lists.remove(&t2);
                             done(a, key, Err(e.clone()));
                             if let Some(rc) = seen {
                                 a.reconnect_failed(&rc, &e, None);
@@ -259,6 +272,7 @@ impl App {
                             done(a, key, Ok(groups));
                         }
                         Ok((schemas, None)) => {
+                            a.schema_lists.insert(t2, schemas.clone());
                             let scope = a.conn(&n.conn).map(|c| c.config.scope.clone()).unwrap_or_default();
                             let db = n.db.clone().unwrap_or_default();
                             let user: Vec<_> = schemas.iter().filter(|s| scope.schema_visible(&db, &s.name, s.is_system, false)).collect();
@@ -328,6 +342,43 @@ impl App {
                 self.tree.loading.remove(&key);
             }
         }
+    }
+
+    // ───────── Schema counts (#281) ─────────
+
+    /// Read a PostgreSQL database's schemas in the background for its row's count, one read per database at a time. A failed
+    /// read shows no count (expanding the database shows the error)
+    pub(crate) fn read_schemas(&mut self, conn: &str, db: &str) {
+        let target = sql::target_id(conn, Some(db));
+        if self.kind_of(conn) != DbKind::Postgres || !self.schemas_reading.insert(target.clone()) {
+            return;
+        }
+        let (st, t) = (self.state.clone(), target.clone());
+        self.spawn(async move { st.list_schemas(t).await.map_err(err) }, move |a, r| {
+            a.schemas_reading.remove(&target);
+            match r {
+                Ok(l) => a.schema_lists.insert(target, l),
+                Err(_) => a.schema_lists.remove(&target),
+            };
+        });
+    }
+
+    /// Every database the source shows (never a hidden one): its schemas, except one whose expansion reads them now
+    pub(crate) fn read_shown_schemas(&mut self, conn: &str) {
+        self.schemas_lost.remove(conn);
+        let dbs: Vec<Node> = self.tree.children.get(conn).into_iter().flatten().filter(|n| n.kind == NodeKind::Db && !self.tree.loading.contains(&n.key)).cloned().collect();
+        for n in dbs {
+            self.read_schemas(conn, n.db.as_deref().unwrap_or_default());
+        }
+    }
+
+    /// A PostgreSQL database row's "n of m": its schemas the scope shows, of all
+    pub(crate) fn schema_count(&self, n: &Node) -> Option<String> {
+        let (NodeKind::Db, Some(db)) = (&n.kind, &n.db) else { return None };
+        let c = self.conn(&n.conn).filter(|c| c.config.kind == DbKind::Postgres)?;
+        let list = self.schema_lists.get(&sql::target_id(&n.conn, Some(db)))?;
+        let shown = list.iter().filter(|s| c.config.scope.schema_visible(db, &s.name, s.is_system, false)).count();
+        Some(format!("{shown} of {}", list.len()))
     }
 
     /// Schema objects → folders (tables/views/…/keys) + nodes under them. The first folder is expanded
