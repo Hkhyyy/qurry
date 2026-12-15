@@ -21,10 +21,20 @@ impl Server {
         }
         let mut r = st.run_read_only(t, sql, limit).await.map_err(e)?;
         // Redis reads are measured before they run (redis_read::check_budget); the others after: long values cut, the answer bounded
-        if kind != DbKind::Redis {
-            qurry_core::redis_read::bound_answer(&mut r).map_err(e)?;
+        if kind == DbKind::Redis {
+            return Ok(result_json(&r));
         }
-        Ok(result_json(&r))
+        qurry_core::redis_read::bound_answer(&mut r).map_err(e)?;
+        let mut v = result_json(&r);
+        // Stopped before the limit: at a console page's values (#270)
+        if r.truncated && r.rows.len() < limit {
+            v["note"] = json!(format!(
+                "Stopped after {0} rows: an answer holds at most {1} MB of values. For the rest, ask for fewer or shorter columns (e.g. left(col::text, 1000)), or the next rows (OFFSET {0}, or a WHERE past the last key)",
+                r.rows.len(),
+                qurry_core::db::PAGE_BYTES >> 20
+            ));
+        }
+        Ok(v)
     }
 
     /// Redis's admin reports (SLOWLOG GET, CLIENT LIST: other clients' commands, addresses and names) on a Production source: only

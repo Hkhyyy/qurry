@@ -311,7 +311,7 @@ impl Backend for MySqlPool {
     /// closed, in place of reading the rest (mysql::run_bounded_on, #260)
     async fn run_query(&self, sql: &str, limit: usize) -> AppResult<QueryResult> {
         let mut conn = self.acquire().await?;
-        let (r, unread) = crate::mysql::run_bounded_on(&mut conn, sql, limit, false).await?;
+        let (r, unread) = crate::mysql::run_bounded_on(&mut conn, sql, limit, false, usize::MAX).await?;
         if unread {
             conn.close_on_drop();
         }
