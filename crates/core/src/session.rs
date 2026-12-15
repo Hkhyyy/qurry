@@ -64,7 +64,7 @@ pub struct PgSession {
     /// back to the pool
     restore_path: Option<String>,
     /// The cursor was declared as the statement is, with nothing known of its columns (whole values: no describe): its first rows
-    /// say whether one needs the server's text (fetch_chunk)
+    /// say whether one needs the server's text, or the server's refusal to send them in binary does (fetch_chunk)
     probing: bool,
     /// The statement the cursor is of has such a column: declared through the wrap, whatever the cut (rewrap). With its text,
     /// so the next run of it is declared so at once
@@ -656,10 +656,12 @@ impl PgSession {
     /// whatever the first rows' functions did) and the statement declared again through the wrap, to be read from where the
     /// cursor began (its start, or after the rows read before a reopen).
     /// The price of no describe before every whole-value read: this statement's first rows are read twice, this once. Only a
-    /// plain read (fetch_chunk)
+    /// plain read (fetch_chunk). A FETCH that failed (fetch_rows) was rolled back already
     async fn rewrap(&mut self) -> AppResult<()> {
         let query = if self.fetched == 0 { strip_trailing_semicolon(&self.cursor_sql).to_string() } else { self.after_fetched() };
-        self.rollback().await;
+        if self.cursor_open {
+            self.rollback().await;
+        }
         self.text_wrap = Some(self.cursor_sql.clone());
         self.columns.clear();
         if let Err(e) = self.declare(&query).await {
@@ -869,17 +871,23 @@ impl PgSession {
     /// The next `n` rows of the open cursor, decoded (the columns read from the first ones, or described when there are none),
     /// and what db::pg_values says of them
     async fn fetch_chunk(&mut self, n: usize) -> AppResult<(Vec<Vec<Value>>, Option<String>)> {
-        let mut rows = self.fetch_rows(n).await?;
-        // The first rows of a statement declared as it is: a column with no decoder here has the statement declared again. Only a
-        // plain read: what another did outside the transaction (nextval, dblink_exec, a session lock) would happen twice, so its
-        // values are asked of the server as a RETURNING's are (pg_values)
-        if std::mem::take(&mut self.probing)
-            && plain_read(&self.cursor_sql, crate::store::DbKind::Postgres)
-            && rows.first().is_some_and(|r| cut_projection("", &pg_columns(r), 0).is_some())
-        {
+        // The first rows of a statement declared as it is: a column with no decoder here, or one the server can't send in the
+        // binary format at all (aclitem, #259: no rows then), has the statement declared again. Only a plain read: what another
+        // did outside the transaction (nextval, dblink_exec, a session lock) would happen twice, so its values are asked of the
+        // server as a RETURNING's are (pg_values)
+        let probing = std::mem::take(&mut self.probing) && plain_read(&self.cursor_sql, crate::store::DbKind::Postgres);
+        let first = self.fetch_rows(n).await;
+        let wrap = probing
+            && match &first {
+                Ok(rows) => rows.first().is_some_and(|r| cut_projection("", &pg_columns(r), 0).is_some()),
+                Err(e) => crate::backend::pg_text::no_binary_send(e),
+            };
+        let rows = if wrap {
             self.rewrap().await?;
-            rows = self.fetch_rows(n).await?;
-        }
+            self.fetch_rows(n).await?
+        } else {
+            first?
+        };
         if self.columns.is_empty() {
             (self.columns, self.origins) = match rows.first() {
                 Some(r) => (pg_columns(r), pg_origins(r.columns())),
