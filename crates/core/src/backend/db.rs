@@ -288,6 +288,15 @@ mod version_tests {
 }
 
 impl Pool {
+    /// A PostgreSQL / MySQL pool holds POOL_MAX connections: a caller waits for one of them, no new one is opened
+    pub fn full(&self) -> bool {
+        match self {
+            Pool::Pg(p) => p.size() >= POOL_MAX,
+            Pool::My(p) => p.size() >= POOL_MAX,
+            _ => false,
+        }
+    }
+
     pub async fn server_version(&self) -> AppResult<String> {
         dispatch!(self, b => b.server_version().await)
     }
