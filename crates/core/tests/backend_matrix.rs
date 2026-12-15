@@ -449,11 +449,11 @@ async fn pg_full_text_search_is_read_only() {
     ] {
         q(&st, s).await;
     }
-    let hits = st.full_text_search(ID.into(), fts(vec![("qm_fts_ro", "v")])).await.unwrap();
+    let hits = st.full_text_search(ID.into(), fts(vec![("qm_fts_ro", "v")])).await.unwrap().hits;
     assert!(hits.is_empty(), "{hits:?}");
     assert_eq!(q(&st, "select is_called from qm_fts_ro.hits").await.rows[0][0], json!(false), "nextval ran");
     // A plain table is still found
-    assert_eq!(st.full_text_search(ID.into(), fts(vec![("qm_fts_ro", "t")])).await.unwrap().len(), 1);
+    assert_eq!(st.full_text_search(ID.into(), fts(vec![("qm_fts_ro", "t")])).await.unwrap().hits.len(), 1);
     q(&st, "drop schema qm_fts_ro cascade").await;
 }
 
@@ -477,7 +477,7 @@ async fn pg_full_text_search_text_is_not_sql_with_standard_conforming_strings_of
         r.text = "\\' or inet_server_port() > 0 --".into();
         r.mode = mode.into();
         r.match_case = true;
-        let hits = st.full_text_search(ID.into(), r).await.unwrap();
+        let hits = st.full_text_search(ID.into(), r).await.unwrap().hits;
         assert!(hits.is_empty(), "{mode}: {hits:?}");
     }
     // A backslash in the text is still searched for as itself
@@ -485,7 +485,7 @@ async fn pg_full_text_search_text_is_not_sql_with_standard_conforming_strings_of
     let mut r = fts(vec![("public", "t")]);
     r.text = "a\\b".into();
     r.mode = "matches".into();
-    let hits = st.full_text_search(ID.into(), r).await.unwrap();
+    let hits = st.full_text_search(ID.into(), r).await.unwrap().hits;
     assert_eq!(hits.len(), 1, "{hits:?}");
     assert_eq!(hits[0].result.rows.len(), 1);
     drop(st);
@@ -737,11 +737,11 @@ async fn mysql_full_text_search_is_read_only() {
     ] {
         q(&st, s).await;
     }
-    let hits = st.full_text_search(ID.into(), fts(vec![("qm_fts_ro", "v")])).await.unwrap();
+    let hits = st.full_text_search(ID.into(), fts(vec![("qm_fts_ro", "v")])).await.unwrap().hits;
     assert!(hits.is_empty(), "{hits:?}");
     assert_eq!(q(&st, "select count(*) from qm_fts_ro.audit").await.rows[0][0], json!(0), "the function's INSERT was committed");
     // A plain table is still found
-    assert_eq!(st.full_text_search(ID.into(), fts(vec![("qm_fts_ro", "t")])).await.unwrap().len(), 1);
+    assert_eq!(st.full_text_search(ID.into(), fts(vec![("qm_fts_ro", "t")])).await.unwrap().hits.len(), 1);
     q(&st, "drop database qm_fts_ro").await;
 }
 
@@ -1545,7 +1545,7 @@ async fn pg_full_text_search_is_one_statement_per_table() {
         q(&st, &s).await;
     }
     q(&st, "select pg_stat_statements_reset()").await;
-    let hits = st.full_text_search(ID.into(), fts_schema("qm_fts_n")).await.unwrap();
+    let hits = st.full_text_search(ID.into(), fts_schema("qm_fts_n")).await.unwrap().hits;
     assert_eq!(hits.iter().map(|h| h.table.as_str()).collect::<Vec<_>>(), ["t7"]);
     // The statements that read this test's tables: other tests run on the same server at the same time, so the server's whole
     // count would hold theirs too (and the transaction control around them can't be told apart)
@@ -1569,7 +1569,7 @@ async fn mysql_full_text_search_is_one_statement_per_table() {
         v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).unwrap()
     };
     let before = questions().await;
-    let hits = st.full_text_search(ID.into(), fts_schema("qm_fts_n")).await.unwrap();
+    let hits = st.full_text_search(ID.into(), fts_schema("qm_fts_n")).await.unwrap().hits;
     let sent = questions().await - before;
     assert_eq!(hits.iter().map(|h| h.table.as_str()).collect::<Vec<_>>(), ["t7"]);
     assert!((31..=50).contains(&sent), "{sent} statements for 31 tables");

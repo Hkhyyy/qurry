@@ -607,6 +607,17 @@ pre.grid-overlay { text-align: left; background: var(--bg); }
 .find-tab .x { margin-left: 6px; opacity: .6; }
 .find-body { flex: 1; overflow: auto; padding: 4px 8px; font-size: 12px; }
 .find-summary { color: var(--muted); padding: 2px 0 6px; }
+.find-left-out { margin: -2px 0 6px; }
+.find-left-out-head { display: flex; align-items: center; gap: 2px; min-width: 0; }
+.find-left-out-toggle { min-width: 0; padding: 1px 2px; border: none; border-radius: var(--ui-radius-sm); background: none; font: inherit; text-align: left; cursor: pointer;
+  /* The warning color, toward the text color so it reads at 4.5:1 in the light themes too (as .ui-err) */
+  color: color-mix(in srgb, var(--ui-warn) 65%, var(--ui-text)); }
+.find-left-out-toggle:hover { background: var(--hover-tint); }
+.find-left-out-toggle:focus-visible { outline: 2px solid var(--ui-focus); outline-offset: -1px; }
+.find-left-out-list { list-style: none; margin: 2px 0 0 16px; padding: 0; }
+.find-left-out-list li { display: flex; align-items: center; gap: 10px; min-width: 0; padding: 1px 0; }
+.find-left-out-list li > :last-child { min-width: 0; }
+.find-left-out-table { flex: none; font-family: 'JetBrains Mono', Menlo, monospace; }
 .find-table { cursor: pointer; padding: 3px 0; font-weight: 600; }
 .find-table .muted { color: var(--muted); font-weight: 400; margin-left: 6px; }
 .find-rows { overflow-x: auto; margin: 0 0 8px 16px; }

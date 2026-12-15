@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { FtsHit, FtsRequest } from "../lib/api";
-import { Button, Checkbox, EmptyState, FormGrid, IconButton, Modal, Select, Spacer, Table, Td, Text, TextInput, Th } from "../ui";
+import { notSearchedLine } from "../features/search/notSearched";
+import { Button, Checkbox, EmptyState, FormGrid, IconButton, InfoTip, Modal, Select, Spacer, Table, Td, Text, TextInput, Th } from "../ui";
 import { ErrorText } from "./ErrorText";
 
 export interface FtsScope {
@@ -94,6 +95,9 @@ export interface FindRun {
   running: boolean;
   error?: string;
   hits: FtsHit[];
+  /** Tables whose statement hit its time limit / failed (with the server's reason): they may hold matches (#272) */
+  timedOut: string[];
+  failed: [string, string][];
   pinned?: boolean;
   /** Search term (matching cells are highlighted) */
   text: string;
@@ -112,6 +116,8 @@ export function FindPanel({ runs, active, onActive, onClose, onCloseRun, onPin, 
 }) {
   const run = runs.find((r) => r.id === active) ?? runs[runs.length - 1];
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const [showLeftOut, setShowLeftOut] = useState(false);
+  const leftOut = run && notSearchedLine(run.timedOut.length, run.failed.length);
   return (
     <div className="find-panel" data-toolwindow="find" tabIndex={-1}>
       <div className="find-head">
@@ -144,6 +150,32 @@ export function FindPanel({ runs, active, onActive, onClose, onCloseRun, onPin, 
             <div className="find-summary">
               {run.hits.reduce((n, h) => n + h.result.rows.length, 0)} matches in {run.hits.length} tables
             </div>
+            {leftOut && (
+              <div className="find-left-out">
+                <div className="find-left-out-head">
+                  <button type="button" className="find-left-out-toggle" aria-expanded={showLeftOut} onClick={() => setShowLeftOut((v) => !v)}>
+                    <span className="chev">{showLeftOut ? "▾" : "▸"}</span> {leftOut}
+                  </button>
+                  <InfoTip about="tables not searched" info={["Each table's search has a time limit. A table that reached it, or whose search failed, may still hold matches: open it and filter it, or query it with a condition an index can use."]} />
+                </div>
+                {showLeftOut && (
+                  <ul className="find-left-out-list">
+                    {run.timedOut.map((t) => (
+                      <li key={t}>
+                        <span className="find-left-out-table">{t}</span>
+                        <Text tone="muted">Timed out</Text>
+                      </li>
+                    ))}
+                    {run.failed.map(([t, why]) => (
+                      <li key={t}>
+                        <span className="find-left-out-table">{t}</span>
+                        <ErrorText error={why} look="line" />
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
             {run.hits.map((h) => {
               const key = `${h.schema}.${h.table}`;
               const open = !collapsed.has(key);

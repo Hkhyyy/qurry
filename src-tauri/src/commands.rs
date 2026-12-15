@@ -216,7 +216,7 @@ pub async fn object_index(state: State<'_, AppState>, id: String) -> AppResult<V
 }
 
 #[tauri::command]
-pub async fn full_text_search(state: State<'_, AppState>, id: String, req: crate::meta::FtsRequest) -> AppResult<Vec<crate::meta::FtsHit>> {
+pub async fn full_text_search(state: State<'_, AppState>, id: String, req: crate::meta::FtsRequest) -> AppResult<crate::meta::FtsReport> {
     state.full_text_search(id, req).await
 }
 
