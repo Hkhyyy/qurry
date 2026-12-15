@@ -261,7 +261,7 @@ fn tunes_only(sql: &str) -> bool {
         "seq_page_cost", "cpu_tuple_cost", "effective_cache_size", "effective_io_concurrency", "max_parallel_workers_per_gather",
         "parallel_setup_cost", "parallel_tuple_cost", "client_min_messages", "plan_cache_mode", "geqo",
         // MySQL
-        "max_execution_time", "lock_wait_timeout", "innodb_lock_wait_timeout", "net_read_timeout", "net_write_timeout",
+        "max_execution_time", "max_statement_time", "lock_wait_timeout", "innodb_lock_wait_timeout", "net_read_timeout", "net_write_timeout",
         "sort_buffer_size", "join_buffer_size", "tmp_table_size", "max_heap_table_size", "optimizer_switch",
     ];
     let s = strip_comments_lead(sql);
@@ -1478,7 +1478,7 @@ mod tests {
     #[test]
     fn tuning_settings_leave_nothing_behind() {
         use crate::store::DbKind::{Mysql, Postgres};
-        for (q, k) in [("SET LOCAL statement_timeout = '120s'", Postgres), ("set statement_timeout to 0", Postgres), ("set work_mem = '64MB'", Postgres), ("set enable_nestloop = off", Postgres), ("set session max_execution_time = 1000", Mysql), ("SET @@session.max_execution_time = 1000", Mysql)] {
+        for (q, k) in [("SET LOCAL statement_timeout = '120s'", Postgres), ("set statement_timeout to 0", Postgres), ("set work_mem = '64MB'", Postgres), ("set enable_nestloop = off", Postgres), ("set session max_execution_time = 1000", Mysql), ("SET @@session.max_execution_time = 1000", Mysql), ("set session max_statement_time = 30", Mysql)] {
             assert_eq!(session_state(q, k), None, "{q}");
         }
         for (q, k) in [("set timezone = 'UTC'", Postgres), ("set role app", Postgres), ("SET LOCAL role app", Postgres), ("set datestyle = 'ISO, DMY'", Postgres), ("set @v = 1", Mysql), ("set session sql_mode = ''", Mysql), ("set max_execution_time = 1, sql_mode = ''", Mysql)] {
