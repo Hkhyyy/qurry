@@ -160,7 +160,7 @@ mod tests {
                 within_for(limit, crate::db::run_on(&mut conn, sql, 1)).await
             }
             Pool::My(p) => {
-                let mut conn = super::super::mysql::begin_read_only(p).await.unwrap();
+                let (mut conn, _) = super::super::mysql::begin_read_only(p).await.unwrap();
                 within_for(limit, async { Ok(crate::mysql::run_read_only_on(&mut conn, sql, 1).await?.0) }).await
             }
             _ => unreachable!(),
@@ -169,16 +169,31 @@ mod tests {
 
     /// A read that runs past Qurry's own limit, and one whose caller went away, are cancelled on the server within about 2 s
     /// (they used to run on to the server's limit, or past it with a MySQL hint); a read that ends leaves no session-level lock
-    /// on the connection it gives back.
-    /// QURRY_TEST_PG=host:port:user:db · QURRY_TEST_MY=host:port:user:password:db cargo test -p qurry-core read_limit -- --ignored
-    async fn limits_on(s: crate::testenv::Server) {
+    /// on the connection it gives back, and on MySQL and MariaDB the session's own time limit as it was (#271).
+    /// QURRY_TEST_PG=host:port:user:db · QURRY_TEST_MY=host:port:user:password:db · QURRY_TEST_MARIADB (as QURRY_TEST_MY)
+    /// cargo test -p qurry-core read_limit -- --ignored
+    async fn limits_on(mut s: crate::testenv::Server) {
         let kind = s.cfg.kind;
-        // MySQL: the server's own limit, which a read must put back rather than none (0)
+        // MySQL: the session's own limit (here the data source's startup script sets it), which a read must put back rather than
+        // the server's. MySQL counts it in ms, MariaDB in seconds (and has no max_execution_time: every read failed, #271)
+        let mut limit = None;
         if kind == DbKind::Mysql {
             let admin = connect(&s.cfg, s.password.as_deref()).await.expect("connect");
-            admin.run_query("set global max_execution_time = 600000", 1).await.unwrap();
+            let (var, was) = match admin.server_version().await.unwrap().starts_with("MariaDB") {
+                true => ("max_statement_time", 123.0),
+                false => ("max_execution_time", 123000.0),
+            };
+            s.cfg.options.startup_script = format!("SET SESSION {var} = {was}");
+            limit = Some((var, was));
+            admin.close().await;
         }
         let pool = connect(&s.cfg, s.password.as_deref()).await.expect("connect");
+        if let Some((var, was)) = limit {
+            // In the read: the read's own 60 s
+            let r = dispatch!(pool, b => b.run_read_only(&format!("select cast(@@session.{var} as char)"), 1).await).unwrap();
+            let during: f64 = crate::db::cell_text(&r.rows[0][0]).parse().unwrap();
+            assert_eq!(during, if was > 1000.0 { 60000.0 } else { 60.0 }, "{var} in the read");
+        }
         let [sleep, sleeping, lock, locks] = statements(kind);
         // Past the limit
         let t = Instant::now();
@@ -204,12 +219,12 @@ mod tests {
             p.execute("create function qurry_read_limit_cs() returns int deterministic no sql begin set character_set_client = 'latin1'; set sql_mode = 'ANSI_QUOTES'; return 1; end").await.unwrap();
             dispatch!(pool, b => b.run_read_only("select qurry_read_limit_cs()", 1).await).unwrap();
             let var = async |name: &str| sqlx::query_as::<_, (String, String)>(&format!("show session variables like '{name}'")).fetch_one(p).await.unwrap().1;
-            assert_eq!(var("max_execution_time").await, "600000", "the read's limit stays on the pooled connection");
+            let (name, was) = limit.unwrap();
+            assert_eq!(var(name).await.parse::<f64>().unwrap(), was, "the session's {name} is back on the pooled connection");
             assert_eq!(var("character_set_client").await, "utf8mb4");
             assert!(!var("sql_mode").await.contains("ANSI_QUOTES"));
             p.execute("select 1").await.unwrap();
             p.execute("drop function qurry_read_limit_cs").await.unwrap();
-            p.execute("set global max_execution_time = 0").await.unwrap();
         }
     }
 
@@ -224,6 +239,13 @@ mod tests {
     #[ignore]
     async fn read_limit_mysql() {
         let Some(s) = crate::testenv::my() else { return };
+        limits_on(s).await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn read_limit_mariadb() {
+        let Some(s) = crate::testenv::mariadb() else { return };
         limits_on(s).await;
     }
 }

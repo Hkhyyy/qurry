@@ -1402,10 +1402,9 @@ pub async fn full_text_search(p: &MySqlPool, r: &FtsRequest, limits: &crate::met
     }
     // Dropped half-way (an MCP call cancelled, an error): closed, its statement killed on the server by the connection's id; its
     // transaction and time limit never go back to the pool
-    let mut conn = crate::backend::read_limit::ReadConn::new(p.acquire().await?, crate::db::Pool::My(p.clone()));
-    conn.id = sqlx::query_scalar::<_, u64>("select connection_id()").fetch_one(&mut *conn).await? as i64;
+    let (mut conn, session) = crate::backend::mysql::ReadSession::open(p).await?;
     let started = Instant::now();
-    // The session's time limit (MariaDB has no max_execution_time: the SET fails and nothing limits a table there, as before)
+    // The session's time limit (MySQL's max_execution_time, MariaDB's max_statement_time: ReadSession)
     let mut limit_ms = 0u128;
     // The open transaction: its tables so far, when it began
     let mut tx: Option<(usize, Instant)> = None;
@@ -1416,7 +1415,9 @@ pub async fn full_text_search(p: &MySqlPool, r: &FtsRequest, limits: &crate::met
             break;
         };
         if time != limit_ms {
-            let _ = conn.execute(format!("SET SESSION max_execution_time = {time}").as_str()).await;
+            if let Some(set) = session.limit(time) {
+                let _ = conn.execute(set.as_str()).await;
+            }
             limit_ms = time;
         }
         // READ ONLY and rolled back: a view or function with side effects (an INSERT in a stored function) is refused, not committed
@@ -1451,8 +1452,8 @@ pub async fn full_text_search(p: &MySqlPool, r: &FtsRequest, limits: &crate::met
         }
     }
     report.not_searched.extend(left.map(FtsTable::name));
-    // As an MCP read ends: the time limit back to the server's, and what a function in a searched view left on the session gone
-    crate::backend::mysql::end_read_only(conn).await;
+    // As an MCP read ends: the session's time limit back as it was, and what a function in a searched view left on the session gone
+    crate::backend::mysql::end_read_only(conn, &session).await;
     Ok(report)
 }
 
