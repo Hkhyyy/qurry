@@ -1533,4 +1533,116 @@ mod tests {
     async fn only_what_was_asked_for_is_logged_in_to_mysql() {
         only_what_was_asked_for_is_logged_in_to(crate::store::DbKind::Mysql).await;
     }
+
+    /// A type the server can't send in the binary format sqlx asks for (aclitem: pg_class.relacl, pg_namespace.nspacl,
+    /// pg_database.datacl; alone, in an array or in a composite) reads as the server's text on every path (#259): the pool, MCP's
+    /// query and CSV export, an export, a console reading whole values (the TUI's, the GUI's with Long values 0; it failed there
+    /// with "no binary output function available for type aclitem"), in Auto and in Manual's open transaction, and cut. Loading
+    /// more goes on from there. So do a composite holding a pg_node_tree and a pg_mcv_list, and an export from a connection with
+    /// a temporary table of its row type. QURRY_TEST_PG=… cargo test -p qurry-core pg_text_without_binary_send -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn pg_text_without_binary_send() {
+        use crate::transfer::{Dest, ExportSpec, Format};
+        use sqlx::Row;
+        let Some(crate::testenv::Server { cfg, password }) = crate::testenv::pg() else { return };
+        let opts = sqlx::postgres::PgConnectOptions::new().host(&cfg.host).port(cfg.port).username(&cfg.user).database(&cfg.database);
+        let raw = sqlx::postgres::PgPoolOptions::new().max_connections(2).connect_with(match &password {
+            Some(p) => opts.password(p),
+            None => opts,
+        });
+        let raw = raw.await.unwrap();
+        // What psql shows: every value in the text format
+        let shown = async |sql: &str| -> Vec<Vec<Option<String>>> {
+            let rows = sqlx::raw_sql(sql).fetch_all(&raw).await.unwrap();
+            rows.iter().map(|r| (0..r.len()).map(|i| r.try_get_raw(i).unwrap().as_str().ok().map(String::from)).collect()).collect()
+        };
+        let text = |r: &QueryResult| -> Vec<Vec<Option<String>>> {
+            let cell = |v: &Value| match v {
+                Value::Null => None,
+                Value::String(s) => Some(s.clone()),
+                v => Some(v.to_string()),
+            };
+            r.rows.iter().map(|row| row.iter().map(cell).collect()).collect()
+        };
+        sqlx::raw_sql(
+            "drop table if exists qurry_nb; \
+             create table qurry_nb (a int, b int); \
+             grant select on qurry_nb to public; \
+             create index qurry_nb_expr on qurry_nb ((a + 1)); \
+             insert into qurry_nb select g % 3, g % 5 from generate_series(1, 100) g; \
+             create statistics qurry_nb_mcv (mcv) on a, b from qurry_nb; \
+             analyze qurry_nb",
+        )
+        .execute(&raw)
+        .await
+        .unwrap();
+        let acl = "select relname, relacl from pg_class where relacl is not null order by relname limit 3";
+        let reads = [
+            acl,
+            "select relacl[1] from pg_class where relname = 'qurry_nb'",
+            "select n from pg_namespace n where nspacl is not null order by nspname",
+            "select datname, datacl from pg_database where datacl is not null order by datname",
+            "select i from pg_index i where indexrelid = 'qurry_nb_expr'::regclass",
+            "select d.stxdmcv from pg_statistic_ext_data d join pg_statistic_ext e on e.oid = d.stxoid where e.stxname = 'qurry_nb_mcv'",
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = crate::open_state(Some(dir.path().to_path_buf())).unwrap();
+        st.save_connection(ConnectionConfig { id: "d".into(), name: "dev".into(), ..cfg }, password, None).await.unwrap();
+        for (n, q) in reads.into_iter().enumerate() {
+            let want = shown(q).await;
+            assert!(!want.is_empty(), "{q}");
+            let pool = st.run_query("d".into(), q.into(), None, None).await.unwrap();
+            assert_eq!(text(&pool), want, "pool: {q}");
+            assert_eq!(text(&st.run_read_only("d".into(), q.into(), 100).await.unwrap()), want, "MCP: {q}");
+            // A console reading whole values, as the TUI's (no cut) and the GUI's with Long values 0, and cut
+            st.cut_grids = false;
+            assert_eq!(text(&st.run_query("d".into(), q.into(), None, Some("tui".into())).await.unwrap()), want, "TUI console: {q}");
+            st.cut_grids = true;
+            for cut in [0, 4096] {
+                st.store.set_grid_cut_chars(cut).unwrap();
+                let r = st.run_query("d".into(), q.into(), None, Some(format!("gui{cut}"))).await.unwrap();
+                assert_eq!((text(&r), r.warning), (want.clone(), None), "GUI console, cut {cut}: {q}");
+            }
+            // An export, and MCP's CSV export
+            let file = dir.path().join(format!("{n}.json"));
+            assert_eq!(st.export("d".into(), q.into(), ExportSpec::new(Format::Json, Dest::File(file.clone()), None), n.to_string()).await.unwrap().rows, want.len() as u64, "export: {q}");
+            let json: Vec<serde_json::Map<String, Value>> = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            let exported: Vec<Vec<Option<String>>> = json.iter().map(|o| pool.columns.iter().map(|c| o[&c.name].as_str().map(String::from)).collect()).collect();
+            assert_eq!(exported, want, "export: {q}");
+            let csv = dir.path().join(format!("{n}.csv"));
+            assert_eq!(st.export_csv_read_only("d".into(), q.into(), csv).await.unwrap(), want.len() as u64, "MCP export: {q}");
+        }
+        st.store.set_grid_cut_chars(0).unwrap();
+        // Loading more after the first page was read through the wrap
+        let want = shown(acl).await;
+        let first = st.run_query("d".into(), acl.into(), Some(1), Some("more".into())).await.unwrap();
+        let more = st.fetch_more("more".into(), None, Some(5)).await.unwrap();
+        assert_eq!([text(&first), text(&more)].concat(), want);
+        // In Manual's open transaction: the read is declared again under the cursor's savepoint, and the change stays pending
+        st.set_tx_mode("d".into(), "m".into(), true).await.unwrap();
+        let q = |sql: &str| st.run_query("d".into(), sql.into(), None, Some("m".into()));
+        q("update qurry_nb set b = 7 where a = 0").await.unwrap();
+        let r = q(acl).await.unwrap();
+        assert_eq!((text(&r), r.in_transaction), (want, true));
+        assert_eq!(text(&q("select count(*) from qurry_nb where b = 7").await.unwrap()), [[Some("33".to_string())]]);
+        st.rollback_tx("m".into()).await.unwrap();
+        for t in ["tui", "gui0", "gui4096", "more", "m"] {
+            st.close_session(t.into()).await.unwrap();
+        }
+        // An export from a connection with a temporary table: its row type, which no other connection has, is written there
+        let mut conn = raw.acquire().await.unwrap();
+        sqlx::raw_sql("create temp table qurry_nb_tmp (a int, acl aclitem[]); insert into qurry_nb_tmp select 1, relacl from pg_class where relname = 'qurry_nb'")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        let file = dir.path().join("tmp.csv");
+        let mut out = crate::transfer::Exporter::csv_file(&file).await.unwrap();
+        crate::db::export_pg_on(&mut conn, &raw, "select t, t.acl from qurry_nb_tmp t", &mut out, false).await.unwrap();
+        assert_eq!(out.finish().await.unwrap().rows, 1);
+        let acl_text = shown("select relacl from pg_class where relname = 'qurry_nb'").await[0][0].clone().unwrap();
+        assert!(std::fs::read_to_string(&file).unwrap().contains(&acl_text), "temp row type");
+        drop(conn);
+        sqlx::raw_sql("drop table qurry_nb").execute(&raw).await.unwrap();
+    }
 }
