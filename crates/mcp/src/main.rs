@@ -361,7 +361,7 @@ mod tests {
 
     /// `query` on PostgreSQL (#242 review): values with no decoder come as the server's text, read inside the READ ONLY
     /// transaction without running a domain's CHECK (it would take an advisory lock); a value over 64 KB is cut and listed, and
-    /// an answer over 4 MB of values is refused with what to do. QURRY_TEST_PG=host:port:user:db cargo test -p qurry-mcp pg_query_text_is_bounded -- --ignored
+    /// an answer stops before 4 MB of values, truncated with a note on how to get the rest (#270). QURRY_TEST_PG=host:port:user:db cargo test -p qurry-mcp pg_query_text_is_bounded -- --ignored
     #[tokio::test]
     #[ignore]
     async fn pg_query_text_is_bounded_and_runs_no_user_code() {
@@ -401,10 +401,15 @@ mod tests {
 
         let long = answer(&query("select 1, array(select generate_series(1, 30000))").await);
         assert_eq!((long["cut"].clone(), long["rows"][0][1].as_str().map(str::len)), (json!([[0, 1]]), Some(64 << 10)));
+        // 100 rows of 60,000 bytes: the 69 that fit 4 MB, read no further
         let big = query("select repeat('x', 60000) from generate_series(1, 100)").await;
-        assert_eq!(big["isError"], json!(true), "{big}");
-        let said = big["content"][0]["text"].as_str().unwrap();
-        assert!(said.starts_with("The result's values are about 5.7 MB — at most 4.0 MB per MCP query; ask for fewer rows"), "{said}");
+        assert_eq!(big["isError"], json!(false), "{big}");
+        let big = answer(&big);
+        assert_eq!((big["row_count"].clone(), big["truncated"].clone()), (json!(69), json!(true)), "{}", big["note"]);
+        assert!(big["note"].as_str().unwrap().starts_with("Stopped after 69 rows: an answer holds at most 4 MB of values"), "{}", big["note"]);
+        assert!(answer(&query("select 1").await).get("note").is_none());
+        let wide = answer(&query("select repeat('x', 100000) from generate_series(1, 3)").await);
+        assert_eq!((wide["row_count"].clone(), wide["cut"].as_array().map(Vec::len), wide.get("note")), (json!(3), Some(3), None), "cut values count as cut");
 
         run("drop schema qurry_mcpev cascade").await.unwrap();
         server.state.disconnect("pg".into()).await.unwrap();
@@ -451,6 +456,40 @@ mod tests {
             let r = server.state.run_query("my".into(), explain_sql("select 1;", DbKind::Mysql, analyze, true).unwrap(), None, None).await.unwrap();
             assert!(r.has_result_set && !r.rows.is_empty(), "{r:?}");
         }
+        server.state.disconnect("my".into()).await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `query` on MySQL (#270): an answer stops before 4 MB of values, truncated with a note, and the source answers the next
+    /// query (the connection left with rows unread is closed). Runs on 5.7 too.
+    /// QURRY_TEST_MY=host:port:user:password:db cargo test -p qurry-mcp mysql_query_is_bounded -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn mysql_query_is_bounded() {
+        let Some(my) = qurry_core::testenv::var("QURRY_TEST_MY") else { return };
+        let my: Vec<&str> = my.split(':').collect();
+        let mut c = source("my", "Demo MySQL", Some("read"), false).config;
+        c.kind = DbKind::Mysql;
+        (c.host, c.port, c.user, c.database) = (my[0].into(), my[1].parse().unwrap(), my[2].into(), my[4].into());
+        let (server, dir) = server_with(&[]);
+        server.state.save_connection(c, Some(my[3].into()), None).await.unwrap();
+        let server = Arc::new(server);
+        let query = |sql: &'static str| {
+            let s = server.clone();
+            async move {
+                let r = handle(s, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "query", "arguments": { "data_source": "Demo MySQL", "sql": sql, "limit": 1000 } } })).await.unwrap();
+                let text = r["result"]["content"][0]["text"].as_str().unwrap().to_string();
+                serde_json::from_str::<Value>(&text).unwrap_or_else(|_| panic!("{text}"))
+            }
+        };
+        let ten = "(select 0 n union all select 1 union all select 2 union all select 3 union all select 4 union all select 5 union all select 6 union all select 7 union all select 8 union all select 9)";
+        let sql: &'static str = format!("select repeat('x', 60000) as v from {ten} a, {ten} b").leak();
+        // 100 rows of 60,000 bytes: the 69 that fit 4 MB
+        let big = query(sql).await;
+        assert_eq!((big["row_count"].clone(), big["truncated"].clone()), (json!(69), json!(true)), "{}", big["note"]);
+        assert!(big["note"].as_str().unwrap().starts_with("Stopped after 69 rows"), "{}", big["note"]);
+        let one = query("select 1 as one").await;
+        assert_eq!((one["rows"].clone(), one.get("note")), (json!([[1]]), None));
         server.state.disconnect("my".into()).await.unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
