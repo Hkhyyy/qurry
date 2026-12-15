@@ -61,7 +61,13 @@ pub(super) fn draw_tree(f: &mut Frame, app: &mut App, area: Rect) {
         let mut row = Row::new(label)
             .indent(*depth)
             .chevron(n.expandable.then_some(open))
-            .hint(if loading { "loading…".to_string() } else { n.hint.clone() })
+            // A PostgreSQL database: its schemas shown of all first (#281), then "default"
+            .hint(match (loading, app.schema_count(n)) {
+                (true, _) => "loading…".to_string(),
+                (_, Some(c)) if n.hint.is_empty() => c,
+                (_, Some(c)) => format!("{c} · {}", n.hint),
+                (_, None) => n.hint.clone(),
+            })
             // Like the GUI, color everything under a Data Source (the selected line wins)
             .bg(conn_color)
             // Marked rows: the selection color without focus (the cursor's row keeps the focused one)

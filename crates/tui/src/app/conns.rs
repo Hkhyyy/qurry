@@ -129,11 +129,16 @@ impl App {
             .cloned()
             .collect();
         self.tree.forget(&dbn.key);
+        // Its schemas too (#281): read again by its expansion, or for its count
+        self.schema_lists.remove(&sql::target_id(conn, Some(db)));
         let mut seen = std::collections::HashSet::new();
         for n in reload {
             if seen.insert(n.key.clone()) {
                 self.load_children(n);
             }
+        }
+        if !self.tree.loading.contains(&dbn.key) {
+            self.read_schemas(conn, db);
         }
     }
 
@@ -142,8 +147,18 @@ impl App {
         // The schema may have changed, so re-read autocomplete metadata too
         self.forget_completion(&n.conn.clone());
         self.tree.forget(&key);
+        // The schemas read for the counts (#281): a source's all (its reload reads the shown ones again), a database's own
+        match (&n.kind, &n.db) {
+            (NodeKind::Conn, _) => self.schema_lists.retain(|t, _| qurry_core::app::split_target(t).0 != n.conn),
+            (NodeKind::Db, Some(db)) => {
+                self.schema_lists.remove(&sql::target_id(&n.conn, Some(db)));
+            }
+            _ => {}
+        }
         if self.tree.expanded.contains(&key) {
             self.load_children(n.clone());
+        } else if let (NodeKind::Db, Some(db)) = (&n.kind, &n.db) {
+            self.read_schemas(&n.conn, db);
         }
         self.reload_conns();
     }

@@ -16,6 +16,7 @@ mod reconnect;
 mod redis;
 mod reformat;
 mod result_tabs;
+mod schema_counts;
 mod search_scope;
 mod status_items;
 mod tabs;

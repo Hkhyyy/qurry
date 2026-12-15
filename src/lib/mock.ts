@@ -7,8 +7,9 @@ import ridgesUrl from "./mock-images/ridges.png?url";
 import beaconUrl from "./mock-images/beacon.gif?url";
 import beaconApngUrl from "./mock-images/beacon.apng?url";
 import THEMES from "../../crates/shared/src/themes.json";
+// window.__mockDevScope (set before load): [DEV] shop_app's shown databases and schemas
 const conns = [
-  { id: "dev", name: "[DEV] shop_app", kind: "postgres", host: "dev-db.example.com", port: 5432, user: "app", database: "shop_app", color: "#5f5b24", hasPassword: true, connected: true },
+  { id: "dev", name: "[DEV] shop_app", kind: "postgres", host: "dev-db.example.com", port: 5432, user: "app", database: "shop_app", color: "#5f5b24", hasPassword: true, connected: true, scope: (globalThis as any).__mockDevScope },
   { id: "prod", name: "[PROD] shop_app", kind: "postgres", host: "prod-db", port: 5432, user: "app", database: "shop_app", color: "#6e2a2a", hasPassword: true, connected: false, options: { confirmChanges: true },
     ssh: { enabled: true, host: "bastion.example.com", port: 22, user: "ec2-user", auth: "key", keyPath: "~/.ssh/id_ed25519" } },
   { id: "my", name: "[MySQL] shop", kind: "mysql", host: "127.0.0.1", port: 13306, user: "root", database: "shop", color: "#22524f", hasPassword: true, connected: true, options: { confirmChanges: true } },
@@ -403,6 +404,15 @@ const withManual = (c: any) => {
   const productionStartsManual = manualWorks && !o.txManual && !!o.confirmChanges && o.productionManual !== false;
   return { ...c, startsManual: (manualWorks && !!o.txManual) || productionStartsManual, productionStartsManual };
 };
+const throwIt = (e: string) => {
+  throw e;
+};
+/** Schemas made through Qurry, by target: list_schemas lists them after public and billing */
+const madeSchemas: Record<string, string[]> = {};
+const schemaMade = (target: string, sql: string) => {
+  const m = /^\s*create\s+schema\s+(\w+)/i.exec(sql);
+  if (m) (madeSchemas[target] ??= []).push(m[1]);
+};
 const handlers: Record<string, (a: any) => unknown> = {
   // A copy, as from the backend: state that holds the last list must see a change (Allow unencrypted, connect) as a new list
   // window.__mockRedis (set before load): { readOnly, production, managed } for [Redis] cache (managed: CONFIG refused, as on ElastiCache).
@@ -486,7 +496,12 @@ const handlers: Record<string, (a: any) => unknown> = {
   full_text_search: (a: any) => [
     { schema: "public", table: "users", whereClause: `"user_name"::text ilike '%${a.req.text}%'`, result: { ...result, rows: result.rows.slice(0, 3), truncated: false } },
   ],
-  list_schemas: (a: any) => (String(a.id).startsWith("rd") ? [{ name: String(a.id).split("::")[1] || "db0", isSystem: false }] : null) ?? (String(a.id).startsWith("my") ? [{ name: String(a.id).split("::")[1] || "shop", isSystem: false }] : null) ?? [{ name: "public", isSystem: false }, { name: "billing", isSystem: false }, { name: "pg_catalog", isSystem: true }],
+  // window.__mockSchemaReads: the target of each schema list read (e2e); a CREATE SCHEMA run through run_ddl or a console adds one
+  list_schemas: (a: any) => (
+    ((globalThis as any).__mockSchemaReads ??= []).push(a.id),
+    String(a.id).endsWith(`::${(globalThis as any).__mockDbRefuse}`) && throwIt(`permission denied for database "${(globalThis as any).__mockDbRefuse}"`),
+    (String(a.id).startsWith("rd") ? [{ name: String(a.id).split("::")[1] || "db0", isSystem: false }] : null) ?? (String(a.id).startsWith("my") ? [{ name: String(a.id).split("::")[1] || "shop", isSystem: false }] : null) ?? [{ name: "public", isSystem: false }, { name: "billing", isSystem: false }, ...(madeSchemas[a.id] ?? []).map((name) => ({ name, isSystem: false })), { name: "pg_catalog", isSystem: true }]
+  ),
   list_objects: async (a: any) => (await reconnectWait(a), String(a.id).startsWith("rd") ? { relations: [["events", "stream"], ["rank", "zset"], ["session:abc", "string"], ["tags", "set"], ["user:1", "hash"]].map(([name, t]) => ({ name, kind: "key", comment: t, rowEstimate: null })), routines: [] } : a.schema === "billing" ? {
     // users in two schemas (same-name table tabs); window.__mockBillingTables: tables created elsewhere (they show on Refresh)
     relations: [{ name: "invoices", kind: "table", comment: null, rowEstimate: 800 }, { name: "users", kind: "table", comment: "billing accounts", rowEstimate: 40 },
@@ -595,6 +610,7 @@ const handlers: Record<string, (a: any) => unknown> = {
   run_query: (a: any) =>
     // Each statement as it was sent (e2e reads it); one in Manual mode leaves its console's transaction open
     (((window as any).__mockRan ??= []).push(a.sql),
+    schemaMade(a.id, a.sql),
     (globalThis as any).__mockManual === true && a.tabId && openTx(a.tabId, a.id),
     /\bno_such_table\b/i.test(a.sql) ? Promise.reject(`ERROR: relation "no_such_table" does not exist (position ${[...a.sql.slice(0, a.sql.search(/\bno_such_table\b/i))].length + 1})`) : (String(a.id).startsWith("lan") && (tls.runs++, lanCheck(a.id)), kept(a.tabId, /^EXPLAIN \(FORMAT JSON/i.test(a.sql)
       ? { ...result, columns: [{ name: "QUERY PLAN", typeName: "JSON" }], rows: [[JSON.stringify([{ Plan: { "Node Type": "Hash Join", "Join Type": "Inner", "Startup Cost": 1.5, "Total Cost": 45.2, "Plan Rows": 120, "Plan Width": 64, "Hash Cond": "(u.contract_id = c.id)", Plans: [{ "Node Type": "Seq Scan", "Relation Name": "users", Schema: "public", Alias: "u", "Startup Cost": 0, "Total Cost": 22.1, "Plan Rows": 1200, "Plan Width": 40 }, { "Node Type": "Hash", "Startup Cost": 1.2, "Total Cost": 1.2, "Plan Rows": 12, "Plan Width": 24, Plans: [{ "Node Type": "Index Scan", "Relation Name": "contracts", "Index Name": "contracts_pkey", "Startup Cost": 0.1, "Total Cost": 1.2, "Plan Rows": 12, "Plan Width": 24 }] }] } }])]], truncated: false }
@@ -950,7 +966,7 @@ const handlers: Record<string, (a: any) => unknown> = {
     });
   },
   // e2e sets __mockDdlWarning for "ran, but the Production log couldn't record it"
-  run_ddl: () => new Promise((ok) => setTimeout(() => ok((globalThis as any).__mockDdlWarning ?? null), 300)),
+  run_ddl: (a: any) => (a.statements.forEach((s: string) => schemaMade(a.id, s)), new Promise((ok) => setTimeout(() => ok((globalThis as any).__mockDdlWarning ?? null), 300))),
   subset_preview: () => ({
     total: 9,
     tables: [

@@ -95,7 +95,7 @@ interface Props {
   onConnsChanged?: () => void;
 }
 
-type Load<T> = { state: "loading" } | { state: "error"; msg: string } | { state: "ok"; data: T };
+export type Load<T> = { state: "loading" } | { state: "error"; msg: string } | { state: "ok"; data: T };
 
 const REL_GROUPS: { kind: RelationInfo["kind"][]; label: string; icon: string }[] = [
   { kind: ["table", "partitioned", "foreign"], label: "tables", icon: "▦" },
@@ -211,7 +211,9 @@ function Status({ depth, load, kind, conn, onRetry, onConnsChanged }: { depth: n
 
 export function SchemaTree({ conn, filter, showSystem, onActivate, onMenu, onScopeChange, onConnsChanged }: Props) {
   const [popup, setPopup] = useState<{ x: number; y: number; focusDb?: string } | null>(null);
-  const [schemaCounts, setSchemaCounts] = useState<Record<string, { shown: number; total: number }>>({});
+  // Each database's schema list (#281): the expanded node, its "n of m" badge and Manage Shown Schemas show this one list
+  const [schemas, setSchemas] = useState<Record<string, Load<SchemaInfo[]>>>({});
+  const reading = useRef(new Set<string>());
   const [opened, setOpened] = useState(false);
   const [dbs, setDbs] = useState<Load<string[]>>();
   const [keyCounts, setKeyCounts] = useState<Record<string, number>>({});
@@ -263,6 +265,44 @@ export function SchemaTree({ conn, filter, showSystem, onActivate, onMenu, onSco
       if (!o) loadDbs();
       return !o;
     });
+  /** Read a database's schemas, one read per database at a time. quiet: what was read before stays on screen meanwhile */
+  const readSchemas = (db: string, quiet = false) => {
+    if (reading.current.has(db)) return;
+    reading.current.add(db);
+    if (!quiet) setSchemas((s) => ({ ...s, [db]: { state: "loading" } }));
+    meta
+      .schemas(targetId(conn.id, db))
+      .then(
+        (data) => setSchemas((s) => ({ ...s, [db]: { state: "ok", data } })),
+        (e) => setSchemas((s) => ({ ...s, [db]: { state: "error", msg: String(e) } })),
+      )
+      .finally(() => reading.current.delete(db));
+  };
+  // PostgreSQL: every shown database's schemas are read in the background (#281), so each has its badge without being expanded.
+  // Hidden databases are never read. Again only when the list can have changed: Refresh (a new database list), a reconnect after
+  // a lost connection, a schema change through Qurry (below); a database newly shown: its first read
+  const listed = useRef<unknown>(null);
+  const lost = useRef(false);
+  const readShown = (all: boolean) => {
+    if (conn.kind !== "postgres" || dbs?.state !== "ok") return;
+    for (const d of dbs.data.filter(shown)) if (all || !schemas[d]) readSchemas(d, true);
+  };
+  useEffect(() => {
+    const fresh = dbs?.state === "ok" && listed.current !== dbs;
+    if (fresh) (listed.current = dbs), (lost.current = false);
+    readShown(fresh);
+  }, [dbs, conn.scope]);
+  const known = useRef(schemas);
+  known.current = schemas;
+  useEffect(() => {
+    const h = (e: Event) => {
+      const d = (e as CustomEvent<{ connId: string; db: string }>).detail;
+      if (d.connId === conn.id && known.current[d.db]) readSchemas(d.db, true);
+    };
+    window.addEventListener("dbtool-schema-changed", h);
+    return () => window.removeEventListener("dbtool-schema-changed", h);
+  }, [conn.id]);
+
   const refreshAll = () => {
     // The schema may have changed, so make autocomplete metadata reload too
     invalidateCompletion(conn.id);
@@ -271,10 +311,16 @@ export function SchemaTree({ conn, filter, showSystem, onActivate, onMenu, onSco
   };
 
   useEffect(() => {
-    if (conn.connected && !opened) {
+    if (!conn.connected) lost.current = true;
+    else if (!opened) {
       setOpened(true);
       loadDbs();
-    } else if (conn.connected && dbs?.state === "error") loadDbs(true); // Connected from elsewhere (a console's Allow unencrypted): the error is stale
+    } else if (dbs?.state === "error") loadDbs(true); // Connected from elsewhere (a console's Allow unencrypted): the error is stale
+    else if (lost.current) {
+      // Connected again after the connection was lost or the source deactivated: the schemas may have changed meanwhile
+      lost.current = false;
+      readShown(true);
+    }
   }, [conn.connected]);
 
   return (
@@ -317,6 +363,7 @@ export function SchemaTree({ conn, filter, showSystem, onActivate, onMenu, onSco
             dbs.data.filter(shown).map((db) => {
               const dOpen = openDbs.has(db);
               const info: NodeInfo = { kind: "db", conn, db, refresh: refreshAll };
+              const sch = schemas[db];
               // Redis: a database is a leaf with its key count; a click switches the source's open Redis tab, a double-click opens it
               if (conn.kind === "redis")
                 return (
@@ -341,7 +388,7 @@ export function SchemaTree({ conn, filter, showSystem, onActivate, onMenu, onSco
                     icon={<DatabaseIcon />}
                     label={db}
                     badge={
-                      schemaCounts[db] && conn.kind === "postgres" ? (
+                      sch?.state === "ok" && conn.kind === "postgres" ? (
                         <span
                           className="scope-badge"
                           title="Choose schemas to show"
@@ -351,7 +398,7 @@ export function SchemaTree({ conn, filter, showSystem, onActivate, onMenu, onSco
                             setPopup({ x: e.clientX, y: e.clientY + 10, focusDb: db });
                           }}
                         >
-                          {schemaCounts[db].shown} of {schemaCounts[db].total}
+                          {sch.data.filter((s) => schemaVisible(conn.scope, db, s.name, s.isSystem, showSystem)).length} of {sch.data.length}
                         </span>
                       ) : null
                     }
@@ -374,7 +421,8 @@ export function SchemaTree({ conn, filter, showSystem, onActivate, onMenu, onSco
                       showSystem={showSystem}
                       onActivate={onActivate}
                       onMenu={onMenu}
-                      onCount={(shown, total) => setSchemaCounts((c) => (c[db]?.shown === shown && c[db]?.total === total ? c : { ...c, [db]: { shown, total } }))}
+                      schemas={sch}
+                      onRead={() => readSchemas(db)}
                     />
                   )}
                 </div>
@@ -386,6 +434,8 @@ export function SchemaTree({ conn, filter, showSystem, onActivate, onMenu, onSco
         <ScopePopup
           conn={conn}
           dbs={dbs.data}
+          schemas={schemas}
+          onRead={(db) => readSchemas(db, schemas[db]?.state === "ok")}
           defaultDb={defaultDb}
           focusDb={popup.focusDb}
           x={popup.x}
@@ -401,10 +451,11 @@ export function SchemaTree({ conn, filter, showSystem, onActivate, onMenu, onSco
   );
 }
 
-function DbNode({ conn, db, filter, showSystem, onActivate, onMenu, onCount }: {
+function DbNode({ conn, db, filter, showSystem, onActivate, onMenu, schemas, onRead }: {
   conn: ConnectionView; db: string; filter: string; showSystem: boolean;
   onActivate: Props["onActivate"]; onMenu: Props["onMenu"];
-  onCount: (shown: number, total: number) => void;
+  /** The database's schema list, which SchemaTree reads (onRead) and keeps */
+  schemas: Load<SchemaInfo[]> | undefined; onRead: () => void;
 }) {
   const target = targetId(conn.id, db);
   // MySQL: database == schema → show object folders directly without a schema row (same as DataGrip)
@@ -413,7 +464,6 @@ function DbNode({ conn, db, filter, showSystem, onActivate, onMenu, onCount }: {
   const dd = flat ? -1 : 0;
   const [open, setOpen] = useState<Set<string>>(new Set());
   useCollapse(() => setOpen(new Set()));
-  const [schemas, setSchemas] = useState<Load<SchemaInfo[]>>();
   const [objects, setObjects] = useState<Record<string, Load<{ relations: RelationInfo[]; routines: RoutineInfo[] }>>>({});
   const [details, setDetails] = useState<Record<string, Load<TableDetail>>>({});
 
@@ -437,21 +487,22 @@ function DbNode({ conn, db, filter, showSystem, onActivate, onMenu, onCount }: {
       (e) => setObjects((o) => ({ ...o, [schema]: { state: "error", msg: String(e) } })),
     );
   };
-  const loadSchemas = () => {
-    setSchemas({ state: "loading" });
-    meta.schemas(target).then(
-      (data) => {
-        setSchemas({ state: "ok", data });
-        const user = data.filter((x) => !x.isSystem);
-        const auto = flat ? data[0]?.name : user.length === 1 ? user[0].name : user.find((x) => x.name === "public")?.name;
-        if (auto) {
-          setOpen((s) => new Set(s).add(`s:${auto}`).add(`s:${auto}/g:tables`));
-          loadObjects(auto);
-        }
-      },
-      (e) => setSchemas({ state: "error", msg: String(e) }),
-    );
-  };
+  // Expanded: the list read already (in the background, or before), else read now; once it is there, the one user schema or
+  // public opens
+  useEffect(() => {
+    if (schemas?.state !== "ok") onRead();
+  }, []);
+  const opened = useRef(false);
+  useEffect(() => {
+    if (schemas?.state !== "ok" || opened.current) return;
+    opened.current = true;
+    const user = schemas.data.filter((x) => !x.isSystem);
+    const auto = flat ? schemas.data[0]?.name : user.length === 1 ? user[0].name : user.find((x) => x.name === "public")?.name;
+    if (auto) {
+      setOpen((s) => new Set(s).add(`s:${auto}`).add(`s:${auto}/g:tables`));
+      loadObjects(auto);
+    }
+  }, [schemas]);
   const loadDetail = (schema: string, table: string, force = false) => {
     const key = `${schema}.${table}`;
     if (details[key]?.state === "ok" && !force) return;
@@ -462,10 +513,7 @@ function DbNode({ conn, db, filter, showSystem, onActivate, onMenu, onCount }: {
     );
   };
 
-  useEffect(() => {
-    loadSchemas();
-  }, []);
-  // After DDL: keep the expanded layout and quietly reload the loaded schema lists · objects · table details
+  // After DDL: keep the expanded layout and quietly reload the loaded objects · table details (SchemaTree reads the schema list)
   const latest = useRef({ objects, details });
   latest.current = { objects, details };
   useEffect(() => {
@@ -473,7 +521,6 @@ function DbNode({ conn, db, filter, showSystem, onActivate, onMenu, onCount }: {
       const d = (e as CustomEvent<{ connId: string; db: string }>).detail;
       if (d.connId !== conn.id || d.db !== db) return;
       invalidateCompletion(conn.id);
-      meta.schemas(target).then((data) => setSchemas({ state: "ok", data }), () => {});
       for (const [schema, l] of Object.entries(latest.current.objects))
         if (l.state === "ok") meta.objects(target, schema).then((data) => setObjects((o) => ({ ...o, [schema]: { state: "ok", data } })), () => {});
       for (const [key, l] of Object.entries(latest.current.details)) {
@@ -499,18 +546,12 @@ function DbNode({ conn, db, filter, showSystem, onActivate, onMenu, onCount }: {
     if (objects[t.schema]?.state !== "ok" && objects[t.schema]?.state !== "loading") loadObjects(t.schema);
   });
 
-  // Schema count for the DB node badge ("1 of 3")
-  useEffect(() => {
-    if (schemas?.state === "ok")
-      onCount(schemas.data.filter((s) => schemaVisible(conn.scope, db, s.name, s.isSystem, showSystem)).length, schemas.data.length);
-  }, [schemas, conn.scope, showSystem]);
-
   const f = filter.trim().toLowerCase();
   const match = (name: string) => !f || name.toLowerCase().includes(f);
 
   return (
     <>
-      <Status depth={2} load={schemas} />
+      <Status depth={2} load={schemas ?? { state: "loading" }} />
       {schemas?.state === "ok" &&
         schemas.data
           .filter((s) => flat || schemaVisible(conn.scope, db, s.name, s.isSystem, showSystem))

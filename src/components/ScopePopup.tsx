@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { ConnectionView, isSystemDb, meta, Scope, SCOPE_ALL, SCOPE_DEFAULT, SchemaInfo, targetId } from "../lib/api";
+import { ConnectionView, isSystemDb, Scope, SCOPE_ALL, SCOPE_DEFAULT, SchemaInfo } from "../lib/api";
+import type { Load } from "./SchemaTree";
 import { toggleScoped } from "../lib/scopeToggle";
 import { Badge, Checkbox, Hint, IconButton, Spacer, Text, Toolbar, TreeRow } from "../ui";
 import { ErrorText } from "./ErrorText";
@@ -11,6 +12,9 @@ import { ErrorText } from "./ErrorText";
 interface Props {
   conn: ConnectionView;
   dbs: string[];
+  /** Each database's schemas as the explorer keeps them; onRead reads one again (and its badge with it) */
+  schemas: Record<string, Load<SchemaInfo[]>>;
+  onRead: (db: string) => void;
   defaultDb: string;
   /** If opened from a DB node badge, start with that DB expanded */
   focusDb?: string;
@@ -22,24 +26,22 @@ interface Props {
 
 const SYSTEM = ["information_schema", "pg_catalog"];
 
-export function ScopePopup({ conn, dbs, defaultDb, focusDb, x, y, onApply, onClose }: Props) {
+export function ScopePopup({ conn, dbs, schemas, onRead, defaultDb, focusDb, x, y, onApply, onClose }: Props) {
   const [scope, setScope] = useState<Scope>(() => ({
     databases: conn.scope?.databases?.length ? conn.scope.databases : [SCOPE_ALL],
     schemas: { ...(conn.scope?.schemas ?? {}) },
   }));
   const [open, setOpen] = useState<Set<string>>(new Set(focusDb ? [focusDb] : []));
-  const [schemas, setSchemas] = useState<Record<string, SchemaInfo[] | "loading" | string>>({});
   const ref = useRef<HTMLDivElement>(null);
   const scopeRef = useRef(scope);
   scopeRef.current = scope;
 
+  // A database expanded here lists its current schemas: read once per popup, or again with Refresh
+  const read = useRef(new Set<string>());
   const load = (db: string, force = false) => {
-    if (schemas[db] && schemas[db] !== "loading" && !force) return;
-    setSchemas((s) => ({ ...s, [db]: "loading" }));
-    meta.schemas(targetId(conn.id, db)).then(
-      (list) => setSchemas((s) => ({ ...s, [db]: list })),
-      (e) => setSchemas((s) => ({ ...s, [db]: String(e) })),
-    );
+    if (read.current.has(db) && !force) return;
+    read.current.add(db);
+    onRead(db);
   };
 
   useEffect(() => {
@@ -97,7 +99,7 @@ export function ScopePopup({ conn, dbs, defaultDb, focusDb, x, y, onApply, onClo
     });
   const toggleSch = (db: string, name: string) => {
     const sch = schemas[db];
-    setSch(db, toggleScoped(schList(db), name, Array.isArray(sch) ? sch.filter((s) => !s.isSystem).map((s) => s.name) : [], "public"));
+    setSch(db, toggleScoped(schList(db), name, sch?.state === "ok" ? sch.data.filter((s) => !s.isSystem).map((s) => s.name) : [], "public"));
   };
   const schChecked = (db: string, name: string) => {
     const cur = schList(db);
@@ -148,13 +150,13 @@ export function ScopePopup({ conn, dbs, defaultDb, focusDb, x, y, onApply, onClo
               />
               {isOpen && (
                 <>
-                  {sch === "loading" && <TreeRow depth={1} leaf label={<Text tone="muted">Loading…</Text>} />}
-                  {typeof sch === "string" && sch !== "loading" && <ErrorText error={sch} />}
-                  {Array.isArray(sch) && (
+                  {(!sch || sch.state === "loading") && <TreeRow depth={1} leaf label={<Text tone="muted">Loading…</Text>} />}
+                  {sch?.state === "error" && <ErrorText error={sch.msg} />}
+                  {sch?.state === "ok" && (
                     <>
                       <TreeRow depth={1} leaf leading={<Checkbox checked={cur.includes(SCOPE_ALL)} onChange={() => toggleSch(db, SCOPE_ALL)} />} label="All schemas" />
                       <TreeRow depth={1} leaf leading={<Checkbox checked={cur.includes(SCOPE_DEFAULT)} onChange={() => toggleSch(db, SCOPE_DEFAULT)} />} label="Default schema" sub="(public)" />
-                      {[...sch]
+                      {[...sch.data]
                         .sort((a, b) => Number(!SYSTEM.includes(a.name)) - Number(!SYSTEM.includes(b.name)) || a.name.localeCompare(b.name))
                         .map((s) => (
                           <TreeRow
