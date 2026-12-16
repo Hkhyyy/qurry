@@ -26,6 +26,9 @@ const STDIN_CLOSED_GRACE: Duration = Duration::from_secs(2);
 /// How long the server takes to stop its calls before it exits: their statements' cancels (qurry_core's read_limit sends them
 /// within 2 s) and the answers being written
 const STOP_WITHIN: Duration = Duration::from_secs(3);
+/// Auto-disconnect of a data source that sets none (#270): an MCP server runs for days, and a source it used once kept its
+/// connection and tunnel (an AWS SSM session is kept open) all that time
+const IDLE_DISCONNECT: Duration = Duration::from_secs(15 * 60);
 
 struct Server {
     state: Arc<AppState>,
@@ -147,6 +150,7 @@ async fn main() -> std::io::Result<()> {
     qurry_core::logfile::init("mcp", dir.as_deref());
     let mut state = qurry_core::open_state(dir).map_err(|e| std::io::Error::other(e.to_string()))?;
     state.mcp = true;
+    state.default_auto_disconnect = Some(IDLE_DISCONNECT);
     // AWS SSM tunnels run the aws CLI: stop it when the host stops this server (below) or it panics
     qurry_core::ssm::kill_on_panic();
     qurry_core::logfile::log_panics();

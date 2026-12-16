@@ -115,6 +115,9 @@ pub struct AppState {
     pub jobs: std::sync::Mutex<HashMap<String, std::sync::Arc<crate::transfer::Job>>>,
     /// MCP server: never reads passwords of Data Sources hidden from MCP (crate::store::McpAccess)
     pub mcp: bool,
+    /// Auto-disconnect for the sources that set none (options.auto_disconnect_secs): the MCP server's, as it runs for days (#270).
+    /// None in the apps
+    pub default_auto_disconnect: Option<std::time::Duration>,
     /// The app's grids handle cut cells (QueryResult::cut, the whole value read with fetch_values), so its consoles' PostgreSQL
     /// and MySQL results read long values cut (store::grid_cut_chars): the GUI and the TUI. Off (a grid that would edit a cut text as the
     /// whole value and write it back; tests), they read whole values. An app turns it on in the same change that makes its grid
@@ -162,7 +165,7 @@ impl AppState {
     pub fn new(store: Store, secret_file: crate::secrets::SecretFile) -> Self {
         let history = crate::history::History::new(&store.dir());
         let audit = crate::audit::Audit::new(&store.dir());
-        Self { history, audit, store, pools: RwLock::new(HashMap::new()), sessions: RwLock::new(HashMap::new()), tunnels: RwLock::new(HashMap::new()), connecting: Default::default(), secret_file, last_used: Default::default(), last_ping: Default::default(), lost_tx: Default::default(), running: Default::default(), released: Default::default(), tab_manual: Default::default(), more: Default::default(), paging: Default::default(), rereads: Default::default(), counting: Default::default(), runs: Default::default(), jobs: Default::default(), mcp: false, cut_grids: false, temporary: Default::default(), command_passwords: Default::default(), reminded: Default::default(), clock: Default::default(), housekept: Default::default(), reconnecting: Default::default(), quitting: Default::default() }
+        Self { history, audit, store, pools: RwLock::new(HashMap::new()), sessions: RwLock::new(HashMap::new()), tunnels: RwLock::new(HashMap::new()), connecting: Default::default(), secret_file, last_used: Default::default(), last_ping: Default::default(), lost_tx: Default::default(), running: Default::default(), released: Default::default(), tab_manual: Default::default(), more: Default::default(), paging: Default::default(), rereads: Default::default(), counting: Default::default(), runs: Default::default(), jobs: Default::default(), mcp: false, default_auto_disconnect: None, cut_grids: false, temporary: Default::default(), command_passwords: Default::default(), reminded: Default::default(), clock: Default::default(), housekept: Default::default(), reconnecting: Default::default(), quitting: Default::default() }
     }
 }
 
@@ -265,11 +268,12 @@ pub async fn housekeeping(state: &AppState) -> Vec<(String, String)> {
         }
         let Some(cfg) = cfg else { continue };
         let now = Instant::now();
-        if let Some(secs) = cfg.options.auto_disconnect_secs.filter(|s| *s > 0) {
+        let idle = cfg.options.auto_disconnect_secs.filter(|s| *s > 0).map(|s| Duration::from_secs(s as u64)).or(state.default_auto_disconnect);
+        if let Some(idle) = idle {
             let last = *state.last_used.lock().unwrap().entry(base.clone()).or_insert(now);
             // Do not disconnect if any session has a running query or uncommitted changes (disconnecting would lose the changes)
-            if !in_use(state, &base).await && now.duration_since(last) >= Duration::from_secs(secs as u64) {
-                crate::log!("[qurry] {base} unused for {secs}s; disconnecting it (auto-disconnect)");
+            if !in_use(state, &base).await && now.duration_since(last) >= idle {
+                crate::log!("[qurry] {base} unused for {}s; disconnecting it (auto-disconnect)", idle.as_secs());
                 drop_pool_logged(state, &base, crate::audit::DISCONNECTED).await;
                 state.last_used.lock().unwrap().remove(&base);
                 dropped.push((base, disconnected(&cfg, Disconnected::Idle)));

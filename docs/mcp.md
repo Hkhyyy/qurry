@@ -52,6 +52,8 @@ Data sources made before this setting existed keep working as before (read, and 
 - After stdin closes, the calls still running get 2 s to answer before they are cancelled, and then the server exits. A script that pipes requests into `qurry-mcp` must keep stdin open until it has read its answers.
 - At most 4 calls run at once on one data source; the others wait their turn, so a burst of calls opens 4 connections, not one each. A call that waited 60 s answers that the data source is busy: call again when the others ended. Each AI client starts its own `qurry-mcp`, which counts for itself.
 
+**Unused connections** — a data source with no Auto-disconnect of its own (Options) is disconnected after 15 minutes unused, with its SSH or AWS SSM tunnel, since an MCP server runs as long as its AI client, often for days. The next call logs in again (and opens the tunnel again). A data source's own Auto-disconnect wins; the apps disconnect only on that one.
+
 What this does and doesn't protect against, including prompt injection through data: [MCP threat model](mcp-security.md).
 
 Options: `--config-dir DIR` (use another config folder), `--verbose` (engine logs to stderr).

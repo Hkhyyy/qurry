@@ -54,6 +54,8 @@ claude mcp add qurry-rw -- qurry-mcp --allow-write  # execute 도구 추가
 - stdin 이 닫히면 실행 중인 호출은 2초 동안 답할 수 있고, 그 뒤에 취소하고 서버가 끝납니다. 요청을 파이프로 넣는 스크립트는 답을 다 읽을 때까지 stdin 을 열어 두어야 합니다.
 - Data Source 하나에서 동시에 실행하는 호출은 4개까지이고 나머지는 차례를 기다립니다. 그래서 호출이 한꺼번에 몰려도 연결은 호출마다가 아니라 4개만 엽니다. 60초를 기다린 호출은 Data Source 가 바쁘다고 답합니다: 다른 호출이 끝난 뒤 다시 호출하세요. AI 클라이언트마다 자기 `qurry-mcp` 를 띄우고, 이 수는 프로세스마다 따로 셉니다.
 
+**쓰지 않는 연결** — 자기 Auto-disconnect (Options) 가 없는 Data Source 는 15분 동안 쓰지 않으면 SSH · AWS SSM 터널과 함께 연결을 끊습니다. MCP 서버는 AI 클라이언트가 떠 있는 동안, 흔히 며칠씩 실행되기 때문입니다. 다음 호출은 다시 로그인합니다 (터널도 다시 엽니다). Data Source 에 Auto-disconnect 가 있으면 그것을 따르고, 앱은 그 설정으로만 끊습니다.
+
 무엇을 막고 무엇을 막지 못하는지 (데이터를 통한 프롬프트 인젝션 포함): [MCP 위협 모델](mcp-security.md).
 
 옵션: `--config-dir DIR` (다른 설정 폴더 사용), `--verbose` (엔진 로그를 stderr 로).
