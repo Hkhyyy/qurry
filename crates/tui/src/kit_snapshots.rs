@@ -987,7 +987,7 @@ fn redis_loads(h: &mut Harness, id: u64, scenes: &mut Vec<Value>) {
     let load = |h: &mut Harness| {
         let r = tab(h, id);
         (r.scanning, r.loading, r.detail, r.value) = (true, Some("prod:refresh:{9}".into()), None, None);
-        h.app.spawn_wait("rd::db0", WaitFor::Redis(id), std::future::pending::<()>(), |_, _, _| {});
+        h.app.spawn_wait("rd::db0", WaitFor::Redis(id), std::future::pending::<()>(), |_, _| {});
         h.app.status.clear();
     };
     load(h);
@@ -1311,7 +1311,7 @@ async fn reconnect_scenes(scenes: &mut Vec<Value>) {
         if let Some(TabKind::Table(tt)) = h.app.tabs.iter_mut().find(|t| t.id == tab).map(|t| &mut t.kind) {
             (tt.grid, tt.running) = (None, true);
         }
-        h.app.spawn_wait("prod", WaitFor::Table(tab), std::future::pending::<()>(), |_, _, _| {});
+        h.app.spawn_wait("prod", WaitFor::Table(tab), std::future::pending::<()>(), |_, _| {});
     };
     // Shown since `secs` ago (drawn right after, so the time reads the same on every run)
     let since = |h: &mut Harness, secs: f64| {
@@ -1328,14 +1328,14 @@ async fn reconnect_scenes(scenes: &mut Vec<Value>) {
     scenes.push(app_scene(&mut h, "Reconnect: cancelled", "The Cancel key stops the loads waiting on the source (the connect they wait on is dropped); the tab stays, r loads it again", 120, 22));
     let r = h.app.state.reconnecting().pop().unwrap();
     let e = format!("{}: aws ssm start-session: TargetNotConnected (i-0a1b2c3d4e5f is not connected). Check that the instance is running and its SSM agent is online.", r.failed);
-    h.app.reconnect_failed(&r, &e, Some("table"));
+    h.app.reconnect_failed(&r.id, &e, Some("table"));
     scenes.push(app_scene(&mut h, "Reconnect: failed", "A load that waited on the reconnect failed: the Message popup says why and that r in the table tab loads it again; the status line keeps it", 120, 22));
     h.app.popup = None;
     // The explorer: a schema expanding while the source reconnects shows only its loading mark
     let key = "prod|shop|public";
     let tables = h.app.tree.children.remove(key);
     h.app.tree.loading.insert(key.into());
-    h.app.spawn_wait("prod", WaitFor::Tree(key.into()), std::future::pending::<()>(), |_, _, _| {});
+    h.app.spawn_wait("prod", WaitFor::Tree(key.into()), std::future::pending::<()>(), |_, _| {});
     (h.app.focus, h.app.tree.sel, h.app.status) = (crate::app::Focus::Tree, 2, String::new());
     since(&mut h, 4.1);
     scenes.push(app_scene(&mut h, "Reconnect: explorer expand", "Expanding a schema while its source reconnects: the tree shows only that it loads, the status line says why", 120, 22));

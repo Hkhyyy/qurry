@@ -130,20 +130,20 @@ impl App {
         if reset {
             // The title's key count and d's list
             let (st, target) = (st.clone(), target.clone());
-            self.spawn_wait(&target.clone(), WaitFor::Redis(id), async move { st.redis_overview(target).await.map_err(app_err) }, move |a, r, seen| {
+            self.spawn_wait(&target.clone(), WaitFor::Redis(id), async move { st.redis_overview(target).await.map_err(app_err) }, move |a, r| {
                 let Some(TabKind::Redis(t)) = a.tab_mut(id).map(|t| &mut t.kind) else { return };
                 match r {
                     Ok(o) => (t.dbs, t.counts_error) = (o.databases, None),
                     Err(e) => {
                         t.counts_error = Some(e.clone());
                         a.status = format!("Couldn't read the key counts: {e}");
-                        a.redis_reconnect_failed(seen, &e);
+                        a.redis_reconnect_failed(id, &e);
                     }
                 }
             });
         }
         let asked = target.clone();
-        self.spawn_wait(&target.clone(), WaitFor::Redis(id), async move { st.redis_scan(target, cursor, pattern, 500, None).await.map_err(app_err) }, move |a, res, seen| {
+        self.spawn_wait(&target.clone(), WaitFor::Redis(id), async move { st.redis_scan(target, cursor, pattern, 500, None).await.map_err(app_err) }, move |a, res| {
             // The tab switched databases meanwhile: these keys are the old one's
             let Some(t) = a.tab_mut(id).filter(|t| t.target == asked) else { return };
             let TabKind::Redis(r) = &mut t.kind else { return };
@@ -183,7 +183,7 @@ impl App {
                 Err(e) => {
                     r.scan_error = Some(e.clone());
                     a.status = e.clone();
-                    a.redis_reconnect_failed(seen, &e);
+                    a.redis_reconnect_failed(id, &e);
                 }
             }
         });
@@ -223,17 +223,17 @@ impl App {
         }
     }
 
-    /// A load or a send that waited on a reconnect (`seen`) failed with `e`: when the reconnect failed, the Message popup says why
-    fn redis_reconnect_failed(&mut self, seen: Option<Reconnecting>, e: &str) {
-        if let Some(rc) = seen {
-            self.reconnect_failed(&rc, e, Some("Redis"));
+    /// A load of tab `id` failed with `e`: when its source couldn't reconnect, the Message popup says why
+    fn redis_reconnect_failed(&mut self, id: u64, e: &str) {
+        if let Some(conn) = self.tab_mut(id).map(|t| t.conn.clone()) {
+            self.reconnect_failed(&conn, e, Some("Redis"));
         }
     }
 
     /// redis_reconnect_failed for what the tab sent (WaitFor::RedisRun), which r doesn't send again
-    fn redis_run_failed(&mut self, seen: Option<Reconnecting>, e: &str) {
-        if let Some(rc) = seen {
-            self.reconnect_failed_run(&rc, e);
+    fn redis_run_failed(&mut self, id: u64, e: &str) {
+        if let Some(conn) = self.tab_mut(id).map(|t| t.conn.clone()) {
+            self.reconnect_failed_run(&conn, e);
         }
     }
 
@@ -261,7 +261,7 @@ impl App {
         }
         let st = self.state.clone();
         let (k2, asked) = (key.clone(), target.clone());
-        self.spawn_wait(&target.clone(), WaitFor::Redis(id), async move { st.redis_key(target, k2, Some(limit), whole).await.map_err(app_err) }, move |a, res, seen| {
+        self.spawn_wait(&target.clone(), WaitFor::Redis(id), async move { st.redis_key(target, k2, Some(limit), whole).await.map_err(app_err) }, move |a, res| {
             // A key of the database the tab showed before: its edits would go to the new one
             let Some(t) = a.tab_mut(id).filter(|t| t.target == asked) else { return };
             let TabKind::Redis(r) = &mut t.kind else { return };
@@ -283,7 +283,7 @@ impl App {
                     r.value = None;
                     r.key_error = Some((key, e.clone()));
                     a.status = e.clone();
-                    a.redis_reconnect_failed(seen, &e);
+                    a.redis_reconnect_failed(id, &e);
                 }
             }
         });
@@ -385,12 +385,12 @@ impl App {
         let Some(target) = self.tab_mut(id).map(|t| t.target.clone()) else { return };
         let st = self.state.clone();
         let l2 = line.clone();
-        self.spawn_wait(&target.clone(), WaitFor::RedisRun(id), async move { st.redis_exec_line(target, l2).await.map_err(|e| e.to_string()) }, move |a, r, seen| {
+        self.spawn_wait(&target.clone(), WaitFor::RedisRun(id), async move { st.redis_exec_line(target, l2).await.map_err(|e| e.to_string()) }, move |a, r| {
             match r {
                 Ok(v) => a.notice(line.clone(), crate::ui::format_typed(&line, &v)),
                 Err(e) => {
                     a.notice(line, format!("(error) {}", e.trim_start_matches("Redis: ")));
-                    a.redis_run_failed(seen, &e);
+                    a.redis_run_failed(id, &e);
                 }
             }
             if write {
@@ -416,7 +416,7 @@ impl App {
         };
         let st = self.state.clone();
         let shown = args.join(" ");
-        self.spawn_wait(&target.clone(), WaitFor::RedisRun(id), async move { st.redis_exec(target, args).await.map_err(app_err) }, move |a, res, seen| match res {
+        self.spawn_wait(&target.clone(), WaitFor::RedisRun(id), async move { st.redis_exec(target, args).await.map_err(app_err) }, move |a, res| match res {
             Ok(v) => {
                 a.status = format!("{shown} → {}", crate::ui::format_reply(&v).lines().next().unwrap_or(""));
                 if rescan {
@@ -428,7 +428,7 @@ impl App {
             }
             Err(e) => {
                 a.status = e.clone();
-                a.redis_run_failed(seen, &e);
+                a.redis_run_failed(id, &e);
             }
         });
     }

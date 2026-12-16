@@ -181,6 +181,12 @@ impl AppState {
     pub(super) fn connecting(&self, base: &str) -> std::sync::Arc<Connecting> {
         self.connecting.lock().unwrap().entry(base.to_string()).or_default().clone()
     }
+
+    /// Tests (the TUI's, through testenv): the source's tunnel stopped, as the keep-alive finds it, so its next connect reconnects
+    #[cfg(any(test, feature = "testenv"))]
+    pub fn tunnel_stopped(&self, base: &str) {
+        self.connecting(base).dead.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// drop_pool, and close in the Production log the logged transactions of the consoles it closed (the server rolls them back): word =

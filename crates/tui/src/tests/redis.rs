@@ -31,7 +31,7 @@ fn tab(h: &mut Harness, id: u64) -> &mut crate::app::RedisTab {
 fn loading(h: &mut Harness, id: u64) {
     let r = tab(h, id);
     (r.scanning, r.loading) = (true, Some("user:1".into()));
-    h.app.spawn_wait("rd::db0", WaitFor::Redis(id), std::future::pending::<()>(), |_, _, _| {});
+    h.app.spawn_wait("rd::db0", WaitFor::Redis(id), std::future::pending::<()>(), |_, _| {});
 }
 
 #[tokio::test]
@@ -97,7 +97,7 @@ async fn a_reconnect_says_so_on_the_status_line_and_its_cancel_says_how_to_retry
     assert!(s.contains("✗ Cancelled while reconnecting [DEV] cache through SSH"), "{s}");
     // A failed reconnect: the Message popup names the Redis tab
     let r = h.app.state.reconnecting().pop().unwrap();
-    h.app.reconnect_failed(&r, &format!("{}: refused", r.failed), Some("Redis"));
+    h.app.reconnect_failed(&r.id, &format!("{}: refused", r.failed), Some("Redis"));
     assert!(matches!(&h.app.popup, Some(crate::app::Popup::Message { text, .. }) if text.ends_with("r in the Redis tab retries.")));
     drop(shown);
 }
@@ -110,7 +110,7 @@ async fn a_sent_line_whose_reconnect_failed_says_to_run_it_again() {
     let st = h.app.state.clone();
     let shown = st.reconnecting_now("rd");
     let r = h.app.state.reconnecting().pop().unwrap();
-    h.app.reconnect_failed_run(&r, &format!("{}: refused", r.failed));
+    h.app.reconnect_failed_run(&r.id, &format!("{}: refused", r.failed));
     assert!(matches!(&h.app.popup, Some(crate::app::Popup::Message { text, .. }) if text.ends_with("Run it again: r in the Redis tab only loads its keys again.")), "{:?}", h.app.status);
     assert_eq!(h.app.status, "Couldn't reconnect [DEV] cache · run it again");
     drop(shown);

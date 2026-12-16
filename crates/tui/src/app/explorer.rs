@@ -259,13 +259,11 @@ impl App {
                             Ok((schemas, None))
                         }
                     },
-                    move |a, r, seen| match r {
+                    move |a, r| match r {
                         Err(e) => {
                             a.schema_lists.remove(&t2);
                             done(a, key, Err(e.clone()));
-                            if let Some(rc) = seen {
-                                a.reconnect_failed(&rc, &e, None);
-                            }
+                            a.reconnect_failed(&n.conn, &e, None);
                         }
                         Ok((_, Some((schema, objs)))) => {
                             let groups = a.groups(&key, &n.conn, n.db.as_deref().unwrap(), &schema, objs);
@@ -305,13 +303,13 @@ impl App {
                 let target = sql::target_id(&conn, Some(&db));
                 let s2 = schema.clone();
                 let t2 = target.clone();
-                self.spawn_wait(&t2, WaitFor::Tree(key.clone()), async move { st.list_objects(target, s2).await.map_err(app_err) }, move |a, r, seen| {
-                    let failed = r.as_ref().err().cloned().zip(seen);
+                self.spawn_wait(&t2, WaitFor::Tree(key.clone()), async move { st.list_objects(target, s2).await.map_err(app_err) }, move |a, r| {
+                    let failed = r.as_ref().err().cloned();
                     let r = r.map(|objs| a.groups(&key, &n.conn, &db, &schema, objs));
                     done(a, key, r);
-                    // It waited on a reconnect: if that failed (not the load itself), why, and how to load it again (the Message popup)
-                    if let Some((e, rc)) = failed {
-                        a.reconnect_failed(&rc, &e, None);
+                    // If its source couldn't reconnect (not the load itself): why, and how to load it again (the Message popup)
+                    if let Some(e) = failed {
+                        a.reconnect_failed(&n.conn, &e, None);
                     }
                 });
             }

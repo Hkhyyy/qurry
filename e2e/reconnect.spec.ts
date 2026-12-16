@@ -65,6 +65,35 @@ test("a failed reconnect keeps the reason and Retry; Retry loads the table", asy
   await expect(tableBody(page).getByText("Loading…", { exact: true })).toHaveCount(0);
 });
 
+// #284: the core can say it couldn't reconnect before the first poll sees the source reconnect (SSH refusing at once); `after: 0`
+// fails at once. Told by the error itself, it is the failed reconnect with Retry, not the table's own error
+test("a reconnect that fails before any poll sees it still shows the reason and Retry, not the table's own error", async ({ page }) => {
+  const reason = "SSH connect failed: Connection refused (os error 61)";
+  await reconnect(page, { fail: reason, after: 0 });
+  await users(page).dblclick();
+  await expect(toast(page)).toContainText("Couldn't reconnect [DEV] shop_app through SSH");
+  await expect(toast(page).locator(".ui-err-text")).toHaveText(reason);
+  await expect(page.locator(".statusbar")).toContainText(`Couldn't reconnect [DEV] shop_app through SSH: ${reason}`);
+  await expect(page.locator(".statusbar")).not.toContainText("Read-only");
+  await expect(tableBody(page).getByText("Loading…", { exact: true })).toHaveCount(0);
+
+  await reconnect(page, null);
+  await toast(page).getByRole("button", { name: "Retry" }).click();
+  await expect(toast(page)).toHaveCount(0);
+  await expect(page.locator(".statusbar")).toContainText(/rows retrieved/);
+});
+
+test("an explorer list whose reconnect fails at once shows the reason and Retry too", async ({ page }) => {
+  await reconnect(page, { fail: "SSH connect failed: Connection refused (os error 61)", after: 0 });
+  await treeItem(page, "billing").click();
+  await page.keyboard.press("ArrowRight");
+  await expect(toast(page)).toContainText("Couldn't reconnect [DEV] shop_app through SSH");
+  await reconnect(page, null);
+  await toast(page).getByRole("button", { name: "Retry" }).click();
+  await expect(toast(page)).toHaveCount(0);
+  await expect(page.locator(".ws-explorer.on .tree-status")).toHaveCount(0);
+});
+
 test("an explorer list waiting on a reconnect shows only Loading… in the tree; Cancel ends it there too", async ({ page }) => {
   await reconnect(page, {});
   await treeItem(page, "billing").click();

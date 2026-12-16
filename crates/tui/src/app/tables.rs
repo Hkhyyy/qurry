@@ -99,7 +99,7 @@ impl App {
                 let r = r.map_err(app_err);
                 (pk, (names, loaded), r)
             },
-            move |a, (pk, (cols, loaded), r), seen| {
+            move |a, (pk, (cols, loaded), r)| {
                 // The status line's Size and Submit's hint read the columns from here, fresh on each load; when they couldn't be
                 // read, Size asks for them itself (status_items::table_cols)
                 if let Some(l) = loaded {
@@ -163,10 +163,8 @@ impl App {
                         }
                         tt.error = Some(e.clone());
                         a.status = e.clone();
-                        // It waited on a reconnect: if that failed (not the load itself), why, and r retries (the Message popup)
-                        if let Some(rc) = seen {
-                            a.reconnect_failed(&rc, &e, Some("table"));
-                        }
+                        // If its source couldn't reconnect (not the load itself): why, and r retries (the Message popup)
+                        a.reconnect_failed(&conn, &e, Some("table"));
                     }
                 }
                 if let Some(e) = tls_err {
