@@ -459,31 +459,42 @@ impl Backend for PgPool {
         }
         // READ ONLY: a local write from a function called by a view is refused, not just rolled back (nextval, INSERT in a function).
         // It doesn't stop what a function does on another connection (dblink): that needs a role without it (docs/mcp-security.md).
-        // The statement timeout so one slow table doesn't stall everything
-        let begin = |ms: u128| format!("BEGIN READ ONLY; SET LOCAL statement_timeout = '{ms}ms'");
+        // The statement timeout so one slow table doesn't stall everything: set on the session, once for the whole search and again
+        // only when the time left shortens it, and put back as it was at the end (FtsSession)
         // Dropped half-way (an MCP call cancelled, an error): closed, its statement cancelled on the server by the pid
-        let mut conn = ReadConn::new(self.acquire().await?, crate::db::Pool::Pg(self.clone()));
-        conn.id = sqlx::query_scalar::<_, i32>("select pg_catalog.pg_backend_pid()").fetch_one(&mut *conn).await? as i64;
+        let (mut conn, session) = FtsSession::open(self).await?;
         let started = Instant::now();
-        // The open transaction: its statement timeout, its tables so far, when it began
-        let mut tx: Option<(u128, usize, Instant)> = None;
+        // The session's statement timeout
+        let mut limit_ms = 0u128;
+        // The open transaction: its tables so far, when it began
+        let mut tx: Option<(usize, Instant)> = None;
         let mut left = tables.iter();
         for t in left.by_ref() {
             let Some(time) = fts_time_left(limits, started).map(|d| d.as_millis()) else {
                 report.not_searched.push(t.name());
                 break;
             };
-            match tx {
-                Some((ms, n, at)) if ms == time && n < FTS_TX_TABLES && at.elapsed() < FTS_TX_TIME => tx = Some((ms, n + 1, at)),
-                Some(_) => {
-                    conn.execute(format!("ROLLBACK; {}", begin(time)).as_str()).await?;
-                    tx = Some((time, 1, Instant::now()));
+            // A session setting changed in a transaction goes with its rollback, and one sent before a BEGIN in the same query
+            // string is taken into that transaction: it is set between transactions, in a round trip of its own
+            let set = time != limit_ms;
+            limit_ms = time;
+            tx = match tx {
+                Some((n, at)) if !set && n < FTS_TX_TABLES && at.elapsed() < FTS_TX_TIME => Some((n + 1, at)),
+                // The next transaction as READ ONLY as this one, in one statement (PostgreSQL 12)
+                Some(_) if !set && session.chain => {
+                    conn.execute("ROLLBACK AND CHAIN").await?;
+                    Some((1, Instant::now()))
                 }
-                None => {
-                    conn.execute(begin(time).as_str()).await?;
-                    tx = Some((time, 1, Instant::now()));
+                open => {
+                    let mut begin = if open.is_some() { "ROLLBACK; " } else { "" }.to_string();
+                    if set {
+                        conn.execute(format!("{begin}SET statement_timeout = '{time}ms'").as_str()).await?;
+                        begin.clear();
+                    }
+                    conn.execute(format!("{begin}BEGIN READ ONLY").as_str()).await?;
+                    Some((1, Instant::now()))
                 }
-            }
+            };
             let where_clause = t.conds.join(" OR ");
             let sql = format!("select * from {}.{} where {where_clause} limit {}", ident(&t.schema), ident(&t.table), r.limit.max(1));
             match crate::db::run_on(&mut conn, &sql, r.limit.max(1)).await {
@@ -509,8 +520,8 @@ impl Backend for PgPool {
         }
         report.not_searched.extend(left.map(FtsTable::name));
         // As an MCP read ends: what a function in a searched view left on the session goes too (a ROLLBACK with no transaction
-        // open, after a table that failed, is a warning)
-        end_read_only(conn).await;
+        // open, after a table that failed, is a warning), and the session's own statement timeout is back
+        session.end(conn).await;
         Ok(report)
     }
 
@@ -1020,9 +1031,48 @@ async fn reopen_read_only(conn: &mut sqlx::PgConnection) -> AppResult<()> {
 /// Roll back, and release what a rollback leaves on the session: advisory locks a function took (#265; the guard refuses the
 /// pg_advisory_* calls themselves). Settings, temporary tables and LISTEN go with the rollback. One round trip; the connection
 /// goes back to the pool only when it worked
-async fn end_read_only(mut conn: ReadConn<sqlx::Postgres>) {
-    if conn.execute("ROLLBACK; SELECT pg_catalog.pg_advisory_unlock_all()").await.is_ok() {
+async fn end_read_only(conn: ReadConn<sqlx::Postgres>) {
+    end_read_only_with(conn, "").await
+}
+
+/// end_read_only with `set` (SET statements, each ending in "; ") run after the rollback, in the same round trip
+async fn end_read_only_with(mut conn: ReadConn<sqlx::Postgres>, set: &str) {
+    if conn.execute(format!("ROLLBACK; {set}SELECT pg_catalog.pg_advisory_unlock_all()").as_str()).await.is_ok() {
         conn.keep().await;
+    }
+}
+
+/// What a full-text search sets on its session and how it leaves it (#270): the statement timeout is set on the session, not in
+/// each transaction, and put back as it was at the end
+struct FtsSession {
+    /// The session's statement_timeout before the search, as the server writes it ("0", "15s")
+    was: String,
+    /// The server has ROLLBACK AND CHAIN (PostgreSQL 12)
+    chain: bool,
+}
+
+impl FtsSession {
+    /// A search's connection from the pool, with its pid (read_limit stops the statement by it)
+    async fn open(pool: &PgPool) -> AppResult<(ReadConn<sqlx::Postgres>, FtsSession)> {
+        let mut conn = ReadConn::new(pool.acquire().await?, crate::db::Pool::Pg(pool.clone()));
+        let (pid, was, version): (i32, String, i32) = sqlx::query_as(
+            "select pg_catalog.pg_backend_pid(), pg_catalog.current_setting('statement_timeout'), pg_catalog.current_setting('server_version_num')::int",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        conn.id = pid as i64;
+        Ok((conn, FtsSession { was, chain: version >= 120000 }))
+    }
+
+    /// end_read_only, with the statement timeout put back. A value that isn't a plain one (the server never writes one) closes
+    /// the connection instead
+    async fn end(&self, mut conn: ReadConn<sqlx::Postgres>) {
+        if self.was.is_empty() || !self.was.chars().all(|c| c.is_ascii_alphanumeric()) {
+            // Closed when dropped; nothing runs on it, so no cancel either
+            conn.id = 0;
+            return;
+        }
+        end_read_only_with(conn, &format!("SET statement_timeout = '{}'; ", self.was)).await
     }
 }
 
@@ -1226,6 +1276,68 @@ mod tests {
         assert_eq!(fts_cond("b", false, &req("contains", "a\\b")), "\"b\"::text like E'%a\\\\\\\\b%'");
         // Without a backslash the literal is unchanged
         assert_eq!(fts_cond("b", false, &req("matches", "it's")), "\"b\"::text = 'it''s'");
+    }
+
+    /// A full-text search of many tables sets its statement timeout once, on the session, and ends a transaction and begins the
+    /// next in one statement (ROLLBACK AND CHAIN), as READ ONLY as the first (#270: BEGIN and SET LOCAL every 50 tables before).
+    /// The time limit holds in a chained transaction, and the session's own statement timeout is back on the pooled connection.
+    /// Counted on the server (pg_stat_statements, in a database of its own). QURRY_TEST_PG=… (with pg_stat_statements loaded)
+    /// cargo test -p qurry-core full_text_search_sets_its_limit_once -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn full_text_search_sets_its_limit_once() {
+        use crate::backend::Backend;
+        let Some(mut s) = crate::testenv::pg() else { return };
+        let crate::db::Pool::Pg(admin) = crate::db::connect(&s.cfg, s.password.as_deref()).await.expect("connect") else { unreachable!() };
+        admin.execute("drop database if exists qurry_fts_once").await.unwrap();
+        admin.execute("create database qurry_fts_once").await.unwrap();
+        s.cfg.database = "qurry_fts_once".into();
+        s.cfg.options.startup_script = "SET statement_timeout = '123s'".into();
+        let crate::db::Pool::Pg(p) = crate::db::connect(&s.cfg, s.password.as_deref()).await.expect("connect") else { unreachable!() };
+        sqlx::raw_sql(
+            "create extension if not exists pg_stat_statements; \
+             create schema s; \
+             do $$ begin for i in 100..219 loop execute format('create table s.t%s (id int, body text)', i); end loop; \
+                         for i in 100..159 loop execute format('create table s.v%s (id int, body text)', i); end loop; end $$; \
+             insert into s.t150 values (1, 'a needle'); \
+             create sequence s.hits; \
+             create function s.hit() returns bigint language sql volatile as 'select nextval(''s.hits'')'; \
+             create view s.u_slow as select 'needle'::text as body, (select 1 from pg_sleep(30)) as z; \
+             create view s.w_write as select 'needle'::text as body, s.hit() as n",
+        )
+        .execute(&p)
+        .await
+        .unwrap();
+        let calls = async |like: &str| -> i64 {
+            let sql = "select coalesce(sum(calls), 0)::int8 from pg_stat_statements where dbid = (select oid from pg_database where datname = current_database()) and query ilike $1";
+            sqlx::query_scalar(sql).bind(like).fetch_one(&p).await.unwrap()
+        };
+        let before = [calls("BEGIN READ ONLY%").await, calls("SET statement_timeout%").await, calls("SET LOCAL%").await];
+        let r: FtsRequest = serde_json::from_value(serde_json::json!({ "text": "needle", "mode": "contains", "matchCase": false, "columns": "text", "schemas": ["s"], "limit": 10 })).unwrap();
+        let report = p.full_text_search(&r, &Default::default()).await.unwrap();
+        assert_eq!(report.hits.iter().map(|h| h.table.as_str()).collect::<Vec<_>>(), ["t150"]);
+        assert_eq!(report.searched, 180);
+        // In chained transactions (the 121st table, and the 61st after the BEGIN that follows it): the slow view is stopped at
+        // the time limit, the view that calls nextval is refused
+        assert_eq!(report.timed_out, ["s.u_slow"]);
+        assert_eq!(report.failed.iter().map(|f| f.0.as_str()).collect::<Vec<_>>(), ["s.w_write"]);
+        assert!(!sqlx::query_scalar::<_, bool>("select is_called from s.hits").fetch_one(&p).await.unwrap(), "nextval ran");
+        let after = [calls("BEGIN READ ONLY%").await, calls("SET statement_timeout%").await, calls("SET LOCAL%").await];
+        // A BEGIN at the start and after the table that timed out; the timeout set at the start and put back at the end
+        assert_eq!([after[0] - before[0], after[1] - before[1], after[2] - before[2]], [2, 2, 0]);
+        assert!(calls("ROLLBACK AND CHAIN").await >= 3);
+        // Every connection of the pool, the search's among them, has the session's timeout back
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let mut all = Vec::new();
+        for _ in 0..p.size() {
+            all.push(p.acquire().await.unwrap());
+        }
+        for c in &mut all {
+            assert_eq!(sqlx::query_scalar::<_, String>("show statement_timeout").fetch_one(&mut **c).await.unwrap(), "123s");
+        }
+        drop(all);
+        p.close().await;
+        admin.execute("drop database qurry_fts_once").await.unwrap();
     }
 }
 
