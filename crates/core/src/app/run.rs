@@ -597,7 +597,7 @@ impl AppState {
     }
 
     /// Whether a source's object lists go into the search cache on disk: not Redis keys, nothing of a temporary source
-    fn cached(&self, pool: &Pool, id: &str) -> bool {
+    pub(super) fn cached(&self, pool: &Pool, id: &str) -> bool {
         !matches!(pool, Pool::Redis(..)) && !self.store.is_temporary(split_target(id).0)
     }
 
@@ -756,14 +756,6 @@ impl AppState {
     pub async fn object_ddl(&self, id: String, schema: String, name: String, kind: String) -> AppResult<String> {
         let (schema, name, kind) = (&schema, &name, &kind);
         with_pool(self, &id, |p| async move { crate::meta::object_ddl(&p, schema, name, kind).await }).await
-    }
-
-    pub async fn completion_meta(&self, id: String) -> AppResult<Vec<crate::meta::CompletionTable>> {
-        let (pool, r) = with_pool(self, &id, |p| async move { crate::meta::completion_meta(&p).await.map(|r| (p, r)) }).await?;
-        if self.cached(&pool, &id) {
-            crate::search_cache::save_columns(&self.store.dir(), &id, &r);
-        }
-        Ok(r)
     }
 }
 

@@ -264,6 +264,8 @@ async fn close_all(state: &AppState, id: &str, lost: Option<&str>, dead: bool) -
         crate::log!("[qurry] closed {id}{why}: {} pool(s), {} console session(s){}", removed.len(), tabs.len(), if tunnel { ", the tunnel" } else { "" });
     }
     state.last_ping.lock().unwrap().retain(|k, _| !belongs(k, id));
+    // Its schemas may change before it connects again
+    state.forget_completion(id);
     tabs
 }
 
@@ -522,7 +524,7 @@ async fn redis_db(state: &AppState, id: &str, stale: Option<u64>) -> AppResult<P
 /// The other id of the database `id` connects to: a PostgreSQL or MySQL source's default database is reached as `id` and as
 /// `id::<default>` (the tree, and a console or the search cache), which were two pools and two sets of logins (#268). Both ids
 /// hold the same pool (open_pool, keep_pool); a disconnect closes it under both (close_all takes the source's id)
-fn alias(cfg: &ConnectionConfig, id: &str) -> Option<String> {
+pub(super) fn alias(cfg: &ConnectionConfig, id: &str) -> Option<String> {
     if !matches!(cfg.kind, store::DbKind::Postgres | store::DbKind::Mysql) {
         return None;
     }

@@ -9,6 +9,7 @@ mod errors;
 mod explorer;
 mod keymap;
 mod marks;
+mod metadata_reuse;
 mod notices;
 mod pending;
 mod perf;

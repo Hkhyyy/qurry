@@ -209,6 +209,7 @@ pub fn run() {
             commands::rag_build,
             commands::rag_search,
             commands::completion_meta,
+            commands::forget_completion,
             commands::column_hints,
             commands::object_ddl,
             commands::fetch_more,
