@@ -1019,7 +1019,9 @@ pub struct App {
     pub drag_pos: (u16, u16),
     /// Autocomplete metadata (target → tables·columns)
     pub completion: HashMap<String, Arc<complete::Meta>>,
-    completion_loading: HashSet<String>,
+    pub(crate) completion_loading: HashSet<String>,
+    /// Each source's completion generation (#287): forget_completion moves it on, and a load that started before lands unused
+    completion_gen: HashMap<String, u64>,
     /// Each PostgreSQL database's schemas by target (#281): its explorer row's "n of m" and its expanded schemas. Read on connect
     /// for every shown database (explorer.rs read_shown_schemas)
     pub schema_lists: HashMap<String, Vec<qurry_core::meta::SchemaInfo>>,
@@ -1098,6 +1100,9 @@ pub struct App {
     /// Tests only: answers a count of all rows (App::count_rows) instead of the core, given the tab's session id
     #[cfg(test)]
     pub fake_count: Option<FakeCount>,
+    /// Tests only: answers a completion metadata load (App::load_completion) instead of the core, given the target
+    #[cfg(test)]
+    pub fake_completion: Option<FakeCompletion>,
     /// Tests only: every command run_action ran, in order (tests/actions.rs checks keys reach the right one)
     #[cfg(test)]
     pub ran: Vec<Action>,
@@ -1113,6 +1118,8 @@ pub struct App {
 pub type FakeDb = fn(&str) -> Result<QueryResult, String>;
 /// Tests only (App::fake_count): a count of all rows, given the tab's session id
 pub type FakeCount = fn(&str) -> Result<u64, String>;
+/// Tests only (App::fake_completion): a target's completion metadata
+pub type FakeCompletion = fn(&str) -> Result<Vec<qurry_core::meta::CompletionTable>, String>;
 
 /// Palette search score (qurry_shared::fuzzy with the TUI's scoring); None = no match
 pub fn fuzzy(q: &str, text: &str) -> Option<i64> {
@@ -1182,6 +1189,7 @@ impl App {
             drag_pos: (0, 0),
             completion: HashMap::new(),
             completion_loading: HashSet::new(),
+            completion_gen: HashMap::new(),
             schema_lists: HashMap::new(),
             schemas_reading: HashSet::new(),
             schemas_lost: HashSet::new(),
@@ -1213,6 +1221,8 @@ impl App {
             fake_more: None,
             #[cfg(test)]
             fake_count: None,
+            #[cfg(test)]
+            fake_completion: None,
             #[cfg(test)]
             ran: vec![],
             import_home: qurry_core::import::home(),

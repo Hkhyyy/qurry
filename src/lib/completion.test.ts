@@ -4,6 +4,7 @@
  * The TUI side of the same corpus is checked in crates/shared (goldens/completion/tui.json).
  */
 import { describe, expect, it, vi } from "vitest";
+import type { CompletionTable } from "./api";
 import corpus from "../../crates/shared/tests/corpus/suggest.json";
 import assist from "../../crates/shared/tests/corpus/assist.json";
 import golden from "../../crates/shared/tests/goldens/completion/gui.json";
@@ -50,6 +51,7 @@ let current: Case | undefined;
 vi.mock("./api", () => ({
   meta: {
     completion: async (id: string) => (id === "assist" ? assist.tables : corpus.tables),
+    forgetCompletion: () => {},
     hints: async (_id: string, req: { keys: boolean; pairs: boolean }) => {
       asked.push(req);
       const mode = req.pairs ? "pairs" : req.keys ? "keys" : "values";
@@ -178,5 +180,45 @@ describe("console assist (GUI)", () => {
     expect(mk.message).toMatch(/^Unknown column "nme" — ⌥↩ for the closest names \(user_name\)\. If it was just created, refresh the data source/);
     const r = actionProviders.get("pgsql").provideCodeActions(m, null, { markers: [mk] });
     expect(r.actions.map((a: any) => [a.title, a.edit.edits[0].textEdit.text])).toEqual([["Change to user_name", "user_name"]]);
+  });
+
+  // #286: a CREATE with no name yet read a token past the end in the shared engine, which throws through WASM
+  it("reads a CREATE still being typed and keeps completing", async () => {
+    const { bindModel } = await import("./completion");
+    for (const [i, typed] of ["create table ", "create table if not exists ", "create or replace view ", "create table s.", "create temporary table"].entries()) {
+      for (const lang of ["pgsql", "mysql"]) {
+        const uri = `inmemory://assist/create-${lang}-${i}`;
+        // The CREATE last: the engine reads past it
+        const text = `select nme from us;\n${typed}`;
+        const m = { ...model(uri, text), getLanguageId: () => lang };
+        models.set(uri, m);
+        bindModel(uri, "assist", "");
+        await vi.waitFor(() => expect(markers.get(uri)?.map((x) => x.message.split(".")[0])).toEqual(['Unknown table "us"']));
+        const r = await providers.get(lang).provideCompletionItems(m, { lineNumber: 1, column: 19 }, { triggerKind: 0 });
+        expect(r.suggestions.map((x: any) => x.label.label ?? x.label)).toContain("users");
+        const end = { lineNumber: 2, column: typed.length + 1 };
+        await providers.get(lang).provideCompletionItems(m, end, { triggerKind: 0 });
+        await signatureProviders.get(lang).provideSignatureHelp(m, end);
+      }
+    }
+  });
+
+  // #287: a request waiting on a load that was under way when the source was forgotten (Refresh, a schema change) gets the list
+  // read after it, not the old one (whose index is freed)
+  it("drops a load under way when the source is forgotten", async () => {
+    const { meta } = await import("./api");
+    const { bindModel, invalidateCompletion } = await import("./completion");
+    invalidateCompletion("assist");
+    let release!: (v: CompletionTable[]) => void;
+    vi.spyOn(meta, "completion").mockImplementationOnce(() => new Promise((r) => (release = r)));
+    const uri = "inmemory://assist/forgotten";
+    const { text, position } = at("select * from ‸");
+    bindModel(uri, "assist", "");
+    const asked = providers.get("pgsql").provideCompletionItems(model(uri, text), position, { triggerKind: 0 });
+    invalidateCompletion("assist");
+    release([{ schema: "public", name: "stale_table", columns: [["id", "int8"]] }]);
+    const labels = (await asked).suggestions.map((x: any) => x.label.label ?? x.label);
+    expect(labels).toContain("users");
+    expect(labels).not.toContain("stale_table");
   });
 });
