@@ -3,6 +3,7 @@
 //! of a key (the browser, Go to DDL) use the same limits in pages (redis_paged, #269); what a person types in the console isn't limited
 use crate::db::QueryResult;
 use crate::error::{AppError, AppResult};
+use crate::guard::REDIS_WALK_MAX;
 use crate::redisdb::{element_count, memory_usage, per_key, value_size, RedisConn};
 use base64::Engine;
 use redis::Value as RV;
@@ -12,9 +13,8 @@ use serde_json::{json, Value};
 pub const READ_MAX_BYTES: i64 = 4 << 20;
 /// Longest value (string, element, field, member) an MCP answer carries; longer ones are cut and marked
 pub const VALUE_MAX: usize = 64 << 10;
-/// Collections up to this many elements are measured exactly (MEMORY USAGE … SAMPLES 0 walks each element); bigger ones from
-/// MEMORY_SAMPLES elements, so the server isn't walked whole for a read of a few
-const EXACT_ELEMENTS: i64 = 10_000;
+/// Collections up to guard::REDIS_WALK_MAX elements are measured exactly (MEMORY USAGE … SAMPLES 0 walks each element); bigger
+/// ones from MEMORY_SAMPLES elements, so the server isn't walked whole for a read of a few
 const MEMORY_SAMPLES: u32 = 1000;
 
 pub(crate) fn mb(n: i64) -> String {
@@ -27,7 +27,7 @@ async fn part_bytes(m: &RedisConn, key: &[u8], count: &str, elements: i64, repea
     if n <= 0 || elements <= 0 {
         return Ok(0);
     }
-    let usage = memory_usage(m, key, if n <= EXACT_ELEMENTS { 0 } else { MEMORY_SAMPLES }).await?;
+    let usage = memory_usage(m, key, if n <= REDIS_WALK_MAX { 0 } else { MEMORY_SAMPLES }).await?;
     Ok(share(usage, elements, n, repeats))
 }
 
@@ -40,15 +40,14 @@ fn share(usage: i64, elements: i64, n: i64, repeats: bool) -> i64 {
     (usage as i128 * elements as i128 / n as i128).min(i64::MAX as i128) as i64
 }
 
-/// Bytes of the strings and hash fields the command reads (GET, GETRANGE, MGET, JSON.GET, JSON.MGET, HGET, HMGET)
+/// Bytes of the strings and hash fields the command reads (GET, GETRANGE, MGET, JSON.GET, JSON.MGET, HGET, HMGET), and of the
+/// strings BITCOUNT and BITPOS go through on the server (#270: 11 ms for 64 MB)
 async fn value_bytes(m: &RedisConn, cmd: &str, raw: &[Vec<u8>], rest: &[String]) -> AppResult<i64> {
-    let num = |i: usize| rest.get(i).and_then(|a| a.parse::<i64>().ok());
     let one = || raw.get(..1).unwrap_or(&[]);
     Ok(match cmd {
-        // A bounded range reads at most that much, whatever the string's length
-        "GETRANGE" => match (num(1), num(2)) {
-            (Some(a), Some(b)) if a >= 0 && b >= a => b - a + 1,
-            _ => sum_strlen(m, one()).await?,
+        "GETRANGE" | "BITCOUNT" | "BITPOS" => match range_bytes(rest, if cmd == "BITPOS" { 2 } else { 1 }) {
+            Some(n) => n,
+            None => sum_strlen(m, one()).await?,
         },
         "GET" => sum_strlen(m, one()).await?,
         "MGET" => sum_strlen(m, raw).await?,
@@ -72,6 +71,17 @@ async fn value_bytes(m: &RedisConn, cmd: &str, raw: &[Vec<u8>], rest: &[String])
     })
 }
 
+/// Bytes a bounded range reads (start and end at `i` of `rest`; a trailing BIT counts them in bits), whatever the string's
+/// length. None when it depends on the length (a negative index, no end)
+fn range_bytes(rest: &[String], i: usize) -> Option<i64> {
+    let num = |i: usize| rest.get(i).and_then(|a| a.parse::<i64>().ok());
+    let bits = rest.len() > i + 2 && rest.last().is_some_and(|a| a.eq_ignore_ascii_case("BIT"));
+    match (num(i), num(i + 1)) {
+        (Some(a), Some(b)) if a >= 0 && b >= a => Some(if bits { (b - a) / 8 + 1 } else { b - a + 1 }),
+        _ => None,
+    }
+}
+
 /// STRLEN of the keys that are strings (MGET returns nil for the others): TYPE, then STRLEN, each in one round trip
 async fn sum_strlen(m: &RedisConn, keys: &[Vec<u8>]) -> AppResult<i64> {
     let types = per_key(m, keys, &["TYPE"]).await?;
@@ -83,6 +93,7 @@ async fn sum_strlen(m: &RedisConn, keys: &[Vec<u8>]) -> AppResult<i64> {
 fn instead(cmd: &str) -> &'static str {
     match cmd {
         "GET" | "GETRANGE" | "MGET" | "JSON.GET" | "JSON.MGET" => "read a part with GETRANGE key start end, or a preview with redis_get",
+        "BITCOUNT" | "BITPOS" => "give a byte range (BITCOUNT key start end, BITPOS key bit start end)",
         c if c.starts_with('H') => "ask for fewer fields (HSTRLEN key field gives a value's size), or HSCAN with a small COUNT",
         _ => "ask for fewer elements (a smaller range, COUNT or LIMIT), or a preview with redis_get",
     }
@@ -94,6 +105,7 @@ fn instead(cmd: &str) -> &'static str {
 /// rest = the same as text
 pub(crate) async fn check_budget(m: &RedisConn, cmd: &str, raw: &[Vec<u8>], rest: &[String]) -> AppResult<()> {
     use crate::guard::REDIS_STRICT_MAX;
+    check_walk(m, cmd, raw, rest).await?;
     let mut bytes = 0i64;
     if let Some(c) = crate::guard::redis_size_check(cmd, rest) {
         let keys: Vec<&[u8]> = c.keys.iter().map(|&i| raw[i].as_slice()).collect();
@@ -117,13 +129,28 @@ pub(crate) async fn check_budget(m: &RedisConn, cmd: &str, raw: &[Vec<u8>], rest
     Ok(())
 }
 
+/// Reads that walk a collection without returning it (guard::redis_walk_check): the smallest of the keys it names, at most
+/// REDIS_WALK_MAX elements
+async fn check_walk(m: &RedisConn, cmd: &str, raw: &[Vec<u8>], rest: &[String]) -> AppResult<()> {
+    let Some(w) = crate::guard::redis_walk_check(cmd, rest) else { return Ok(()) };
+    let mut least: Option<i64> = None;
+    for &i in &w.keys {
+        let n = element_count(m, w.count, &raw[i]).await?;
+        least = Some(least.map_or(n, |l| l.min(n)));
+    }
+    match least {
+        Some(n) if n > REDIS_WALK_MAX => Err(AppError::Msg(format!("{cmd} would walk {n} elements on the server — at most {REDIS_WALK_MAX} in read-only mode; use {}", w.instead))),
+        _ => Ok(()),
+    }
+}
+
 /// The elements of a collection key redis_get may read within READ_MAX_BYTES: `limit`, or fewer when they are big. None of them
 /// fits: refused, with the key's size
 pub(crate) async fn elements_within_budget(m: &RedisConn, key: &[u8], ty: &str, length: i64, limit: usize) -> AppResult<usize> {
     if length <= 0 {
         return Ok(limit);
     }
-    let usage = memory_usage(m, key, if length <= EXACT_ELEMENTS { 0 } else { MEMORY_SAMPLES }).await?;
+    let usage = memory_usage(m, key, if length <= REDIS_WALK_MAX { 0 } else { MEMORY_SAMPLES }).await?;
     let fit = (READ_MAX_BYTES as i128 * length as i128 / usage.max(1) as i128).min(limit as i128) as usize;
     if fit == 0 {
         return Err(AppError::Msg(format!(
@@ -498,6 +525,85 @@ pub(crate) mod tests {
             read(within).await.unwrap_or_else(|e| panic!("{within}: {e}"));
         }
         let _: () = redis::cmd("DEL").arg(&keys[..]).query_async(&mut c).await.unwrap();
+    }
+
+    /// #270: reads that walk 200,000 elements on the server without returning them are refused with what to send instead, their
+    /// bounded forms run, and a big redis_scan is sent as SCANs of at most COUNT 1000. Own qurry:walk:* keys in db9
+    #[tokio::test]
+    #[ignore]
+    async fn mcp_reads_walk_at_most_ten_thousand_elements() {
+        let Some((st, m)) = state("db9").await else { return };
+        let mut c = m.clone();
+        let keys = ["qurry:walk:h", "qurry:walk:s1", "qurry:walk:s2", "qurry:walk:l", "qurry:walk:g", "qurry:walk:str", "qurry:walk:small"];
+        let fill = "for i = 1, 200000 do redis.call('HSET', KEYS[1], 'f'..i, 'v') redis.call('SADD', KEYS[2], 'a'..i) redis.call('SADD', KEYS[3], 'b'..i) \
+            redis.call('RPUSH', KEYS[4], 'e'..i) redis.call('GEOADD', KEYS[5], -179 + (i % 3580) / 10, -84 + math.floor(i / 3580) * 3, 'g'..i) end \
+            redis.call('SETRANGE', KEYS[6], 67108863, 'x') for i = 1, 10 do redis.call('SADD', KEYS[7], 'a'..i) end \
+            for i = 1, 6000 do redis.call('SET', 'qurry:walk:k:'..i, 'v') end return 1";
+        let clean = "for i = 1, 6000 do redis.call('DEL', 'qurry:walk:k:'..i) end return redis.call('DEL', unpack(KEYS))";
+        let _: i64 = redis::cmd("EVAL").arg(clean).arg(keys.len()).arg(&keys[..]).query_async(&mut c).await.unwrap();
+        let _: () = redis::cmd("EVAL").arg(fill).arg(keys.len()).arg(&keys[..]).query_async(&mut c).await.unwrap();
+        let read = |s: &str| st.run_read_only("rd::db9".into(), s.to_string(), 100);
+        for (over, says) in [
+            ("MEMORY USAGE qurry:walk:h SAMPLES 0", "SAMPLES from 1 to 10000"),
+            ("SINTERCARD 2 qurry:walk:s1 qurry:walk:s2 LIMIT 1000", "would walk 200000 elements"),
+            ("SINTERCARD 2 qurry:walk:s1 qurry:walk:s1", "would walk 200000 elements"),
+            ("LPOS qurry:walk:l nomatch", "use MAXLEN"),
+            ("LPOS qurry:walk:l nomatch MAXLEN 0", "MAXLEN from 1 to 10000"),
+            ("GEOSEARCH qurry:walk:g FROMLONLAT 0 0 BYRADIUS 20000 km COUNT 10", "use ANY"),
+            ("BITCOUNT qurry:walk:str", "give a byte range"),
+            ("BITPOS qurry:walk:str 1", "give a byte range"),
+            ("XPENDING qurry:walk:x g - + 5000", "a count of at most 1000"),
+            ("LOLWUT VERSION 6 1000 1000", "without options"),
+        ] {
+            let e = read(over).await.unwrap_err().to_string();
+            assert!(e.contains(says), "{over}: {e}");
+            assert!(st.execute_batch_prepared("rd::db9".into(), vec![over.into()]).await.is_err(), "execute {over}");
+        }
+        for (within, want) in [
+            ("SINTERCARD 2 qurry:walk:s1 qurry:walk:small", json!(10)),
+            ("LPOS qurry:walk:l e9000 MAXLEN 10000", json!(8999)),
+            ("LPOS qurry:walk:l nomatch MAXLEN 10000", Value::Null),
+            ("BITCOUNT qurry:walk:str 0 1048575", json!(0)),
+            ("BITCOUNT qurry:walk:str 67108863 67108863", json!(4)),
+        ] {
+            let r = read(within).await.unwrap_or_else(|e| panic!("{within}: {e}"));
+            assert_eq!(r.rows[0][0], want, "{within}");
+        }
+        for within in ["MEMORY USAGE qurry:walk:h SAMPLES 10000", "MEMORY USAGE qurry:walk:h", "GEOSEARCH qurry:walk:g FROMLONLAT 0 0 BYRADIUS 20000 km COUNT 10 ANY"] {
+            read(within).await.unwrap_or_else(|e| panic!("{within}: {e}"));
+        }
+        // redis_scan of 5000: SCANs of COUNT 1000, seen by MONITOR on a connection of the test's own
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let mut mon = tokio::io::BufReader::new(tokio::net::TcpStream::connect(std::env::var("QURRY_TEST_REDIS").unwrap()).await.unwrap());
+        mon.get_mut().write_all(b"MONITOR\r\n").await.unwrap();
+        let mut ok = String::new();
+        mon.read_line(&mut ok).await.unwrap();
+        let (_, found) = st.redis_scan_read_only("rd::db9".into(), "0".into(), "qurry:walk:k:*".into(), 5000, None).await.unwrap();
+        assert!(found.len() >= 5000, "{}", found.len());
+        let _: () = redis::cmd("ECHO").arg("qurry:walk:done").query_async(&mut c).await.unwrap();
+        let mut counts = vec![];
+        loop {
+            let mut line = String::new();
+            mon.read_line(&mut line).await.unwrap();
+            if line.contains("\"qurry:walk:done\"") {
+                break;
+            }
+            if line.contains("\"SCAN\"") && line.contains("\"qurry:walk:k:*\"") {
+                counts.push(line.rsplit("\"COUNT\" \"").next().unwrap().trim().trim_end_matches('"').to_string());
+            }
+        }
+        assert!(counts.len() > 1 && counts.iter().all(|n| n == "1000"), "{counts:?}");
+        let _: i64 = redis::cmd("EVAL").arg(clean).arg(keys.len()).arg(&keys[..]).query_async(&mut c).await.unwrap();
+    }
+
+    /// GETRANGE, BITCOUNT and BITPOS with a bounded range read that much (#270); otherwise the string is measured
+    #[test]
+    fn a_bounded_range_reads_its_bytes() {
+        let r = |line: &str, i| range_bytes(&line.split_whitespace().map(String::from).collect::<Vec<_>>(), i);
+        assert_eq!([r("k 0 99", 1), r("k 0 99 BYTE", 1), r("k 0 7999 bit", 1), r("k 1 0 1023 BIT", 2), r("k 1 5 5", 2)], [Some(100), Some(100), Some(1000), Some(128), Some(1)]);
+        for (line, i) in [("k", 1), ("k 0 -1", 1), ("k -100 -1", 1), ("k 5 2", 1), ("k 1", 2), ("k 1 0", 2), ("k 1 0 -1", 2), ("k x 9", 1)] {
+            assert_eq!(r(line, i), None, "{line}");
+        }
     }
 
     /// At most all of the key's memory, unless the elements repeat (SRANDMEMBER k -1000 of a key of 100)
