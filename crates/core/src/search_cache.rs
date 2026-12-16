@@ -59,9 +59,18 @@ pub fn save_columns(base: &Path, target: &str, v: &[CompletionTable]) {
     save(base, target, "columns", &v);
 }
 
+/// How long a saved object list is taken as current: connecting doesn't read it again (AppState::warm_search_cache), and MCP's
+/// search_objects answers from it (AppState::object_index_cached)
+pub const FRESH: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// Whether the object list was saved within age
 pub fn is_fresh(base: &Path, target: &str, age: std::time::Duration) -> bool {
     std::fs::metadata(file(base, target, "objects")).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|e| e < age)
+}
+
+/// The saved object list of one target, if there is one that reads
+pub fn load_objects(base: &Path, target: &str) -> Option<Vec<IndexEntry>> {
+    std::fs::read(file(base, target, "objects")).ok().and_then(|b| serde_json::from_slice(&b).ok())
 }
 
 fn read<T: for<'de> Deserialize<'de>>(p: &Path) -> Vec<T> {

@@ -149,7 +149,8 @@ impl Server {
                 }
                 continue;
             }
-            match st.object_index(target).await {
+            // From the search cache the apps keep, when it was saved within 10 minutes (#270); read and saved there otherwise
+            match st.object_index_cached(target).await {
                 Ok(es) => {
                     for x in es {
                         let full = format!("{}.{}", x.schema, x.name);
@@ -211,6 +212,77 @@ mod tests {
         assert_eq!(tried(&one), ["Dev"], "its databases are listed first: {one}");
         assert!(one.get("notes").is_none(), "{one}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// #270: search_objects answers from the apps' search cache while it is fresh (no login: these servers refuse), each source with
+    /// its own objects; a hidden source's cached objects never show, over all sources or by name
+    #[tokio::test]
+    async fn search_objects_answers_from_the_fresh_search_cache() {
+        use serde_json::json;
+        let refusing = |id: &str, name: &str, mcp: &str| {
+            let mut s = super::super::tests::source(id, name, Some(mcp), false);
+            (s.config.host, s.config.port, s.config.database) = ("127.0.0.1".into(), 1, "app".into());
+            s
+        };
+        let (mut server, dir) = super::super::tests::server_with(&[refusing("1", "Dev", "read"), refusing("2", "Stage", "read"), refusing("3", "Payroll", "off")]);
+        std::sync::Arc::get_mut(&mut server.state).unwrap().mcp = true;
+        let entry = |n: &str| qurry_core::meta::IndexEntry { schema: "public".into(), name: n.into(), kind: "table".into() };
+        for (t, n) in [("1::app", "orders_dev"), ("2::app", "orders_stage"), ("3::app", "orders_salaries")] {
+            qurry_core::search_cache::save_objects(&server.state.store.dir(), t, &[entry(n)]);
+        }
+        let all = server.search_objects(&json!({ "query": "orders" })).await.unwrap();
+        assert_eq!(all["errors"], json!([]), "{all}");
+        let mut found: Vec<(String, String)> = all["matches"].as_array().unwrap().iter().map(|m| (m["data_source"].as_str().unwrap().into(), m["name"].as_str().unwrap().into())).collect();
+        found.sort();
+        assert_eq!(found, [("Dev".to_string(), "orders_dev".to_string()), ("Stage".into(), "orders_stage".into())]);
+        let one = server.search_objects(&json!({ "query": "orders", "data_source": "Stage", "database": "app" })).await.unwrap();
+        assert_eq!((one["matches"].as_array().unwrap().len(), one["matches"][0]["name"].clone()), (1, json!("orders_stage")), "{one}");
+        let hidden = server.search_objects(&json!({ "query": "orders", "data_source": "Payroll" })).await.unwrap_err();
+        assert!(hidden.contains("not shared with MCP"), "{hidden}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// #270 on a real server: the first search_objects reads the catalog and fills the cache; the next one answers from it (a
+    /// table dropped meanwhile is still listed); once the list is older than 10 minutes, the catalog is read again
+    async fn search_reads_the_catalog_once(server: Option<qurry_core::testenv::Server>) {
+        use serde_json::json;
+        let Some(server) = server else { return };
+        let (srv, dir) = super::super::tests::server_with(&[]);
+        let mut cfg = server.cfg;
+        (cfg.id, cfg.name, cfg.options.mcp) = ("cs".into(), "Demo Cache".into(), Some("read".into()));
+        srv.state.save_connection(cfg, server.password, None).await.unwrap();
+        let run = |q: &str| srv.state.run_query("cs".into(), q.into(), None, None);
+        run("drop table if exists qurry_mcp_cached_t").await.unwrap();
+        run("create table qurry_mcp_cached_t (id int)").await.unwrap();
+        let found = async || {
+            let r = srv.search_objects(&json!({ "query": "qurry_mcp_cached_t", "data_source": "Demo Cache" })).await.unwrap();
+            assert_eq!(r["errors"], json!([]), "{r}");
+            r["matches"].as_array().unwrap().iter().any(|m| m["name"] == "qurry_mcp_cached_t")
+        };
+        assert!(found().await, "read from the server");
+        run("drop table qurry_mcp_cached_t").await.unwrap();
+        assert!(found().await, "answered from the cache");
+        let old = std::time::SystemTime::now() - qurry_core::search_cache::FRESH;
+        for e in std::fs::read_dir(dir.join("search-cache")).unwrap().flatten() {
+            std::fs::File::options().write(true).open(e.path()).unwrap().set_modified(old).unwrap();
+        }
+        assert!(!found().await, "read again once older than FRESH");
+        srv.state.disconnect("cs".into()).await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// QURRY_TEST_PG=host:port:user:db cargo test -p qurry-mcp pg_search_reads_the_catalog_once -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn pg_search_reads_the_catalog_once() {
+        search_reads_the_catalog_once(qurry_core::testenv::pg()).await;
+    }
+
+    /// QURRY_TEST_MY=host:port:user:password:db cargo test -p qurry-mcp mysql_search_reads_the_catalog_once -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn mysql_search_reads_the_catalog_once() {
+        search_reads_the_catalog_once(qurry_core::testenv::my()).await;
     }
 
     /// No MCP tool writes data sources (connections.json): so none can set or change a password command, which runs a program
