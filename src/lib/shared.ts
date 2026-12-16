@@ -282,6 +282,8 @@ const api = {
   joinStatements: (kind: DbKind, edit: JoinEdit, rows: (string | null)[][], edits: [number, number, string | null][]): string[] => wasm.joinStatements(kind, edit, rows, edits),
   /** Under a failed Submit: what happened and the SQL to copy when its new row's key sequence is behind (qurry_shared::errors::sequence_behind) */
   sequenceBehind: (kind: DbKind, error: string, schema: string, table: string, filled: string[]): { text: string; sql: string } | undefined => wasm.sequenceBehind(kind, error, schema, table, filled),
+  /** A load's error that says its data source couldn't be reconnected: [heading, reason], else undefined (qurry_shared::errors::reconnect_failure) */
+  reconnectFailure: (e: string): [string, string] | undefined => wasm.reconnectFailure(e),
   /** What a Production console that starts in Manual mode says the first time (qurry_shared::errors::PRODUCTION_MANUAL) */
   productionManual: (): string => wasm.productionManual(),
   /** What the first Manual console of a data source that isn't Production says (qurry_shared::errors::MANUAL_READS) */

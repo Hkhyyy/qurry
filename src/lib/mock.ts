@@ -300,7 +300,8 @@ let newIds = 0;
 const testsRunning: Record<string, () => void> = {};
 /** window.__mockReconnect = { id, fail?, own?, after?, listFor? } (e2e, stories): that data source reconnects. Its table_detail and
  *  list_objects wait until cancel_call, or `after` ms and then answer, or fail: with `fail` after the core's "Couldn't reconnect …: "
- *  (the tunnel didn't open), or as it is when `own` (the load's own error once the source is back). `reconnecting` lists it while
+ *  (the tunnel didn't open; `after: 0` fails at once, before any poll sees it reconnect), or as it is when `own` (the load's own
+ *  error once the source is back). `reconnecting` lists it while
  *  one waits, or for the first `listFor` ms of it (0: never) */
 const reconnectWaits: Record<string, () => void> = {};
 let reconnectWaiting = 0;

@@ -244,6 +244,13 @@ pub fn sequence_behind(kind: JsValue, error: &str, schema: &str, table: &str, fi
     to(&qurry_shared::errors::sequence_behind(parse_kind(kind)?, error, schema, table, &filled))
 }
 
+/// A load's error that says its data source couldn't be reconnected: [heading, reason] (qurry_shared::errors::reconnect_failure,
+/// the TUI's), else undefined
+#[wasm_bindgen(js_name = reconnectFailure)]
+pub fn reconnect_failure(e: &str) -> Result<JsValue, JsError> {
+    to(&qurry_shared::errors::reconnect_failure(e))
+}
+
 /// What a Production console that starts in Manual mode says the first time (the TUI's words)
 #[wasm_bindgen(js_name = productionManual)]
 pub fn production_manual() -> String {

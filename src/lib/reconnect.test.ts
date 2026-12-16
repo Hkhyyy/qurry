@@ -77,6 +77,27 @@ describe("waitOn (#135)", () => {
     expect(toasts()).toEqual([]);
   });
 
+  it("a failure before any poll saw the source reconnect is told by the error: the reason and Retry (#284)", async () => {
+    const c = pending();
+    const retry = vi.fn();
+    const r = waitOn("prod::orders", () => c.p, retry);
+    c.fail(`${prod.failed}: Connection refused`);
+    const e = await r.catch((e) => e);
+    expect(e).toBeInstanceOf(ReconnectFailed);
+    expect(backend.asked).toBe(0);
+    expect(toasts()).toEqual([{ phase: "failed", id: "prod", title: prod.failed, reason: "Connection refused" }]);
+    retryReconnect("prod");
+    expect(retry).toHaveBeenCalledOnce();
+  });
+
+  it("any other error is the load's own, also when its words come after a colon", async () => {
+    const c = pending();
+    const r = waitOn("prod", () => c.p, () => {});
+    c.fail("permission denied for schema public: Couldn't reconnect prod through SSH");
+    expect(await r.catch((e) => e)).toBe("permission denied for schema public: Couldn't reconnect prod through SSH");
+    expect(toasts()).toEqual([]);
+  });
+
   it("Cancel stops the source's loads by their call ids and leaves what it cancelled", async () => {
     const [a, b] = [pending(), pending()];
     const ids: string[] = [];

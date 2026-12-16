@@ -31,7 +31,7 @@ async fn the_status_line_says_a_source_reconnects_and_cancel_stops_its_loads() {
     if let Some(TabKind::Table(tt)) = h.app.tabs.iter_mut().find(|t| t.id == id).map(|t| &mut t.kind) {
         (tt.grid, tt.running) = (None, true);
     }
-    h.app.spawn_wait("s", WaitFor::Table(id), std::future::pending::<()>(), |_, _, _| {});
+    h.app.spawn_wait("s", WaitFor::Table(id), std::future::pending::<()>(), |_, _| {});
     // Waiting, nothing reconnects: the tab's own line
     assert!(h.screen(160, 20).contains("Loading public.payment… "));
     assert!(!h.screen(160, 20).contains("Reconnecting"));
@@ -73,8 +73,8 @@ async fn a_failed_reconnect_says_why_and_how_to_retry_once_per_source() {
     let shown = st.reconnecting_now("s");
     let (r, e) = failed(&h, "TargetNotConnected");
     // A table tab and an explorer node waited on it: one popup
-    h.app.reconnect_failed(&r, &e, Some("table"));
-    h.app.reconnect_failed(&r, &e, None);
+    h.app.reconnect_failed(&r.id, &e, Some("table"));
+    h.app.reconnect_failed(&r.id, &e, None);
     let Some(Popup::Message { title, text }) = &h.app.popup else { panic!("no popup: {}", h.app.status) };
     assert_eq!(title, "Couldn't reconnect");
     assert_eq!(text, "Couldn't reconnect [PROD] orders through AWS SSM.\n\nTargetNotConnected\n\nr in the table tab retries.");
@@ -85,7 +85,7 @@ async fn a_failed_reconnect_says_why_and_how_to_retry_once_per_source() {
     // Another source's failure still opens its own
     let mut other = r.clone();
     other.failed = "Couldn't reconnect stage through SSH".into();
-    h.app.reconnect_failed(&other, &format!("{}: refused", other.failed), Some("table"));
+    h.app.reconnect_failed(&other.id, &format!("{}: refused", other.failed), Some("table"));
     assert!(matches!(&h.app.popup, Some(Popup::Note { text, back, .. }) if text.starts_with("Couldn't reconnect [PROD]") && matches!(&**back, Popup::Message { text, .. } if text.starts_with("Couldn't reconnect stage"))));
     drop(shown);
     let _ = id;
@@ -115,6 +115,37 @@ async fn a_loads_own_error_after_a_reconnect_is_not_a_failed_reconnect() {
     assert!(r.is_empty());
 }
 
+/// The core can say it couldn't reconnect before anything saw the source reconnect (its SSH server refuses at once): told by the
+/// error, the load still opens the Message popup with the reason and r (#284)
+#[tokio::test]
+async fn a_reconnect_that_fails_at_once_still_says_why_and_how_to_retry() {
+    let mut h = Harness::new().await;
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let cfg = serde_json::from_value(serde_json::json!({
+        "id": "x", "name": "[DEV] shop_app", "kind": "postgres", "host": "127.0.0.1", "port": 5432, "user": "u", "database": "d",
+        "ssh": { "enabled": true, "host": "127.0.0.1", "port": closed, "user": "me", "auth": "password", "keyPath": "" }
+    }))
+    .unwrap();
+    h.app.state.store.save(&cfg).unwrap();
+    h.app.reload_conns();
+    h.settle().await;
+    let id = h.table_tab("payment", &["id"], &[], &["id"]);
+    let t = h.app.tabs.iter_mut().find(|t| t.id == id).unwrap();
+    (t.conn, t.target) = ("x".into(), "x".into());
+    // Its tunnel stopped: the next connect reconnects, and the SSH server refuses it at once
+    h.app.state.tunnel_stopped("x");
+    h.app.reload_table(id);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while std::time::Instant::now() < until && !h.app.waits.is_empty() {
+        h.settle().await;
+    }
+    let Some(Popup::Message { title, text }) = &h.app.popup else { panic!("no popup: {}", h.app.status) };
+    assert_eq!(title, "Couldn't reconnect");
+    assert!(text.starts_with("Couldn't reconnect [DEV] shop_app through SSH.\n\n") && text.ends_with("\n\nr in the table tab retries."), "{text}");
+    assert_eq!(h.app.status, "Couldn't reconnect [DEV] shop_app · r retry");
+    assert!(!running(&h, id));
+}
+
 /// The Cancel key stops the active tab's own run first (as the GUI's ⌘F2), not a reconnect another source's load waits on; the
 /// status line keeps its running line. With nothing of its own to stop, or when it is the one waiting, Cancel stops the reconnect
 #[tokio::test]
@@ -129,7 +160,7 @@ async fn cancel_stops_the_active_tabs_own_run_before_a_reconnect_elsewhere() {
     let st = h.app.state.clone();
     let shown = st.reconnecting_now("s");
     h.app.tree.loading.insert("s|d|public".into());
-    h.app.spawn_wait("s", WaitFor::Tree("s|d|public".into()), std::future::pending::<()>(), |_, _, _| {});
+    h.app.spawn_wait("s", WaitFor::Tree("s|d|public".into()), std::future::pending::<()>(), |_, _| {});
     let s = h.screen(160, 20);
     assert!(s.contains("Executing… "), "{s}");
     assert!(!s.contains("Reconnecting"), "{s}");
@@ -140,7 +171,7 @@ async fn cancel_stops_the_active_tabs_own_run_before_a_reconnect_elsewhere() {
     if let Some(TabKind::Table(tt)) = h.app.tabs.iter_mut().find(|t| t.id == table).map(|t| &mut t.kind) {
         (tt.grid, tt.running) = (None, true);
     }
-    h.app.spawn_wait("s", WaitFor::Table(table), std::future::pending::<()>(), |_, _, _| {});
+    h.app.spawn_wait("s", WaitFor::Table(table), std::future::pending::<()>(), |_, _| {});
     h.app.active = h.app.tabs.iter().position(|t| t.id == table).unwrap();
     assert!(h.screen(160, 20).contains("Reconnecting [PROD] orders"));
     h.app.run_action(Action::Cancel);

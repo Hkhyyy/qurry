@@ -1306,15 +1306,14 @@ impl App {
     }
 
     /// spawn for a load on `target` that a reconnecting source may hold up (#135): Cancel stops it while the source reconnects
-    /// (cancel_reconnect), and `apply` gets, with the result, the reconnect it waited on, if one showed meanwhile
-    pub fn spawn_wait<T: Send + 'static>(&mut self, target: &str, into: WaitFor, fut: impl Future<Output = T> + Send + 'static, apply: impl FnOnce(&mut App, T, Option<Reconnecting>) + Send + 'static) {
+    /// (cancel_reconnect). Whether it failed because the source couldn't reconnect is told by its error (reconnect_failed)
+    pub fn spawn_wait<T: Send + 'static>(&mut self, target: &str, into: WaitFor, fut: impl Future<Output = T> + Send + 'static, apply: impl FnOnce(&mut App, T) + Send + 'static) {
         let base = qurry_core::app::split_target(target).0.to_string();
         self.next_wait += 1;
         let id = self.next_wait;
-        let (st, b) = (self.state.clone(), base.clone());
-        let abort = self.spawn_abortable(watch_reconnect(st, b, fut), move |a, (v, seen)| {
+        let abort = self.spawn_abortable(fut, move |a, v| {
             a.waits.remove(&id);
-            apply(a, v, seen)
+            apply(a, v)
         });
         self.waits.insert(id, Wait { base, into, abort });
     }
@@ -1406,25 +1405,26 @@ impl App {
         self.keys.slot_keys(refresh).first().map(|k| crate::keys::pane_disp(k)).unwrap_or_else(|| self.keys.label(Action::Refresh))
     }
 
-    /// A load that waited on a reconnect (`r`: what the core listed) failed with `e`. When the core says it couldn't reconnect (the
-    /// tunnel didn't open again), the Message popup says why and how to load again, once per source (its loads fail together), and
-    /// the status line too, short and never cut so the key shows. Any other error is the load's own, which its caller shows.
+    /// A load on data source `conn` (spawn_wait) failed with `e`. When the core says it couldn't reconnect the source (the tunnel
+    /// didn't open again; told by the error, also when it failed before the status line showed it reconnecting, #284), the Message
+    /// popup says why and how to load again, once per source (its loads fail together), and the status line too, short and never
+    /// cut so the key shows. Any other error is the load's own, which its caller shows.
     /// `tab`: the kind of tab it loaded into ("table", "Redis"), whose r retries; None for an explorer node
-    pub(crate) fn reconnect_failed(&mut self, r: &Reconnecting, e: &str, tab: Option<&str>) {
+    pub(crate) fn reconnect_failed(&mut self, conn: &str, e: &str, tab: Option<&str>) {
         let key = self.retry_key(tab.is_some());
         let where_ = tab.map_or("on the explorer node".to_string(), |t| format!("in the {t} tab"));
-        self.reconnect_failed_saying(r, e, &format!("{key} retry"), &format!("{key} {where_} retries."));
+        self.reconnect_failed_saying(conn, e, &format!("{key} retry"), &format!("{key} {where_} retries."));
     }
 
     /// reconnect_failed for what the Redis tab sends (a Terminal line, an edit): r only reloads the keys, so it says to run it again
-    pub(crate) fn reconnect_failed_run(&mut self, r: &Reconnecting, e: &str) {
-        self.reconnect_failed_saying(r, e, "run it again", "Run it again: r in the Redis tab only loads its keys again.");
+    pub(crate) fn reconnect_failed_run(&mut self, conn: &str, e: &str) {
+        self.reconnect_failed_saying(conn, e, "run it again", "Run it again: r in the Redis tab only loads its keys again.");
     }
 
     /// The Message popup and status line of a failed reconnect: `short` on the status line, `how` in the popup
-    fn reconnect_failed_saying(&mut self, r: &Reconnecting, e: &str, short: &str, how: &str) {
-        let Some(reason) = qurry_shared::errors::reconnect_reason(&r.failed, e) else { return };
-        let heading = format!("{}.\n\n", r.failed);
+    fn reconnect_failed_saying(&mut self, conn: &str, e: &str, short: &str, how: &str) {
+        let Some((failed, reason)) = qurry_shared::errors::reconnect_failure(e) else { return };
+        let heading = format!("{failed}.\n\n");
         let mut open = self.popup.as_ref();
         while let Some(Popup::Message { text, .. } | Popup::Note { text, .. }) = open {
             if text.starts_with(&heading) {
@@ -1435,7 +1435,7 @@ impl App {
                 _ => None,
             };
         }
-        self.status = format!("Couldn't reconnect {} · {short}", self.conn_name(&r.id));
+        self.status = format!("Couldn't reconnect {} · {short}", self.conn_name(conn));
         self.retry_status = self.status.clone();
         self.open_after_notices(Popup::Message { title: "Couldn't reconnect".into(), text: format!("{heading}{reason}\n\n{how}") });
     }
@@ -1455,20 +1455,6 @@ pub enum WaitFor {
     Tree(String),
     Redis(u64),
     RedisRun(u64),
-}
-
-/// `fut`, and the last reconnecting() entry for `base` seen when it started or while it ran (looked at every 250 ms; nothing is read
-/// when nothing reconnects)
-async fn watch_reconnect<T>(st: Arc<AppState>, base: String, fut: impl Future<Output = T>) -> (T, Option<Reconnecting>) {
-    tokio::pin!(fut);
-    let look = || st.reconnecting().into_iter().find(|r| r.id == base);
-    let mut seen = look();
-    loop {
-        tokio::select! {
-            v = &mut fut => return (v, seen),
-            () = tokio::time::sleep(std::time::Duration::from_millis(250)) => seen = look().or(seen),
-        }
-    }
 }
 
 pub fn byte_offset(lines: &[String], row: usize, col: usize) -> usize {
