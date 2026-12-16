@@ -66,6 +66,9 @@ pub struct PgSession {
     /// The cursor was declared as the statement is, with nothing known of its columns (whole values: no describe): its first rows
     /// say whether one needs the server's text, or the server's refusal to send them in binary does (fetch_chunk)
     probing: bool,
+    /// The open cursor was declared as the statement is (declare, whole values): a FETCH the server refuses to send in binary may
+    /// have it declared through the wrap (fetch_chunk)
+    as_is: bool,
     /// The statement the cursor is of has such a column: declared through the wrap, whatever the cut (rewrap). With its text,
     /// so the next run of it is declared so at once
     text_wrap: Option<String>,
@@ -341,10 +344,20 @@ fn picks_schema(sql: &str) -> bool {
 /// A read that takes no row locks (guard::is_read: no side-effect call either), and no transaction statement or SET: it doesn't
 /// open Manual mode's transaction (PgSession::reading_first)
 pub(crate) fn plain_read(sql: &str, kind: crate::store::DbKind) -> bool {
+    reads(sql, kind) && !crate::guard::locks_rows(sql, kind)
+}
+
+/// A plain read but for the row locks it takes (FOR UPDATE / SHARE)
+fn locking_read(sql: &str, kind: crate::store::DbKind) -> bool {
+    reads(sql, kind) && crate::guard::locks_rows(sql, kind)
+}
+
+/// A read (guard::is_read) that is no transaction statement or SET
+fn reads(sql: &str, kind: crate::store::DbKind) -> bool {
     let s = strip_comments_lead(sql);
     let word = s.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
     let tx = ["begin", "start", "commit", "rollback", "end", "abort", "savepoint", "release", "set", "xa"].contains(&word);
-    !tx && crate::guard::is_read(sql, kind) && !crate::guard::locks_rows(sql, kind)
+    !tx && crate::guard::is_read(sql, kind)
 }
 
 /// A read that runs before Manual mode's transaction opens, in one of its own (PgSession::reading_first): a plain read, but not a
@@ -395,7 +408,7 @@ impl PgSession {
             Err(sqlx::Error::Database(_)) => (sqlx::query_scalar("select pg_backend_pid()").fetch_one(&mut *conn).await?, None),
             Err(e) => return Err(e.into()),
         };
-        Ok(Self { conn, pid, cursor_open: false, cursor_sql: String::new(), columns: Vec::new(), origins: Vec::new(), manual: false, in_tx: false, changed: false, cursor_used: std::time::SystemTime::now(), idle_closed: false, fetched: 0, zone: None, zone_set: false, abandoned: false, cut: 0, cut_cols: Vec::new(), cut_at: 0, reread: false, restore_path: None, probing: false, text_wrap: None, settings })
+        Ok(Self { conn, pid, cursor_open: false, cursor_sql: String::new(), columns: Vec::new(), origins: Vec::new(), manual: false, in_tx: false, changed: false, cursor_used: std::time::SystemTime::now(), idle_closed: false, fetched: 0, zone: None, zone_set: false, abandoned: false, cut: 0, cut_cols: Vec::new(), cut_at: 0, reread: false, restore_path: None, probing: false, as_is: false, text_wrap: None, settings })
     }
 
     /// Session::holds_state, in one round trip: a setting changed since it opened (a custom one set: CUSTOM_SET), an advisory
@@ -643,12 +656,12 @@ impl PgSession {
     /// leaves the cursor's transaction or savepoint open, for the caller to roll back
     async fn declare(&mut self, query: &str) -> AppResult<()> {
         self.cut_cols.clear();
-        self.probing = false;
+        (self.probing, self.as_is) = (false, false);
         if self.cut > 0 || self.text_wrap.is_some() {
             return self.declare_cut(query).await;
         }
         self.declare_as(query, false).await?;
-        self.probing = true;
+        (self.probing, self.as_is) = (true, true);
         Ok(())
     }
 
@@ -656,7 +669,8 @@ impl PgSession {
     /// whatever the first rows' functions did) and the statement declared again through the wrap, to be read from where the
     /// cursor began (its start, or after the rows read before a reopen).
     /// The price of no describe before every whole-value read: this statement's first rows are read twice, this once. Only a
-    /// plain read (fetch_chunk). A FETCH that failed (fetch_rows) was rolled back already
+    /// plain read, or a read that locks rows whose first FETCH failed (fetch_chunk). A FETCH that failed (fetch_rows) was rolled
+    /// back already
     async fn rewrap(&mut self) -> AppResult<()> {
         let query = if self.fetched == 0 { strip_trailing_semicolon(&self.cursor_sql).to_string() } else { self.after_fetched() };
         if self.cursor_open {
@@ -871,17 +885,19 @@ impl PgSession {
     /// The next `n` rows of the open cursor, decoded (the columns read from the first ones, or described when there are none),
     /// and what db::pg_values says of them
     async fn fetch_chunk(&mut self, n: usize) -> AppResult<(Vec<Vec<Value>>, Option<String>)> {
-        // The first rows of a statement declared as it is: a column with no decoder here, or one the server can't send in the
-        // binary format at all (aclitem, #259: no rows then), has the statement declared again. Only a plain read: what another
-        // did outside the transaction (nextval, dblink_exec, a session lock) would happen twice, so its values are asked of the
-        // server as a RETURNING's are (pg_values)
-        let probing = std::mem::take(&mut self.probing) && plain_read(&self.cursor_sql, crate::store::DbKind::Postgres);
+        // A statement declared as it is has the statement declared again through the wrap when its first rows hold a column with
+        // no decoder here: only a plain read, since what another did outside the transaction (nextval, dblink_exec, a session lock)
+        // would happen twice, so its values are asked of the server as a RETURNING's are (pg_values). And when the server can't
+        // send a value in the binary format at all (aclitem, #259): the FETCH failed and was rolled back with what it had locked,
+        // so a plain read is declared again from the rows read so far (as reopen does), and a read that locks rows (FOR SHARE)
+        // when it was the first FETCH: nothing of it was read, its row locks went with the error. Any other read fails so
+        let first_fetch = std::mem::take(&mut self.probing);
+        let plain = plain_read(&self.cursor_sql, crate::store::DbKind::Postgres);
         let first = self.fetch_rows(n).await;
-        let wrap = probing
-            && match &first {
-                Ok(rows) => rows.first().is_some_and(|r| cut_projection("", &pg_columns(r), 0).is_some()),
-                Err(e) => crate::backend::pg_text::no_binary_send(e),
-            };
+        let wrap = match &first {
+            Ok(rows) => first_fetch && plain && rows.first().is_some_and(|r| cut_projection("", &pg_columns(r), 0).is_some()),
+            Err(e) => self.as_is && crate::backend::pg_text::no_binary_send(e) && (plain || (first_fetch && locking_read(&self.cursor_sql, crate::store::DbKind::Postgres))),
+        };
         let rows = if wrap {
             self.rewrap().await?;
             self.fetch_rows(n).await?

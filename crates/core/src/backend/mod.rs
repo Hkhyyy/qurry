@@ -139,6 +139,13 @@ pub(crate) trait Backend {
         Ok(false)
     }
 
+    /// Cancel what an MCP read's connection runs (read_limit::ReadConn): `id` as cancel takes it, `started` when the server started
+    /// that connection (0: not known), so a connection that got the same id later is left alone. true: the connection is still
+    /// there
+    async fn cancel_read(&self, id: i64, _started: i64) -> AppResult<bool> {
+        self.cancel(id).await
+    }
+
     /// Count all rows of a result (AppState::count_rows): `sql` is the count, run on a pooled connection of its own in a READ ONLY
     /// transaction, in `schema` (PostgreSQL search_path, MySQL USE) when given. `started` gets that connection's id for
     /// AppState::cancel_count right before the count is sent (after the setup, where a cancel would be lost); its error (cancelled

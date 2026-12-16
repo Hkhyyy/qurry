@@ -1437,16 +1437,18 @@ pub async fn full_text_search(p: &MySqlPool, r: &FtsRequest, limits: &crate::met
             limit_ms = time;
         }
         // READ ONLY and rolled back: a view or function with side effects (an INSERT in a stored function) is refused, not committed
-        match tx {
-            Some((n, at)) if n < FTS_TX_TABLES && at.elapsed() < FTS_TX_TIME => tx = Some((n + 1, at)),
-            _ => {
-                if tx.is_some() {
-                    conn.execute("ROLLBACK").await?;
-                }
-                conn.execute("START TRANSACTION READ ONLY").await?;
-                tx = Some((1, Instant::now()));
+        tx = match tx {
+            Some((n, at)) if n < FTS_TX_TABLES && at.elapsed() < FTS_TX_TIME => Some((n + 1, at)),
+            // The next transaction as READ ONLY as this one, in one statement (#270)
+            Some(_) => {
+                conn.execute("ROLLBACK AND CHAIN").await?;
+                Some((1, Instant::now()))
             }
-        }
+            None => {
+                conn.execute("START TRANSACTION READ ONLY").await?;
+                Some((1, Instant::now()))
+            }
+        };
         let where_clause = t.conds.join(" OR ");
         let sql = format!("select * from {}.{} where {where_clause} limit {}", ident(&t.schema), ident(&t.table), r.limit.max(1));
         match run_on(&mut conn, &sql, r.limit.max(1)).await {
@@ -1463,6 +1465,12 @@ pub async fn full_text_search(p: &MySqlPool, r: &FtsRequest, limits: &crate::met
                     Some(3024 | 1969 | 1317) => report.timed_out.push(t.name()),
                     _ if crate::app::is_conn_lost(&e) => return Err(e),
                     _ => report.failed.push((t.name(), e.to_string())),
+                }
+                // A deadlock (and a lock wait timeout, with innodb_rollback_on_timeout) rolled the transaction back: the next one
+                // is begun as READ ONLY again, not chained from none (that one would take the session's default, read-write)
+                if matches!(error_number(&e), Some(1213 | 1205)) {
+                    conn.execute("ROLLBACK").await?;
+                    tx = None;
                 }
             }
         }
@@ -2102,5 +2110,69 @@ mod tests {
         // Self-signed certificate, so verify mode must fail
         c.ssl = Some(crate::store::SslConfig { enabled: true, mode: "verify-full".into(), ..Default::default() });
         assert!(crate::db::connect(&c, Some(pw.as_str())).await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod fts_tests {
+    use crate::backend::Backend;
+    use crate::db::Pool;
+    use sqlx::Executor;
+
+    /// A full-text search of many tables ends a transaction and begins the next in one statement (ROLLBACK AND CHAIN), as READ
+    /// ONLY as the first (#270: ROLLBACK and START TRANSACTION every 50 tables before). The time limit holds in a chained
+    /// transaction, and the session's own limit is back on the pooled connection. Counted on the server (performance_schema, by
+    /// the search's default database). QURRY_TEST_MY=… cargo test -p qurry-core mysql_full_text_search_chains -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn mysql_full_text_search_chains() {
+        let Some(crate::testenv::Server { mut cfg, password }) = crate::testenv::my() else { return };
+        let Pool::My(admin) = crate::db::connect(&cfg, password.as_deref()).await.expect("connect") else { unreachable!() };
+        admin.execute("drop database if exists qurry_fts_once").await.unwrap();
+        admin.execute("create database qurry_fts_once").await.unwrap();
+        cfg.database = "qurry_fts_once".into();
+        cfg.options.startup_script = "SET SESSION max_execution_time = 123000".into();
+        let Pool::My(p) = crate::db::connect(&cfg, password.as_deref()).await.expect("connect") else { unreachable!() };
+        for t in (100..220).map(|i| format!("t{i}")).chain((100..160).map(|i| format!("v{i}"))) {
+            p.execute(format!("create table {t} (id int, body text)").as_str()).await.unwrap();
+        }
+        for s in [
+            "insert into t150 values (1, 'a needle')",
+            "create table audit (id int auto_increment primary key)",
+            "create function hit() returns int deterministic modifies sql data begin insert into audit values (); return 1; end",
+            "create view u_slow as select 'needle' as body, sleep(30) as z",
+            "create view w_write as select 'needle' as body, hit() as n",
+        ] {
+            p.execute(s).await.unwrap();
+        }
+        let calls = async |like: &str| -> i64 {
+            let sql = "select cast(coalesce(sum(count_star), 0) as signed) from performance_schema.events_statements_summary_by_digest where schema_name = 'qurry_fts_once' and digest_text like ?";
+            sqlx::query_scalar(sql).bind(like).fetch_one(&p).await.unwrap()
+        };
+        let before = [calls("START TRANSACTION%").await, calls("ROLLBACK AND CHAIN%").await];
+        let r: crate::meta::FtsRequest = serde_json::from_value(serde_json::json!({ "text": "needle", "mode": "contains", "matchCase": false, "columns": "text", "schemas": ["qurry_fts_once"], "limit": 10 })).unwrap();
+        let report = p.full_text_search(&r, &Default::default()).await.unwrap();
+        assert_eq!(report.hits.iter().map(|h| h.table.as_str()).collect::<Vec<_>>(), ["t150"]);
+        assert_eq!(report.searched, 180, "{report:?}");
+        // In chained transactions (the 121st table and the 182nd): the slow view is stopped at the time limit, the view whose
+        // function writes is refused
+        assert_eq!(report.timed_out, ["qurry_fts_once.u_slow"]);
+        assert_eq!(report.failed.iter().map(|f| f.0.as_str()).collect::<Vec<_>>(), ["qurry_fts_once.w_write"]);
+        assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from audit").fetch_one(&p).await.unwrap(), 0, "the function's INSERT was committed");
+        let after = [calls("START TRANSACTION%").await, calls("ROLLBACK AND CHAIN%").await];
+        assert_eq!(after[0] - before[0], 1, "one START TRANSACTION");
+        assert!(after[1] - before[1] >= 3, "{} chained", after[1] - before[1]);
+        // Every connection of the pool, the search's among them, has the session's limit back
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let mut all = Vec::new();
+        for _ in 0..p.size() {
+            all.push(p.acquire().await.unwrap());
+        }
+        for c in &mut all {
+            assert_eq!(sqlx::query_scalar::<_, String>("select cast(@@session.max_execution_time as char)").fetch_one(&mut **c).await.unwrap(), "123000");
+        }
+        drop(all);
+        p.close().await;
+        admin.execute("drop database qurry_fts_once").await.unwrap();
     }
 }
