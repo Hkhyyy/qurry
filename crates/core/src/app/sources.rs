@@ -162,8 +162,10 @@ impl AppState {
         }
         // Check against the saved source, set the secrets and write under the store lock: another app's save in between
         // (another server, a password saved or removed) can't be decided on stale settings
+        let mut moved = false;
         let config = self.store.save_with(config, |prev, config| {
             let mut forget_password = false;
+            moved = prev.is_some_and(|p| !p.same_server(config));
             // If the server changed, do not use the saved password for the new server: ask for it again
             // "Saved" means the password actually exists, not the flag (old imports left entries with only the flag turned off).
             // A damaged secrets.json that may hold it counts as saved
@@ -214,6 +216,10 @@ impl AppState {
             }
             Ok(())
         })?;
+        // Another server: its search cache lists the old server's objects (MCP's search_objects answers from it, #270)
+        if moved {
+            crate::search_cache::remove_conn(&self.store.dir(), &config.id);
+        }
         drop_pool_logged(self, &config.id, crate::audit::DISCONNECTED).await; // The settings may have changed, so force a reconnect
         Ok(config)
     }

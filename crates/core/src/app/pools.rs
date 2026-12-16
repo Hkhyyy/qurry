@@ -371,6 +371,17 @@ pub fn touch(state: &AppState, id: &str) {
     state.last_used.lock().unwrap().insert(base, std::time::Instant::now());
 }
 
+/// MCP server: never connect to, or answer from the search cache of, hidden Data Sources (sources without a password · pools
+/// already open too)
+pub(super) fn refuse_hidden(state: &AppState, id: &str) -> AppResult<()> {
+    if state.mcp
+        && let Some(c) = state.store.get(split_target(id).0)?.filter(|c| c.mcp_access(false) == store::McpAccess::Off)
+    {
+        return Err(AppError::Msg(format!("Data source \"{}\" is not shared with MCP", c.name)));
+    }
+    Ok(())
+}
+
 /// The pool of a data source's database: the open one, or a new connect (through the source's tunnel when it has one). A connect
 /// through the tunnel that gets no answer opens the tunnel again and tries once more (open_pool)
 pub async fn ensure_pool(state: &AppState, id: &str) -> AppResult<Pool> {
@@ -382,12 +393,7 @@ pub async fn ensure_pool(state: &AppState, id: &str) -> AppResult<Pool> {
 /// opened again (shared_tunnel) for one more try, whose timeout is the error. stale = the generation whose tunnel timed out
 /// already (with_pool): no more tries then
 async fn open_pool(state: &AppState, id: &str, mut stale: Option<u64>) -> AppResult<Pool> {
-    // MCP server: never connect to hidden Data Sources (sources without a password · pools already open too)
-    if state.mcp
-        && let Some(c) = state.store.get(split_target(id).0)?.filter(|c| c.mcp_access(false) == store::McpAccess::Off)
-    {
-        return Err(AppError::Msg(format!("Data source \"{}\" is not shared with MCP", c.name)));
-    }
+    refuse_hidden(state, id)?;
     touch(state, id);
     let base = split_target(id).0;
     // After the Mac woke or a long idle: the tunnel and the pools' idle connections are checked first. It may close them. Whenever
