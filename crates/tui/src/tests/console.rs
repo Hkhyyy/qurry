@@ -899,6 +899,26 @@ async fn hint_line_shows_the_signature_inside_a_call() {
     assert!(console(&h).assist.sig.is_none(), "past the closing parenthesis");
 }
 
+/// #286: typing `create table ` (no name yet) read a token past the end on every key and panicked. The console keeps working:
+/// completion and the unknown-name marks still come after it
+#[tokio::test]
+async fn typing_create_table_keeps_completion_working() {
+    let mut h = Harness::new().await;
+    h.console_tab();
+    assist_meta(&mut h);
+    h.type_str("create table ");
+    h.type_str("if not exists s.");
+    assert_eq!(h.console_text(), "create table if not exists s.");
+    h.type_str("t (id int);");
+    h.key("Enter");
+    h.type_str("select nme from us");
+    assert_eq!(items(&h)[0], "users");
+    h.key("Enter");
+    assert_eq!(h.console_text(), "create table if not exists s.t (id int);\nselect nme from users");
+    let marks: Vec<_> = console(&h).assist.names.iter().map(|m| m.message.clone()).collect();
+    assert_eq!(marks, ["Unknown column \"nme\""]);
+}
+
 /// An unknown column is underlined; ⌥↩ on it lists the closest names and picking one replaces it. ⌥↩ anywhere else still runs
 #[tokio::test]
 async fn unknown_names_are_underlined_and_alt_enter_fixes_them() {

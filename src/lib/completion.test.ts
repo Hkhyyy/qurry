@@ -179,4 +179,25 @@ describe("console assist (GUI)", () => {
     const r = actionProviders.get("pgsql").provideCodeActions(m, null, { markers: [mk] });
     expect(r.actions.map((a: any) => [a.title, a.edit.edits[0].textEdit.text])).toEqual([["Change to user_name", "user_name"]]);
   });
+
+  // #286: a CREATE with no name yet read a token past the end in the shared engine, which throws through WASM
+  it("reads a CREATE still being typed and keeps completing", async () => {
+    const { bindModel } = await import("./completion");
+    for (const [i, typed] of ["create table ", "create table if not exists ", "create or replace view ", "create table s.", "create temporary table"].entries()) {
+      for (const lang of ["pgsql", "mysql"]) {
+        const uri = `inmemory://assist/create-${lang}-${i}`;
+        // The CREATE last: the engine reads past it
+        const text = `select nme from us;\n${typed}`;
+        const m = { ...model(uri, text), getLanguageId: () => lang };
+        models.set(uri, m);
+        bindModel(uri, "assist", "");
+        await vi.waitFor(() => expect(markers.get(uri)?.map((x) => x.message.split(".")[0])).toEqual(['Unknown table "us"']));
+        const r = await providers.get(lang).provideCompletionItems(m, { lineNumber: 1, column: 19 }, { triggerKind: 0 });
+        expect(r.suggestions.map((x: any) => x.label.label ?? x.label)).toContain("users");
+        const end = { lineNumber: 2, column: typed.length + 1 };
+        await providers.get(lang).provideCompletionItems(m, end, { triggerKind: 0 });
+        await signatureProviders.get(lang).provideSignatureHelp(m, end);
+      }
+    }
+  });
 });

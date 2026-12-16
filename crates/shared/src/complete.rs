@@ -1336,12 +1336,15 @@ fn created_names(script: &str, mysql: bool) -> HashSet<String> {
         if sc.is(j, "if") {
             j += 3;
         }
-        let mut name = sc.name(j);
-        while sc.punct(j + 1, ".") {
+        // Still being typed (`create table `, `create table s.`): no name yet
+        let mut name = sc.ident(j).then(|| sc.name(j));
+        while name.is_some() && sc.punct(j + 1, ".") {
             j += 2;
-            name = sc.name(j);
+            name = sc.ident(j).then(|| sc.name(j));
         }
-        out.insert(name.to_lowercase());
+        if let Some(name) = name {
+            out.insert(name.to_lowercase());
+        }
     }
     out
 }
@@ -1751,6 +1754,38 @@ mod tests {
 
     fn labels(v: &[Item]) -> Vec<&str> {
         v.iter().map(|i| i.label.as_str()).collect()
+    }
+
+    /// A CREATE still being typed (#286): no name yet, or a schema and a dot. Marks, completion and signature help read it
+    /// without panicking, and no half-typed name counts as created
+    #[test]
+    fn create_being_typed_reads_no_token_past_the_end() {
+        let m = meta();
+        let cases: [(&str, &[&str]); 9] = [
+            ("create table ", &[]),
+            ("create table if not exists ", &[]),
+            ("create table if ", &[]),
+            ("create or replace view ", &[]),
+            ("create table s.", &[]),
+            ("create temporary table", &[]),
+            ("create table (", &[]),
+            ("create table s.t", &["t"]),
+            ("create table if not exists \"T\"", &["t"]),
+        ];
+        for (text, want) in cases {
+            for (mysql, kind) in [(false, crate::DbKind::Postgres), (true, crate::DbKind::Mysql)] {
+                let mut got: Vec<String> = created_names(text, mysql).into_iter().collect();
+                got.sort();
+                if !(mysql && text.contains('"')) {
+                    assert_eq!(got, want, "{text:?} mysql={mysql}");
+                }
+                assert!(script_marks(&m, text, kind, "app").is_empty(), "{text:?}");
+                let _ = suggest(&m, text, text.len(), "app", mysql, TUI);
+                let _ = signature(&m, text, text.len(), mysql);
+                let script = format!("{text};\nselect nme from users");
+                assert_eq!(script_marks(&m, &script, kind, "app").len(), 1, "{script:?}");
+            }
+        }
     }
 
     #[test]
