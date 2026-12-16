@@ -695,10 +695,10 @@ mod tests {
         });
         let raw = raw.await.unwrap();
         // What psql shows: every value in the text format
-        let shown = |sql: &'static str| {
-            let raw = raw.clone();
+        let shown = |sql: &str| {
+            let (raw, sql) = (raw.clone(), sql.to_string());
             async move {
-                let rows = sqlx::raw_sql(sql).fetch_all(&raw).await.unwrap();
+                let rows = sqlx::raw_sql(&sql).fetch_all(&raw).await.unwrap();
                 rows.iter().map(|r| (0..r.len()).map(|i| r.try_get_raw(i).unwrap().as_str().ok().map(String::from)).collect()).collect::<Vec<Vec<Option<String>>>>()
             }
         };
@@ -735,7 +735,13 @@ mod tests {
             insert into qurry_pt (id) values (2);
             insert into qurry_pt (id, f4, f8, ia) values (3, 'Infinity', '-Infinity', '{NULL}'), (4, '-Infinity', 0.25, '{{{1},{2}}}');
             create index qurry_pt_expr on qurry_pt ((id + 1));
-            analyze qurry_pt"#,
+            analyze qurry_pt;
+            drop table if exists qurry_pt_st;
+            create table qurry_pt_st (a int, b int);
+            insert into qurry_pt_st select g % 3, g % 5 from generate_series(1, 100) g;
+            create statistics qurry_pt_mcv (mcv) on a, b from qurry_pt_st;
+            create statistics qurry_pt_nd (ndistinct) on a, b from qurry_pt_st;
+            analyze qurry_pt_st"#,
         )
         .execute(&raw)
         .await
@@ -851,23 +857,30 @@ mod tests {
         let first = sheet.next().unwrap().unwrap().0;
         assert_eq!(first[1..3], want[0][1..3]);
 
-        // A catalog row holding a pg_node_tree reads as any value does where the server writes it. Sent back (a RETURNING), the
-        // server refuses the pg_node_tree: the value stays a placeholder, the result says why, the other types of the page are
-        // read, and the open transaction with its change goes on
+        // A catalog row holding a pg_node_tree reads as any value does where the server writes it. Sent back (a RETURNING, #259):
+        // a pg_node_tree goes as text and a pg_mcv_list as a bytea (their output is those types'), a catalog's row by its fields,
+        // and a record[]'s lower bounds are kept. A type the server refuses (pg_ndistinct) stays a placeholder, the result says
+        // why, the other types of the page are read, and the open transaction with its change goes on
         st.store.set_grid_cut_chars(0).unwrap();
         st.set_tx_mode("d".into(), "m".into(), true).await.unwrap();
         let q = |sql: &str| st.run_query("d".into(), sql.into(), None, Some("m".into()));
         let index_row = "select i from pg_index i where indexrelid = 'qurry_pt_expr'::regclass";
         assert_eq!(text(&q(index_row).await.unwrap()), shown(index_row).await);
-        let refused = q("update qurry_pt set iv = '3 days' where id = 4 returning (select row(indexprs) from pg_index where indexrelid = 'qurry_pt_expr'::regclass), '1 day'::interval").await.unwrap();
+        let catalog = "(select row(indexprs) from pg_index where indexrelid = 'qurry_pt_expr'::regclass), (select i from pg_index i where indexrelid = 'qurry_pt_expr'::regclass), \
+                       (select d.stxdmcv from pg_statistic_ext_data d join pg_statistic_ext e on e.oid = d.stxoid where e.stxname = 'qurry_pt_mcv'), \
+                       array_fill(row(1, 'a b')::record, array[2], array[0]), array_fill(row(1)::record, array[2, 1], array[0, 5]), row(array_fill(row(1, 'x')::record, array[1], array[-3]), 2), \
+                       '1 day'::interval";
+        let back = q(&format!("update qurry_pt set iv = '3 days' where id = 4 returning {catalog}")).await.unwrap();
+        assert_eq!((text(&back), back.warning), (shown(&format!("select {catalog}")).await, None));
+        let refused = q("update qurry_pt set iv = '3 days' where id = 4 returning (select row(d.stxdndistinct) from pg_statistic_ext_data d join pg_statistic_ext e on e.oid = d.stxoid where e.stxname = 'qurry_pt_nd'), '1 day'::interval").await.unwrap();
         assert_eq!(refused.rows[0], [Value::from("<RECORD>"), Value::from("1 day")]);
         let said = refused.warning.unwrap();
-        assert!(said.starts_with("Some values couldn't be read as text and show as their type's name:") && said.contains("pg_node_tree"), "{said}");
+        assert!(said.starts_with("Some values couldn't be read as text and show as their type's name:") && said.contains("pg_ndistinct"), "{said}");
         let mine = q("select iv from qurry_pt where id = 4").await.unwrap();
         assert_eq!((mine.in_transaction, &mine.rows[0][0]), (true, &Value::from("3 days")));
         st.rollback_tx("m".into()).await.unwrap();
         st.close_session("m".into()).await.unwrap();
-        sqlx::raw_sql("drop table qurry_pt, qurry_pt_back; drop domain qurry_pt_tags; drop type qurry_pt_mood, qurry_pt_pair").execute(&raw).await.unwrap();
+        sqlx::raw_sql("drop table qurry_pt, qurry_pt_back, qurry_pt_st; drop domain qurry_pt_tags; drop type qurry_pt_mood, qurry_pt_pair").execute(&raw).await.unwrap();
     }
 
     /// Reading a value never runs code of whoever made its type (#242 review): a domain's receive function runs its CHECK
@@ -1644,5 +1657,77 @@ mod tests {
         assert!(std::fs::read_to_string(&file).unwrap().contains(&acl_text), "temp row type");
         drop(conn);
         sqlx::raw_sql("drop table qurry_nb").execute(&raw).await.unwrap();
+    }
+
+    /// A console reading whole values (the TUI's, the GUI's with Long values 0) declares a statement as it is, and the server
+    /// refuses a FETCH that would send an aclitem in binary (#259). The statement is declared again through the text wrap: a
+    /// plain read at any FETCH, from the rows read so far (here the aclitem is past the first FETCH's 64 rows), and a read that
+    /// locks rows (FOR SHARE) when its first FETCH was refused: the rows that FETCH locked were let go with the error, so only
+    /// the run that reads them locks them (in Manual's open transaction, until Roll back). Still refused, as declaring them
+    /// again would run them twice: a read that locks rows whose rows were read before the refused FETCH, and a read with a
+    /// side-effect call (its nextval ran once). QURRY_TEST_PG=… cargo test -p qurry-core pg_aclitem_in_a_whole_value_console -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn pg_aclitem_in_a_whole_value_console() {
+        use sqlx::Row;
+        let Some(crate::testenv::Server { cfg, password }) = crate::testenv::pg() else { return };
+        let opts = sqlx::postgres::PgConnectOptions::new().host(&cfg.host).port(cfg.port).username(&cfg.user).database(&cfg.database);
+        let raw = sqlx::postgres::PgPoolOptions::new().max_connections(2).connect_with(match &password {
+            Some(p) => opts.password(p),
+            None => opts,
+        });
+        let raw = raw.await.unwrap();
+        let shown = async |sql: &str| -> Vec<Vec<Option<String>>> {
+            let rows = sqlx::raw_sql(sql).fetch_all(&raw).await.unwrap();
+            rows.iter().map(|r| (0..r.len()).map(|i| r.try_get_raw(i).unwrap().as_str().ok().map(String::from)).collect()).collect()
+        };
+        let text = |r: &QueryResult| -> Vec<Vec<Option<String>>> {
+            r.rows.iter().map(|row| row.iter().map(|v| (!v.is_null()).then(|| v.as_str().map_or_else(|| v.to_string(), String::from))).collect()).collect()
+        };
+        sqlx::raw_sql(
+            "drop table if exists qurry_acl; drop sequence if exists qurry_acl_seq; \
+             create table qurry_acl (id int primary key, a aclitem[]); \
+             grant select on qurry_acl to public; \
+             insert into qurry_acl select g, case when g = 70 then (select relacl from pg_class where relname = 'qurry_acl') end from generate_series(1, 100) g; \
+             create sequence qurry_acl_seq",
+        )
+        .execute(&raw)
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = crate::open_state(Some(dir.path().to_path_buf())).unwrap();
+        st.save_connection(ConnectionConfig { id: "d".into(), name: "dev".into(), ..cfg }, password, None).await.unwrap();
+        st.store.set_grid_cut_chars(0).unwrap();
+        let share = "select id, a from qurry_acl where a is not null for share";
+        let later = "select id, a from qurry_acl order by id";
+        for (tab, cut_grids) in [("tui", false), ("gui0", true)] {
+            st.cut_grids = cut_grids;
+            for q in [share, later] {
+                let r = st.run_query("d".into(), q.into(), None, Some(tab.into())).await;
+                assert_eq!(text(&r.unwrap()), shown(q).await, "{tab}: {q}");
+            }
+            let refused = async |q: &str| st.run_query("d".into(), q.into(), None, Some(tab.into())).await.unwrap_err().to_string();
+            let e = refused("select id, a from qurry_acl order by id for share").await;
+            assert!(e.contains("no binary output function available for type aclitem"), "{tab}: {e}");
+            let e = refused("select a, nextval('qurry_acl_seq') from qurry_acl where a is not null").await;
+            assert!(e.contains("no binary output function available for type aclitem"), "{tab}: {e}");
+        }
+        let called: (i64, bool) = sqlx::query_as("select last_value, is_called from qurry_acl_seq").fetch_one(&raw).await.unwrap();
+        assert_eq!(called, (2, true), "nextval ran once per console");
+        // In Manual's open transaction: the row is locked by the run that read it, until Roll back
+        let locked = async || {
+            let mut c = raw.begin().await.unwrap();
+            sqlx::query("select 1 from qurry_acl where id = 70 for update nowait").execute(&mut *c).await.is_err()
+        };
+        st.set_tx_mode("d".into(), "m".into(), true).await.unwrap();
+        let r = st.run_query("d".into(), share.into(), None, Some("m".into())).await.unwrap();
+        assert_eq!((text(&r), r.in_transaction), (shown(share).await, true));
+        assert!(locked().await);
+        st.rollback_tx("m".into()).await.unwrap();
+        assert!(!locked().await);
+        for t in ["tui", "gui0", "m"] {
+            st.close_session(t.into()).await.unwrap();
+        }
+        sqlx::raw_sql("drop table qurry_acl; drop sequence qurry_acl_seq").execute(&raw).await.unwrap();
     }
 }

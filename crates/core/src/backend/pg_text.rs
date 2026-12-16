@@ -10,8 +10,9 @@
 //! - `fill`: where the statement can't be wrapped (a change's RETURNING, several statements, …) the bytes the server sent go
 //!   back to it as parameters of their own type, a page's values in one statement. A parameter runs the type's receive
 //!   function, and a domain's runs its CHECK constraints, which is the code of whoever made the domain: so only the types the
-//!   server is built with are asked (`takes_back`); a value of any other type stays as its type's name there, and the result
-//!   says so (`decode`'s note)
+//!   server is built with are asked (`takes_back`; a catalog's row by its fields, a pg_node_tree and a pg_mcv_list as the text
+//!   and bytea their output is: `sent_as`); a value of any other type stays as its type's name there, and the result says so
+//!   (`decode`'s note)
 
 use serde_json::Value;
 use sqlx::postgres::types::Oid;
@@ -21,14 +22,19 @@ use std::collections::{BTreeSet, HashMap};
 
 use crate::db::ColumnInfo;
 
+const BYTEA: u32 = 17;
 const TEXT: u32 = 25;
+const PG_NODE_TREE: u32 = 194;
 const UNKNOWN: u32 = 705;
+const PG_MCV_LIST: u32 = 5017;
 const RECORD: u32 = 2249;
 const ANYARRAY: u32 = 2277;
 const RECORD_ARRAY: u32 = 2287;
 /// Type OIDs from here on aren't PostgreSQL's own (its FirstGenbkiObjectId): the information schema's domains, extensions' and
 /// users' types. Below it there is no domain, and an array, range or composite holds only types below it too
 const NOT_BUILT_IN: u32 = 10_000;
+/// Type OIDs from here on are made in a database (FirstNormalObjectId): below it, the catalogs' row types too
+const FIRST_NORMAL: u32 = 16_384;
 /// Records inside records `expr` follows
 const MAX_DEPTH: usize = 16;
 /// Around the Parse of `wrap`'s statement in an open transaction, which one that doesn't parse would abort
@@ -40,11 +46,13 @@ const MAX_BYTES: usize = 8 << 20;
 /// the transaction, the user's with its changes
 const SAVEPOINT: [&str; 3] = ["SAVEPOINT qurry_text", "RELEASE SAVEPOINT qurry_text", "ROLLBACK TO SAVEPOINT qurry_text; RELEASE SAVEPOINT qurry_text"];
 
-/// A value to ask the server's text of: its cell, its type and the bytes read
+/// A value to ask the server's text of: its cell, its type, the type `expr` reads its bytes as (RECORD for a composite) and the
+/// bytes read
 pub(crate) struct Ask<'r> {
     row: usize,
     col: usize,
     oid: u32,
+    read_as: u32,
     bytes: &'r [u8],
 }
 
@@ -97,9 +105,12 @@ fn leave<'r>(row: &'r PgRow, r: usize, c: usize, left: &mut Left<'r>) -> Value {
         return Value::from(String::from_utf8_lossy(bytes).into_owned());
     }
     let shown = crate::db::fallback(Some(bytes), info.name());
-    match info.oid().filter(|o| takes_back(&info, o.0) && expr(o.0, bytes, &mut Vec::new(), 0).is_some()) {
+    // A catalog's row (pg_index's, whose type is past NOT_BUILT_IN) goes by its fields as an anonymous record does, each held to
+    // the same rule
+    let read_as = |oid: u32| if oid < FIRST_NORMAL && matches!(info.kind(), PgTypeKind::Composite(_)) { RECORD } else { oid };
+    match info.oid().filter(|o| takes_back(&info, read_as(o.0)) && expr(read_as(o.0), bytes, &mut Vec::new(), 0).is_some()) {
         Some(Oid(oid)) => {
-            left.asks.push(Ask { row: r, col: c, oid, bytes });
+            left.asks.push(Ask { row: r, col: c, oid, read_as: read_as(oid), bytes });
             left.asked.insert(info.name().to_string());
         }
         None if shown == crate::db::placeholder(info.name()) => {
@@ -110,15 +121,26 @@ fn leave<'r>(row: &'r PgRow, r: usize, c: usize, left: &mut Left<'r>) -> Value {
     shown
 }
 
-/// The catalogs' types whose input refuses everything (the first three send their text, which db::fallback shows)
+/// The catalogs' types whose input refuses everything (pg_node_tree sends its text, which db::fallback shows)
 const NO_INPUT: [&str; 6] = ["pg_node_tree", "pg_ndistinct", "pg_dependencies", "pg_mcv_list", "pg_brin_bloom_summary", "pg_brin_minmax_multi_summary"];
+
+/// The type a value's bytes go back to the server as: its own, but for types whose bytes and text are another's (#259): an
+/// untyped literal in a record (`row(1, 'a')`) and a pg_node_tree are text, a pg_mcv_list is a bytea (its output is bytea's)
+fn sent_as(oid: u32) -> u32 {
+    match oid {
+        UNKNOWN | PG_NODE_TREE => TEXT,
+        PG_MCV_LIST => BYTEA,
+        oid => oid,
+    }
+}
 
 /// Whether a value of the type is sent back to the server as a parameter: only a type PostgreSQL is built with (below
 /// NOT_BUILT_IN), whose receive function is the server's own code and runs nobody's CHECK constraint. Not a pseudo-type (void,
 /// cstring, …; an anonymous record, a record[] and an anyarray go by their parts, each held to the same rule in `expr`) nor one
-/// of NO_INPUT
+/// of NO_INPUT that isn't sent as another (sent_as)
 fn takes_back(info: &PgTypeInfo, oid: u32) -> bool {
-    matches!(oid, RECORD | RECORD_ARRAY | ANYARRAY) || (oid < NOT_BUILT_IN && !(matches!(info.kind(), PgTypeKind::Pseudo) || oid == UNKNOWN || NO_INPUT.contains(&info.name())))
+    let no_input = NO_INPUT.contains(&info.name()) && sent_as(oid) == oid;
+    matches!(oid, RECORD | RECORD_ARRAY | ANYARRAY) || (oid < NOT_BUILT_IN && !(matches!(info.kind(), PgTypeKind::Pseudo) || oid == UNKNOWN || no_input))
 }
 
 /// A value's bytes as a parameter of its type
@@ -145,9 +167,10 @@ impl<'q> sqlx::Encode<'q, Postgres> for Raw<'q> {
     }
 }
 
-/// The SQL expression that is the value again: a parameter of its type. The server takes no parameter of an anonymous record, a
-/// record[] or an anyarray (pg_stats), so those are ROW(…) of the fields and ARRAY[…] of the elements, each by its own type
-/// (an array's lower bounds other than 1 are not kept). None: bytes that aren't the type's, a part of a type that isn't built
+/// The SQL expression that is the value again: a parameter of its type (sent_as). The server takes no parameter of an anonymous
+/// record, a record[] or an anyarray (pg_stats), so those are ROW(…) of the fields and ARRAY[…] of the elements, each by its own
+/// type; an array whose lower bounds aren't all 1 is its text with them written before, as array_out writes them (`[0:1]={…}`),
+/// which a record's text quotes as it does the array's. None: bytes that aren't the type's, a part of a type that isn't built
 /// in (NOT_BUILT_IN: never sent back), or records nested past MAX_DEPTH
 /// record: nfields(i32), then per field oid(u32) len(i32, -1 = NULL) bytes · array: see db::pg_array
 fn expr<'r>(oid: u32, b: &'r [u8], binds: &mut Vec<Raw<'r>>, depth: usize) -> Option<String> {
@@ -181,18 +204,23 @@ fn expr<'r>(oid: u32, b: &'r [u8], binds: &mut Vec<Raw<'r>>, depth: usize) -> Op
                 return Some("'{}'".into());
             }
             let dims: Vec<usize> = (0..ndim).map(|d| i32_at(12 + d * 8).and_then(|n| usize::try_from(n).ok())).collect::<Option<_>>()?;
+            let lower: Vec<i32> = (0..ndim).map(|d| i32_at(16 + d * 8)).collect::<Option<_>>()?;
             let mut pos = 12 + ndim * 8;
             let count = dims.iter().try_fold(1usize, |a, &n| a.checked_mul(n))?;
             let mut items: Vec<String> = (0..count).map(|_| part(elem, &mut pos, binds)).collect::<Option<_>>()?;
             for &n in dims.iter().rev() {
                 items = items.chunks(n.max(1)).map(|c| format!("ARRAY[{}]", c.join(", "))).collect();
             }
-            items.pop()
+            let array = items.pop()?;
+            if lower.iter().all(|&l| l == 1) {
+                return Some(array);
+            }
+            let bounds: String = dims.iter().zip(&lower).map(|(&n, &l)| format!("[{l}:{}]", i64::from(l) + n as i64 - 1)).collect();
+            Some(format!("('{bounds}=' || pg_catalog.format('%s', {array}))"))
         }
         _ if oid >= NOT_BUILT_IN => None,
         _ => {
-            // An untyped literal in a record (`row(1, 'a')`): its bytes are its text
-            binds.push(Raw { oid: if oid == UNKNOWN { TEXT } else { oid }, bytes: b });
+            binds.push(Raw { oid: sent_as(oid), bytes: b });
             Some(format!("${}", binds.len()))
         }
     }
@@ -261,7 +289,7 @@ async fn texts(conn: &mut PgConnection, asks: &[&Ask<'_>], of: &[usize]) -> Resu
         while i < of.len() {
             let ask = asks[of[i]];
             let before = binds.len();
-            let e = expr(ask.oid, ask.bytes, &mut binds, 0);
+            let e = expr(ask.read_as, ask.bytes, &mut binds, 0);
             // Over the statement's size: it goes in the next one (alone in a statement it is sent whatever its size)
             if !exprs.is_empty() && (binds.len() > MAX_PARAMS || bytes + ask.bytes.len() > MAX_BYTES) {
                 binds.truncate(before);
@@ -456,6 +484,17 @@ mod tests {
         assert_eq!(expr(ANYARRAY, &be(&[0, 0, 23]), &mut Vec::new(), 0).as_deref(), Some("'{}'"));
         assert_eq!(expr(ANYARRAY, &arr[..arr.len() - 2], &mut binds, 0), None);
         assert_eq!(expr(RECORD, &rec[..10], &mut binds, 0), None);
+        // Lower bounds other than 1 written before the array's text, as the server writes them: [0:1] and [0:1][5:5]
+        let (one, two) = (be(&[1, 0, 23, 2, 0, 4, 7, 4, 8]), be(&[2, 0, 23, 2, 0, 1, 5, 4, 7, 4, 8]));
+        let mut binds = Vec::new();
+        assert_eq!(expr(ANYARRAY, &one, &mut binds, 0).as_deref(), Some("('[0:1]=' || pg_catalog.format('%s', ARRAY[$1, $2]))"));
+        assert_eq!(expr(RECORD_ARRAY, &two, &mut binds, 0).as_deref(), Some("('[0:1][5:5]=' || pg_catalog.format('%s', ARRAY[ARRAY[$3], ARRAY[$4]]))"));
+        // A pg_node_tree goes back as text, a pg_mcv_list as a bytea (#259)
+        let tree = [be(&[1, PG_NODE_TREE as i32, 3]), b"{x}".to_vec()].concat();
+        let mut binds = Vec::new();
+        assert_eq!(expr(RECORD, &tree, &mut binds, 0).as_deref(), Some("ROW($1)"));
+        assert_eq!(expr(PG_MCV_LIST, b"\xc2\x51", &mut binds, 0).as_deref(), Some("$2"));
+        assert_eq!(binds.iter().map(|b| b.oid).collect::<Vec<_>>(), [TEXT, BYTEA]);
     }
 
     /// Only PostgreSQL's own types go back as parameters (a domain's receive function runs its CHECK constraints): a value of a
