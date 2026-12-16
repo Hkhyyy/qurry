@@ -4,6 +4,7 @@
  * The TUI side of the same corpus is checked in crates/shared (goldens/completion/tui.json).
  */
 import { describe, expect, it, vi } from "vitest";
+import type { CompletionTable } from "./api";
 import corpus from "../../crates/shared/tests/corpus/suggest.json";
 import assist from "../../crates/shared/tests/corpus/assist.json";
 import golden from "../../crates/shared/tests/goldens/completion/gui.json";
@@ -50,6 +51,7 @@ let current: Case | undefined;
 vi.mock("./api", () => ({
   meta: {
     completion: async (id: string) => (id === "assist" ? assist.tables : corpus.tables),
+    forgetCompletion: () => {},
     hints: async (_id: string, req: { keys: boolean; pairs: boolean }) => {
       asked.push(req);
       const mode = req.pairs ? "pairs" : req.keys ? "keys" : "values";
@@ -199,5 +201,24 @@ describe("console assist (GUI)", () => {
         await signatureProviders.get(lang).provideSignatureHelp(m, end);
       }
     }
+  });
+
+  // #287: a request waiting on a load that was under way when the source was forgotten (Refresh, a schema change) gets the list
+  // read after it, not the old one (whose index is freed)
+  it("drops a load under way when the source is forgotten", async () => {
+    const { meta } = await import("./api");
+    const { bindModel, invalidateCompletion } = await import("./completion");
+    invalidateCompletion("assist");
+    let release!: (v: CompletionTable[]) => void;
+    vi.spyOn(meta, "completion").mockImplementationOnce(() => new Promise((r) => (release = r)));
+    const uri = "inmemory://assist/forgotten";
+    const { text, position } = at("select * from ‸");
+    bindModel(uri, "assist", "");
+    const asked = providers.get("pgsql").provideCompletionItems(model(uri, text), position, { triggerKind: 0 });
+    invalidateCompletion("assist");
+    release([{ schema: "public", name: "stale_table", columns: [["id", "int8"]] }]);
+    const labels = (await asked).suggestions.map((x: any) => x.label.label ?? x.label);
+    expect(labels).toContain("users");
+    expect(labels).not.toContain("stale_table");
   });
 });

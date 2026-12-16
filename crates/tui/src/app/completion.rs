@@ -3,9 +3,14 @@ use super::*;
 impl App {
     // ───────── Autocomplete ─────────
 
-    /// Drop a Data Source's autocomplete metadata (disconnect·refresh·schema change), here and the one the core keeps for both apps
+    /// Drop a Data Source's autocomplete metadata (disconnect·refresh·schema change), here and the one the core keeps for both apps.
+    /// A load under way for it is dropped when it lands (#287), so the next one can start now
     pub fn forget_completion(&mut self, conn: &str) {
-        self.completion.retain(|t, _| qurry_core::app::split_target(t).0 != conn);
+        let base = qurry_core::app::split_target(conn).0;
+        let of_conn = |t: &String| qurry_core::app::split_target(t).0 == base;
+        self.completion.retain(|t, _| !of_conn(t));
+        self.completion_loading.retain(|t| !of_conn(t));
+        *self.completion_gen.entry(base.to_string()).or_default() += 1;
         self.state.forget_completion(conn);
     }
 
@@ -13,9 +18,20 @@ impl App {
         if self.completion.contains_key(&target) || !self.completion_loading.insert(target.clone()) {
             return;
         }
+        let conn = qurry_core::app::split_target(&target).0.to_string();
+        let gen_now = move |a: &App| a.completion_gen.get(&conn).copied().unwrap_or_default();
+        let started = gen_now(self);
         let st = self.state.clone();
         let t2 = target.clone();
-        self.spawn(async move { st.completion_meta(t2).await.map_err(err) }, move |a, r| {
+        #[cfg(test)]
+        let fake = self.fake_completion;
+        #[cfg(not(test))]
+        let fake: Option<FakeCompletion> = None;
+        self.spawn(async move { match fake { Some(f) => f(&t2), None => st.completion_meta(t2).await.map_err(err) } }, move |a, r| {
+            // Forgotten since it started: its list is from before, and a newer load may be under way
+            if gen_now(a) != started {
+                return;
+            }
             a.completion_loading.remove(&target);
             match r {
                 Ok(v) => {

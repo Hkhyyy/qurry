@@ -919,6 +919,34 @@ async fn typing_create_table_keeps_completion_working() {
     assert_eq!(marks, ["Unknown column \"nme\""]);
 }
 
+/// #287: a completion load still under way when the source's completion is forgotten (Refresh, a disconnect, a schema change run
+/// here) doesn't put its old list in when it lands. A load started after the forget isn't held up by it and is the one kept
+#[tokio::test]
+async fn completion_load_landing_after_a_forget_is_dropped() {
+    use qurry_core::meta::CompletionTable;
+    let mut h = Harness::new().await;
+    h.console_tab();
+    // The load opening the console started (no such source here) is over
+    h.settle().await;
+    let (conn, target) = (h.app.tabs[h.app.active].conn.clone(), h.app.tabs[h.app.active].target.clone());
+    let tables = |h: &Harness| h.app.completion.get(&target).map(|m| m.tables.iter().map(|t| t.name.clone()).collect::<Vec<_>>());
+    // A load's result waits in the app's queue until settle applies it: held until then
+    h.app.fake_completion = Some(|_| Ok(vec![CompletionTable { schema: "public".into(), name: "before".into(), ..Default::default() }]));
+    h.app.load_completion(target.clone());
+    assert!(h.app.completion_loading.contains(&target));
+    h.app.forget_completion(&conn);
+    h.settle().await;
+    assert_eq!(tables(&h), None, "the list from before the forget is dropped");
+
+    // Forgotten while one is under way, and loaded again at once: only the new one is kept
+    h.app.load_completion(target.clone());
+    h.app.forget_completion(&conn);
+    h.app.fake_completion = Some(|_| Ok(vec![CompletionTable { schema: "public".into(), name: "after".into(), ..Default::default() }]));
+    h.app.load_completion(target.clone());
+    h.settle().await;
+    assert_eq!(tables(&h), Some(vec!["after".to_string()]));
+}
+
 /// An unknown column is underlined; ⌥↩ on it lists the closest names and picking one replaces it. ⌥↩ anywhere else still runs
 #[tokio::test]
 async fn unknown_names_are_underlined_and_alt_enter_fixes_them() {
