@@ -18,6 +18,20 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::{Executor, PgPool};
 use std::time::{Duration, Instant};
 
+/// When the server started a backend, in µs since 1970, from pg_stat_activity `a` (Backend::cancel_read compares it so)
+macro_rules! started_us {
+    () => {
+        "(extract(epoch from a.backend_start) * 1000000)::int8"
+    };
+}
+
+/// The backend's pid and when it started (started_us): what read_limit stops its statement by (identify)
+macro_rules! backend {
+    () => {
+        concat!("SELECT pg_catalog.pg_backend_pid(), (SELECT ", started_us!(), " FROM pg_catalog.pg_stat_activity a WHERE a.pid = pg_catalog.pg_backend_pid())")
+    };
+}
+
 const REL_OID: &str = "(select c.oid from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = $1 and c.relname = $2)";
 
 fn qi(s: &str) -> String {
@@ -859,6 +873,16 @@ impl Backend for PgPool {
         Ok(sqlx::query_scalar("select pg_cancel_backend($1)").bind(pid as i32).fetch_one(self).await?)
     }
 
+    /// Only the backend that pid had when the read began (#270: where pids are reused quickly, as on Windows, a new backend of the
+    /// same role could have it a moment later)
+    async fn cancel_read(&self, pid: i64, started: i64) -> AppResult<bool> {
+        if started == 0 {
+            return self.cancel(pid).await;
+        }
+        let sql = concat!("select coalesce((select pg_catalog.pg_cancel_backend(a.pid) from pg_catalog.pg_stat_activity a where a.pid = $1 and ", started_us!(), " = $2), false)");
+        Ok(sqlx::query_scalar(sql).bind(pid as i32).bind(started).fetch_one(self).await?)
+    }
+
     /// One statement (the extended protocol), with search_path set for the transaction only: the connection goes back to the pool as
     /// it was. Strings read as the guard read them (begin_read_only). `started` right before the count: a cancel during the setup
     /// would reach an idle backend and be lost
@@ -886,9 +910,9 @@ impl Backend for PgPool {
             tx.commit().await?;
             return Ok(r);
         }
-        use sqlx::Row;
         let mut conn = ReadConn::new(self.acquire().await?, crate::db::Pool::Pg(self.clone()));
-        conn.id = conn.fetch_one(sqlx::raw_sql("BEGIN; SELECT pg_catalog.pg_backend_pid()")).await?.try_get::<i32, _>(0)? as i64;
+        let row = conn.fetch_one(sqlx::raw_sql(concat!("BEGIN; ", backend!()))).await?;
+        identify(&mut conn, &row)?;
         // Failed: dropped as well (the server rolls back as the connection closes)
         let r = batch_on(&mut conn, statements, exact_one, true, snaps).await?;
         read_limit::finish(async move {
@@ -1010,13 +1034,26 @@ async fn end_stale(conn: &mut sqlx::PgConnection) -> bool {
 /// The transaction MCP reads and MCP CSV exports run in: READ ONLY, 60 seconds (so queries sent by others do not hold the server
 /// for long), string parsing that matches guard (even if the server or role sets standard_conforming_strings = off). One round
 /// trip, which also tells the backend's pid: read_limit stops the statement by it
-const BEGIN_READ_ONLY: &str = "BEGIN READ ONLY; SET LOCAL statement_timeout = '60s'; SET LOCAL standard_conforming_strings = on; SELECT pg_catalog.pg_backend_pid()";
+/// backend!(), for tests
+#[cfg(test)]
+pub(super) const BACKEND_ID: &str = backend!();
+
+const BEGIN_READ_ONLY: &str = concat!("BEGIN READ ONLY; SET LOCAL statement_timeout = '60s'; SET LOCAL standard_conforming_strings = on; ", backend!());
+
+
+/// `conn`'s pid and start, from a row of backend!()
+fn identify(conn: &mut ReadConn<sqlx::Postgres>, row: &sqlx::postgres::PgRow) -> AppResult<()> {
+    use sqlx::Row;
+    conn.id = row.try_get::<i32, _>(0)? as i64;
+    conn.started = row.try_get::<Option<i64>, _>(1)?.unwrap_or(0);
+    Ok(())
+}
 
 /// A pooled connection with that transaction open (end_read_only rolls it back and gives the connection back)
 pub(super) async fn begin_read_only(pool: &PgPool) -> AppResult<ReadConn<sqlx::Postgres>> {
-    use sqlx::Row;
     let mut conn = ReadConn::new(pool.acquire().await?, crate::db::Pool::Pg(pool.clone()));
-    conn.id = conn.fetch_one(sqlx::raw_sql(BEGIN_READ_ONLY)).await?.try_get::<i32, _>(0)? as i64;
+    let row = conn.fetch_one(sqlx::raw_sql(BEGIN_READ_ONLY)).await?;
+    identify(&mut conn, &row)?;
     Ok(conn)
 }
 
@@ -1055,12 +1092,11 @@ impl FtsSession {
     /// A search's connection from the pool, with its pid (read_limit stops the statement by it)
     async fn open(pool: &PgPool) -> AppResult<(ReadConn<sqlx::Postgres>, FtsSession)> {
         let mut conn = ReadConn::new(pool.acquire().await?, crate::db::Pool::Pg(pool.clone()));
-        let (pid, was, version): (i32, String, i32) = sqlx::query_as(
-            "select pg_catalog.pg_backend_pid(), pg_catalog.current_setting('statement_timeout'), pg_catalog.current_setting('server_version_num')::int",
-        )
-        .fetch_one(&mut *conn)
-        .await?;
-        conn.id = pid as i64;
+        use sqlx::Row;
+        let sql = concat!(backend!(), ", pg_catalog.current_setting('statement_timeout'), pg_catalog.current_setting('server_version_num')::int");
+        let row = conn.fetch_one(sql).await?;
+        identify(&mut conn, &row)?;
+        let (was, version): (String, i32) = (row.try_get(2)?, row.try_get(3)?);
         Ok((conn, FtsSession { was, chain: version >= 120000 }))
     }
 

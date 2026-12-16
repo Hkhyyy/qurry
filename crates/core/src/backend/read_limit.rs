@@ -26,12 +26,15 @@ pub(crate) struct ReadConn<DB: sqlx::Database> {
     pool: Pool,
     /// The server's id of the connection (pg_backend_pid, connection_id); 0 until it is known
     pub(crate) id: i64,
+    /// When the server started the connection (PostgreSQL's backend_start, in µs): the cancel reaches this connection only, not a
+    /// later one that got the same pid (Backend::cancel_read). 0: not known
+    pub(crate) started: i64,
     kept: bool,
 }
 
 impl<DB: sqlx::Database> ReadConn<DB> {
     pub(crate) fn new(conn: PoolConnection<DB>, pool: Pool) -> Self {
-        ReadConn { conn, pool, id: 0, kept: false }
+        ReadConn { conn, pool, id: 0, started: 0, kept: false }
     }
 
     /// The read is over and nothing of it is left on the connection: back to the pool, before the caller goes on (dropping it would
@@ -62,18 +65,18 @@ impl<DB: sqlx::Database> Drop for ReadConn<DB> {
         }
         self.conn.close_on_drop();
         if self.id != 0 {
-            stop(self.pool.clone(), self.id);
+            stop(self.pool.clone(), self.id, self.started);
         }
     }
 }
 
-/// Cancel what connection `id` runs, from another connection of the pool, until the server has no such connection any more (it
-/// was closed, so it goes when its statement ends)
-fn stop(pool: Pool, id: i64) {
+/// Cancel what connection `id` (started at `started`) runs, from another connection of the pool, until the server has no such
+/// connection any more (it was closed, so it goes when its statement ends)
+fn stop(pool: Pool, id: i64, started: i64) {
     let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
     let task = rt.spawn(async move {
         let again = async {
-            while let Ok(true) = dispatch!(pool, b => b.cancel(id).await) {
+            while let Ok(true) = dispatch!(pool, b => b.cancel_read(id, started).await) {
                 tokio::time::sleep(STOP_AGAIN).await;
             }
         };
@@ -233,6 +236,47 @@ mod tests {
     async fn read_limit_pg() {
         let Some(s) = crate::testenv::pg() else { return };
         limits_on(s).await;
+    }
+
+    /// A dropped read's cancel reaches the backend the read began on, not a later backend that got the same pid (#270: where
+    /// pids are reused quickly, as on Windows). A reused pid can't be had on demand, so a read is made to hold another running
+    /// backend's pid with its own start: that backend's statement runs on to its end; with that backend's own start it is
+    /// cancelled. QURRY_TEST_PG=… cargo test -p qurry-core read_cancel_only_its_backend -- --ignored
+    async fn sleep(c: &mut sqlx::PgConnection) -> Result<(), String> {
+        sqlx::query("select pg_sleep(1.5)").execute(c).await.map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn read_cancel_only_its_backend() {
+        let Some(s) = crate::testenv::pg() else { return };
+        let pool = connect(&s.cfg, s.password.as_deref()).await.expect("connect");
+        let Pool::Pg(p) = &pool else { unreachable!() };
+        // Another backend, running a statement of 1.5 s
+        let mut other = p.acquire().await.unwrap().detach();
+        let (pid, started): (i32, i64) = sqlx::query_as(super::super::pg::BACKEND_ID).fetch_one(&mut other).await.unwrap();
+        // A read that began on a backend of its own, holding the other's pid as if it had been given that pid again
+        let read = super::super::pg::begin_read_only(p).await.unwrap();
+        assert!(read.started > 0 && read.started != started);
+        let running = tokio::spawn(async move {
+            let r = sleep(&mut other).await;
+            (r, other)
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut read = read;
+        read.id = pid as i64;
+        drop(read);
+        stopped().await;
+        let (r, mut other) = running.await.unwrap();
+        assert_eq!(r, Ok(()), "the other backend's statement was cancelled");
+        // With the other backend's own start, its statement is cancelled
+        let running = tokio::spawn(async move { sleep(&mut other).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(dispatch!(pool, b => b.cancel_read(pid as i64, started).await).unwrap());
+        let r = running.await.unwrap();
+        assert!(r.as_ref().is_err_and(|e| e.contains("canceling statement")), "{r:?}");
+        // A backend that is gone: nothing to cancel, so the read's stop ends at once
+        assert!(!dispatch!(pool, b => b.cancel_read(i32::MAX as i64, started).await).unwrap());
     }
 
     #[tokio::test]
