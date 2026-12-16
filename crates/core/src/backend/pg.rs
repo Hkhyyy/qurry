@@ -1331,8 +1331,7 @@ mod tests {
         s.cfg.options.startup_script = "SET statement_timeout = '123s'".into();
         let crate::db::Pool::Pg(p) = crate::db::connect(&s.cfg, s.password.as_deref()).await.expect("connect") else { unreachable!() };
         sqlx::raw_sql(
-            "create extension if not exists pg_stat_statements; \
-             create schema s; \
+            "create schema s; \
              do $$ begin for i in 100..219 loop execute format('create table s.t%s (id int, body text)', i); end loop; \
                          for i in 100..159 loop execute format('create table s.v%s (id int, body text)', i); end loop; end $$; \
              insert into s.t150 values (1, 'a needle'); \
@@ -1344,7 +1343,13 @@ mod tests {
         .execute(&p)
         .await
         .unwrap();
+        // The statements are counted where pg_stat_statements is loaded (the rust job's server; not the compat job's PostgreSQL 12)
+        let counted = sqlx::raw_sql("create extension if not exists pg_stat_statements").execute(&p).await.is_ok()
+            && sqlx::query("select 1 from pg_stat_statements limit 1").fetch_optional(&p).await.is_ok();
         let calls = async |like: &str| -> i64 {
+            if !counted {
+                return 0;
+            }
             let sql = "select coalesce(sum(calls), 0)::int8 from pg_stat_statements where dbid = (select oid from pg_database where datname = current_database()) and query ilike $1";
             sqlx::query_scalar(sql).bind(like).fetch_one(&p).await.unwrap()
         };
@@ -1360,8 +1365,12 @@ mod tests {
         assert!(!sqlx::query_scalar::<_, bool>("select is_called from s.hits").fetch_one(&p).await.unwrap(), "nextval ran");
         let after = [calls("BEGIN READ ONLY%").await, calls("SET statement_timeout%").await, calls("SET LOCAL%").await];
         // A BEGIN at the start and after the table that timed out; the timeout set at the start and put back at the end
-        assert_eq!([after[0] - before[0], after[1] - before[1], after[2] - before[2]], [2, 2, 0]);
-        assert!(calls("ROLLBACK AND CHAIN").await >= 3);
+        if counted {
+            assert_eq!([after[0] - before[0], after[1] - before[1], after[2] - before[2]], [2, 2, 0]);
+            assert!(calls("ROLLBACK AND CHAIN").await >= 3);
+        } else {
+            eprintln!("pg_stat_statements isn't loaded on this server: statements not counted");
+        }
         // Every connection of the pool, the search's among them, has the session's timeout back
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let mut all = Vec::new();
