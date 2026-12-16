@@ -12,6 +12,9 @@ pub struct HistoryItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub database: Option<String>,
     pub sql: String,
+    /// The statement as written, when user parameters (`:name`) had values put in for the run (`sql`): what Save as Snippet keeps
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_written: Option<String>,
     /// Milliseconds (Unix)
     pub ts: i64,
 }
@@ -51,6 +54,25 @@ pub fn redact(sql: &str) -> String {
 pub const MAX_ITEMS: usize = 5000;
 /// A single statement is kept only up to this length (so large scripts aren't stored whole)
 const MAX_SQL: usize = 64 * 1024;
+
+/// A statement as history keeps it: trimmed, passwords masked, cut at [`MAX_SQL`]
+fn kept(sql: &str) -> String {
+    let mut sql = redact(sql.trim());
+    if sql.len() > MAX_SQL {
+        let mut cut = MAX_SQL;
+        while !sql.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        sql.truncate(cut);
+    }
+    sql
+}
+
+/// A new entry for a statement that ran; None for a blank one
+fn entry(conn_id: &str, database: Option<&str>, sql: &str, ts: i64) -> Option<HistoryItem> {
+    let sql = kept(sql);
+    (!sql.is_empty()).then(|| HistoryItem { id: uuid::Uuid::new_v4().to_string(), conn_id: conn_id.into(), database: database.map(String::from), sql, as_written: None, ts })
+}
 
 pub struct History {
     dir: PathBuf,
@@ -125,29 +147,21 @@ impl History {
     }
 
     pub fn add(&self, conn_id: &str, database: Option<&str>, sql: &str) -> AppResult<()> {
-        self.add_all(conn_id, database, &[sql.to_string()])
+        self.add_written(conn_id, database, sql, None)
+    }
+
+    /// A console statement that ran with its user parameters' values put in (`sql`), and as written (`:name` left in). The written
+    /// text is kept only when it differs, masked and cut as `sql` is
+    pub fn add_written(&self, conn_id: &str, database: Option<&str>, sql: &str, as_written: Option<&str>) -> AppResult<()> {
+        let Some(mut item) = entry(conn_id, database, sql, now_ms()) else { return Ok(()) };
+        item.as_written = as_written.map(kept).filter(|w| !w.is_empty() && *w != item.sql);
+        self.append(&[item])
     }
 
     /// Several statements (a grid Submit's) in one append, each redacted and cut like [`History::add`]'s
     pub fn add_all(&self, conn_id: &str, database: Option<&str>, sqls: &[String]) -> AppResult<()> {
         let ts = now_ms();
-        let items: Vec<HistoryItem> = sqls
-            .iter()
-            .filter_map(|sql| {
-                let mut sql = redact(sql.trim());
-                if sql.is_empty() {
-                    return None;
-                }
-                if sql.len() > MAX_SQL {
-                    let mut cut = MAX_SQL;
-                    while !sql.is_char_boundary(cut) {
-                        cut -= 1;
-                    }
-                    sql.truncate(cut);
-                }
-                Some(HistoryItem { id: uuid::Uuid::new_v4().to_string(), conn_id: conn_id.into(), database: database.map(String::from), sql, ts })
-            })
-            .collect();
+        let items: Vec<HistoryItem> = sqls.iter().filter_map(|sql| entry(conn_id, database, sql, ts)).collect();
         if items.is_empty() {
             return Ok(());
         }
@@ -183,7 +197,7 @@ impl History {
         let new: Vec<HistoryItem> = items
             .into_iter()
             .filter(|i| have.insert(i.id.clone()))
-            .map(|i| HistoryItem { sql: redact(&i.sql), ..i })
+            .map(|i| HistoryItem { sql: redact(&i.sql), as_written: i.as_written.map(|w| redact(&w)), ..i })
             .collect();
         if !new.is_empty() {
             self.append(&new)?;
@@ -279,6 +293,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
+    /// #288: a run with user parameters keeps the statement as written too (masked like `sql`); one without, or with nothing put
+    /// in, has none, and its line has no field at all
+    #[test]
+    fn keeps_the_statement_as_written() {
+        let (h, d) = tmp();
+        h.add_written("a", Some("shop"), "select * from orders where id = 42", Some("select * from orders where id = :id")).unwrap();
+        h.add_written("a", None, "alter role r password 'pw' valid until '2030-01-01'", Some("alter role r password 'pw' valid until :until")).unwrap();
+        h.add_written("a", None, "select 1", Some(" select 1 ")).unwrap();
+        h.add("a", None, "select 2").unwrap();
+        let raw = std::fs::read_to_string(d.join("history.jsonl")).unwrap();
+        assert!(!raw.contains("'pw'"), "{raw}");
+        assert_eq!(raw.matches("asWritten").count(), 2, "{raw}");
+        let v = h.list(Some("a"), "", 10);
+        let written = |i: usize| v[i].as_written.as_deref();
+        assert_eq!((v[0].sql.as_str(), written(0)), ("select 2", None));
+        assert_eq!((v[1].sql.as_str(), written(1)), ("select 1", None));
+        assert_eq!(written(2), Some("alter role r password '***' valid until :until"));
+        assert_eq!((v[3].sql.as_str(), written(3)), ("select * from orders where id = 42", Some("select * from orders where id = :id")));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// Lines round-trip with and without the field, and a line written before it existed still reads
+    #[test]
+    fn history_lines_read_with_or_without_as_written() {
+        let with = HistoryItem { id: "1".into(), conn_id: "a".into(), database: None, sql: "select 42".into(), as_written: Some("select :id".into()), ts: 5 };
+        let line = serde_json::to_string(&with).unwrap();
+        assert!(line.contains(r#""asWritten":"select :id""#), "{line}");
+        assert_eq!(serde_json::from_str::<HistoryItem>(&line).unwrap(), with);
+        let without = HistoryItem { as_written: None, ..with };
+        let line = serde_json::to_string(&without).unwrap();
+        assert!(!line.contains("asWritten"), "{line}");
+        assert_eq!(serde_json::from_str::<HistoryItem>(&line).unwrap(), without);
+        let old: HistoryItem = serde_json::from_str(r#"{"id":"o","connId":"a","database":"shop","sql":"select 1","ts":1}"#).unwrap();
+        assert_eq!((old.sql.as_str(), old.as_written), ("select 1", None));
+    }
+
     #[test]
     fn history_newest_first_filtered_and_deduplicated() {
         let (h, d) = tmp();
@@ -297,7 +347,7 @@ mod tests {
         h.add("a", None, "create user x password 'pw'").unwrap();
         assert_eq!(h.list(Some("a"), "", 1)[0].sql, "create user x password '***'");
         // Migrating old history: existing ids are skipped
-        let old = HistoryItem { id: "old1".into(), conn_id: "a".into(), database: None, sql: "select 0".into(), ts: 1 };
+        let old = HistoryItem { id: "old1".into(), conn_id: "a".into(), database: None, sql: "select 0".into(), as_written: None, ts: 1 };
         assert_eq!(h.import(vec![old.clone(), old]).unwrap(), 1);
         assert_eq!(h.list(Some("a"), "select 0", 5).len(), 1);
         std::fs::remove_dir_all(d).unwrap();

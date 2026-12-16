@@ -138,6 +138,8 @@ interface Props {
   onSubmit: (entryId: string, statements: string[]) => Promise<void>;
   onExport: (sql: string, grid: GridRows) => void;
   onHistory: () => void;
+  /** The editor's context menu › Save as Snippet…: the selection, or the statement at the caret, as written */
+  onSaveSnippet?: (sql: string) => void;
   onTxMode: (manual: boolean) => void;
   onCommit: () => void;
   onRollback: () => void;
@@ -458,6 +460,7 @@ export function ConsolePane(p: Props) {
                   p.onSetActiveResult("output");
                   setMarkedOut({ out });
                 }}
+                onSaveSnippet={p.onSaveSnippet}
                 registerApi={(id, a) => {
                   setApi(a);
                   p.registerApi(id, { ...a, loading: () => pending.current !== null, cancelPending });

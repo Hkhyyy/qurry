@@ -323,8 +323,9 @@ pub(crate) fn report_progress(app: &tauri::AppHandle, state: &AppState, job: &st
 // ───────── Query history·snippets (same files as the TUI) ─────────
 
 #[tauri::command]
-pub fn history_add(state: State<'_, AppState>, conn_id: String, database: Option<String>, sql: String) -> AppResult<()> {
-    state.history.add(&conn_id, database.as_deref(), &sql)
+/// as_written: the console statement with its `:name` parameters, when their values were put in for the run (#288)
+pub fn history_add(state: State<'_, AppState>, conn_id: String, database: Option<String>, sql: String, as_written: Option<String>) -> AppResult<()> {
+    state.history.add_written(&conn_id, database.as_deref(), &sql, as_written.as_deref())
 }
 
 #[tauri::command]

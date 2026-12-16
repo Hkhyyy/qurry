@@ -1388,6 +1388,58 @@ async fn params_ask_before_the_run_and_run_the_final_sql() {
     h.key("Esc");
 }
 
+/// The Snippet name popup: type the name and save
+fn name_snippet(h: &mut Harness, name: &str) {
+    let Some(Popup::Input { input, .. }) = &mut h.app.popup else { panic!("no name input: {}", h.app.status) };
+    *input = tui_textarea::TextArea::from([name]);
+    h.key("Enter");
+}
+
+fn snippet_sql(h: &Harness, name: &str) -> String {
+    h.app.state.history.snippets(Some("test")).into_iter().find(|s| s.name == name).unwrap_or_else(|| panic!("no snippet {name}")).sql
+}
+
+/// #288: a run with `:id` is listed in Query History as it ran, and ⌃s there saves the snippet as written; picking the entry
+/// still puts what ran in the console
+#[tokio::test]
+async fn history_saves_a_parameter_run_as_written() {
+    let mut h = Harness::new().await;
+    h.app.fake_db = Some(fake);
+    let sql = "select * from t where id = :id";
+    h.console_with(sql, 0, 0);
+    h.key("Ctrl+Enter");
+    h.type_str("42");
+    h.key("Enter");
+    h.settle().await;
+    h.app.run_action(crate::app::Action::QueryHistory);
+    let s = h.screen(120, 30);
+    assert!(s.contains("select * from t where id = 42") && s.contains("⌃s saves as a snippet"), "{s}");
+    h.key("Ctrl+s");
+    name_snippet(&mut h, "order by id");
+    assert_eq!(snippet_sql(&h, "order by id"), sql);
+    assert!(h.app.status.contains("saved"), "{}", h.app.status);
+    // Enter still inserts what ran
+    h.console_tab();
+    h.app.run_action(crate::app::Action::QueryHistory);
+    h.key("Enter");
+    assert_eq!(h.console_text(), "select * from t where id = 42");
+}
+
+/// #288: Save Query as Snippet from the console keeps the selection, or the statement at the caret, as written
+#[tokio::test]
+async fn console_snippet_is_the_selection_or_the_statement_at_the_caret() {
+    let mut h = Harness::new().await;
+    h.console_with("select 1;\nselect * from t where id = :id;\nselect 3;", 1, 3);
+    h.app.run_action(crate::app::Action::SaveSnippet);
+    name_snippet(&mut h, "at caret");
+    assert_eq!(snippet_sql(&h, "at caret"), "select * from t where id = :id");
+    h.console_with("select a, :b from t", 0, 7);
+    h.key("Shift+End");
+    h.app.run_action(crate::app::Action::SaveSnippet);
+    name_snippet(&mut h, "selected");
+    assert_eq!(snippet_sql(&h, "selected"), "a, :b from t");
+}
+
 /// Tab and ↑↓ move between the fields (around), and Enter runs from any of them with every value; a cast is not a parameter
 #[tokio::test]
 async fn params_fields_move_and_casts_dont_ask() {

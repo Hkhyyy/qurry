@@ -135,6 +135,10 @@ A quote, parenthesis or bracket left open — or a closing one without an opener
 
 Query history and snippets are kept in the config folder and shared by the GUI and the TUI (passwords in `PASSWORD '…'` / `IDENTIFIED BY '…'` are masked). GUI: `⌥⌘e` (History / Snippets tabs, Save as Snippet) · TUI: `⌃k` › Query History…, Snippets…, Save Query as Snippet….
 
+- History lists each statement as it ran, with any [user parameters](getting-started.md#user-parameters) filled in. Opening an entry puts that text in the console.
+- **Save as Snippet** from History saves the statement as written, with its `:name` parameters, so running the snippet asks for the values again. GUI: the **Save as Snippet…** button. TUI: `⌃s` in Query History.
+- Saving from the console saves the selection, or the statement at the caret if nothing is selected, as written. GUI: the editor's context menu › **Save as Snippet…** or `⌘k` › **Save Query as Snippet…**. TUI: `⌃k` › **Save Query as Snippet…**. Neither has a default key (DataGrip's Save as Live Template has none); you can set one in the keymap.
+
 ## Explain plan
 
 The GUI and TUI consoles (and the MCP `explain` tool) send the statement each kind has: PostgreSQL `EXPLAIN (FORMAT JSON)` in the consoles, drawn as a tree, and `EXPLAIN (FORMAT TEXT)` from the MCP tool; MySQL, DuckDB and ClickHouse `EXPLAIN`; SQLite `EXPLAIN QUERY PLAN`. Those plans are shown as rows. SQLite and ClickHouse have no Explain Analyze. SQL Server, Oracle, MongoDB, Redis and the vector databases have no Explain in Qurry: the console says so and sends nothing, so run the statement without Explain.
