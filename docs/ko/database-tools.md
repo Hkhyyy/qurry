@@ -135,6 +135,10 @@ GUI 와 TUI 는 같은 엔진으로 자동완성하므로 같은 후보를 같�
 
 쿼리 히스토리와 스니펫은 설정 폴더에 저장되고 GUI · TUI 가 함께 씁니다 (`PASSWORD '…'` / `IDENTIFIED BY '…'` 의 비밀번호는 가립니다). GUI: `⌥⌘e` (History / Snippets 탭, Save as Snippet) · TUI: `⌃k` › Query History…, Snippets…, Save Query as Snippet….
 
+- 히스토리에는 실행된 문장이 그대로, [사용자 파라미터](getting-started.md#사용자-파라미터) 값이 들어간 채로 나옵니다. 항목을 열면 그 문장이 콘솔에 들어갑니다.
+- 히스토리에서 **Save as Snippet** 을 하면 `:name` 파라미터가 있는, 작성한 그대로의 문장을 저장합니다. 그래서 스니펫을 실행하면 값을 다시 묻습니다. GUI: **Save as Snippet…** 버튼. TUI: Query History 에서 `⌃s`.
+- 콘솔에서 저장하면 선택한 글을, 선택이 없으면 커서가 있는 문장을 작성한 그대로 저장합니다. GUI: 에디터 컨텍스트 메뉴 › **Save as Snippet…** 또는 `⌘k` › **Save Query as Snippet…**. TUI: `⌃k` › **Save Query as Snippet…**. 둘 다 기본 단축키는 없습니다 (DataGrip 의 Save as Live Template 도 없음). 키맵에서 지정할 수 있습니다.
+
 ## 실행 계획
 
 GUI · TUI 콘솔 (그리고 MCP `explain` 도구) 은 종류마다 맞는 문장을 보냅니다: PostgreSQL 은 콘솔에서 `EXPLAIN (FORMAT JSON)` 이고 트리로 그리며, MCP 도구는 `EXPLAIN (FORMAT TEXT)` 입니다. MySQL · DuckDB · ClickHouse 는 `EXPLAIN`, SQLite 는 `EXPLAIN QUERY PLAN` 이고 계획을 행으로 보여 줍니다. SQLite · ClickHouse 에는 Explain Analyze 가 없습니다. SQL Server · Oracle · MongoDB · Redis · 벡터 DB 는 Qurry 에서 Explain 이 안 됩니다: 콘솔이 그렇다고 말하고 아무것도 보내지 않으니, Explain 없이 실행하세요.

@@ -599,6 +599,8 @@ pub enum PAction {
     Dba(String),
     /// Query picked from history·snippets into the console
     InsertSql(String),
+    /// A Query History entry: picked, what ran goes into the console; ⌃s saves it as a snippet as written (its `:name` left in, #288)
+    History { sql: String, written: Option<String> },
     /// Picked from the production audit log: undo SQL into a new console for that Data Source (or the reason if none)
     OpenUndo { conn: String, db: Option<String>, undo: Option<String>, note: String },
     /// Multi-step pick (compare·migration): the picked value

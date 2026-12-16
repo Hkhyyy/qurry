@@ -454,7 +454,7 @@ export interface ImportRow { text: string; note: string; value: string; tone: "w
 /** What an import would do; importable 0 = a notice instead of the confirm (core import::ImportPlan) */
 export interface ImportPlan { title: string; message: string; rows: ImportRow[]; importable: number }
 
-export interface HistoryItem { id: string; connId: string; database?: string; sql: string; ts: number }
+export interface HistoryItem { id: string; connId: string; database?: string; sql: string; /** The statement with its :name parameters, when values were put in for the run */ asWritten?: string; ts: number }
 export interface Snippet { id: string; name: string; sql: string; connId?: string | null }
 /** Test data generation: fill method per column · sample rows · warnings */
 export interface FakePreview { plan: { name: string; dataType: string; how: string }[]; result: QueryResult; warnings: string[] }
@@ -494,7 +494,7 @@ export interface AuditEntry { id: string; ts: number; connId: string; connName: 
 export const auditLog = (connId: string | null, filter: string, limit = 500) => invoke<AuditEntry[]>("audit_log", { connId, filter, limit });
 /** Query history·snippets (config folder, shared with the TUI) */
 export const history = {
-  add: (connId: string, database: string | undefined, sql: string) => invoke<void>("history_add", { connId, database: database ?? null, sql }),
+  add: (connId: string, database: string | undefined, sql: string, asWritten?: string) => invoke<void>("history_add", { connId, database: database ?? null, sql, asWritten: asWritten ?? null }),
   list: (connId: string | null, filter: string, limit = 500) => invoke<HistoryItem[]>("history_list", { connId, filter, limit }),
   remove: (id: string) => invoke<void>("history_delete", { id }),
   import: (items: HistoryItem[]) => invoke<number>("history_import", { items }),

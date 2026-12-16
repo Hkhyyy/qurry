@@ -352,7 +352,7 @@ impl App {
             }
             PAction::Run { stmts, spans, explain } => self.run_marked(stmts, spans, explain, false),
             PAction::Dba(r) => self.dba_open(r),
-            PAction::InsertSql(q) => self.insert_sql(q),
+            PAction::InsertSql(q) | PAction::History { sql: q, .. } => self.insert_sql(q),
             PAction::OpenUndo { conn, db, undo, note } => self.open_undo(conn, db, undo, note, shown),
             PAction::Pick(v) => self.flow_pick(v),
             PAction::DbaSql(t) => self.dba_sql(t),

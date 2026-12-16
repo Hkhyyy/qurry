@@ -390,7 +390,9 @@ const redisKeys = (id: string) =>
 /** SCAN MATCH with * and ? only */
 const redisMatch = (pattern: string | undefined, key: string) =>
   new RegExp(`^${(pattern?.trim() || "*").replace(/[.+^${}()|\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`).test(key);
-const historyAdded: { id: string; connId: string; database?: string; sql: string; ts: number }[] = [];
+const historyAdded: { id: string; connId: string; database?: string; sql: string; asWritten?: string; ts: number }[] = [];
+/** Snippets saved this session (after the fixed one) */
+const snippetsSaved: { id: string; name: string; sql: string; connId?: string | null }[] = [];
 /** Consoles with an open transaction (tab id → data source name), kept across a reload like the backend's sessions */
 const TX_KEY = "mock-open-tx";
 const openTxs = (): Record<string, string> => JSON.parse(sessionStorage.getItem(TX_KEY) ?? "{}");
@@ -913,7 +915,8 @@ const handlers: Record<string, (a: any) => unknown> = {
   save_migration: (a: any) => `${a.dir}/V4__x.sql`,
   // Kept for the session, newest first; the core masks passwords (AUTH …) as history::redact does. window.__mockHistoryRows
   // (stories): that many more queries after these, for a long list
-  history_add: (a: any) => void historyAdded.unshift({ id: `ha${historyAdded.length}`, connId: a.connId, database: a.database ?? undefined, sql: String(a.sql).replace(/^(\s*auth\s+).*$/i, "$1***"), ts: Date.now() }),
+  history_add: (a: any) =>
+    void historyAdded.unshift({ id: `ha${historyAdded.length}`, connId: a.connId, database: a.database ?? undefined, sql: String(a.sql).replace(/^(\s*auth\s+).*$/i, "$1***"), asWritten: a.asWritten ?? undefined, ts: Date.now() }),
   history_list: (a: any) =>
     [
       ...historyAdded,
@@ -1002,8 +1005,12 @@ const handlers: Record<string, (a: any) => unknown> = {
     { id: "a0", ts: Date.now() - 7200000, connId: "prod", connName: "[PROD] shop_app", sql: "alter table users add column email text", inTx: false, error: "ERROR: column \"email\" already exists" },
   ],
   history_import: () => 0,
-  snippets: () => [{ id: "s1", name: "Suspicious IPs (failed logins)", sql: "SELECT client_ip, count(*) FILTER (WHERE code NOT LIKE 'S%') AS failed FROM logs.user_activity_log GROUP BY 1 HAVING count(*) >= 3", connId: null }],
-  snippet_save: (a: any) => ({ ...a.snippet, id: "s2" }),
+  snippets: () => [{ id: "s1", name: "Suspicious IPs (failed logins)", sql: "SELECT client_ip, count(*) FILTER (WHERE code NOT LIKE 'S%') AS failed FROM logs.user_activity_log GROUP BY 1 HAVING count(*) >= 3", connId: null }, ...snippetsSaved],
+  snippet_save: (a: any) => {
+    const s = { ...a.snippet, id: `s${snippetsSaved.length + 2}` };
+    snippetsSaved.push(s);
+    return s;
+  },
   snippet_delete: () => null,
   analyze_plan: () => ({
     op: "Gather Merge", detail: "", startup: 1000, total: 6200.5, rows: 12, actualTime: 45.0, actualRows: 766, loops: 1, selfTime: 19.2, pct: 42.6,

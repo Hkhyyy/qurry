@@ -1102,6 +1102,25 @@ export const ConsoleStatementsPopup: S = {
     await waitFor(() => expect(canvasElement.querySelector(".stmt-preview")).not.toBeNull(), { timeout: 10000 });
   },
 };
+/** The editor's context menu: Save as Snippet… keeps the selection, or the statement at the caret, as written (its :name left in, #288) */
+export const ConsoleContextMenu: S = {
+  name: "Console — context menu (Save as Snippet…)",
+  render: () => (
+    <Frame h={420}>
+      <ConsolePane {...consoleProps} tabId="story-ctx" initialSql={"select 1;\nselect * from orders where id = :id;"} results={[]} activeResult="output" onSaveSnippet={noop} />
+    </Frame>
+  ),
+  play: async ({ canvasElement }) => {
+    const ed = await waitFor(() => monaco.editor.getEditors().find((e) => canvasElement.contains(e.getContainerDomNode())) ?? Promise.reject(new Error("no editor yet")));
+    ed.focus();
+    ed.setPosition({ lineNumber: 2, column: 10 });
+    // A right-click on the second line (Monaco opens its menu at the pointer)
+    const line = canvasElement.querySelectorAll<HTMLElement>(".view-line")[1];
+    const r = line.getBoundingClientRect();
+    fireEvent.contextMenu(line, { clientX: r.left + 40, clientY: r.top + r.height / 2, button: 2 });
+    await waitFor(() => expect(document.querySelector(".monaco-menu-container")?.textContent).toContain("Save as Snippet…"), { timeout: 10000 });
+  },
+};
 /** The shared completion engine in the console (mock metadata: orders.user_id → users.id, the user function order_total): an
  * unknown column underlined (⌥↩ lists the closest names) and signature help inside a call's parentheses */
 export const ConsoleAssist: S = {

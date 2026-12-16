@@ -31,6 +31,7 @@ import { editorApis, liveSql, setActiveIds, setFocused, setPanes, setTabs, useTa
 import { Group, snapKey, Tab, TabSnapshot } from "../tabs/types";
 import type { useTabs } from "../tabs/useTabs";
 import { setHistoryFor, setHistoryTab } from "../dialogs/store";
+import { saveConsoleSnippet } from "../../components/HistoryDialog";
 import { countable, countRows, stopCount } from "../grid/rowCount";
 import { pendingItems, settlePending } from "../grid/askPending";
 import { setWorkspaces, useWorkspacesStore } from "../workspaces/store";
@@ -454,6 +455,7 @@ export function useEditorGroups({
                       }))}
                       onExport={(sql, g) => exportCsv({ ...t, lastSql: sql }, g, conns.find((x) => x.id === t.connId)?.kind)}
                       onHistory={() => (setHistoryTab("history"), setHistoryFor(t.id))}
+                      onSaveSnippet={(sql) => saveConsoleSnippet(sql, c, setStatus)}
                       onTxMode={(manual) => setTxMode(t, manual)}
                       onCommit={() => txEnd(t, "commit")}
                       onRollback={() => txEnd(t, "rollback")}
