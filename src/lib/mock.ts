@@ -581,6 +581,7 @@ const handlers: Record<string, (a: any) => unknown> = {
   },
   // MySQL: the schema is the database (shop is the data source's default)
   // Foreign keys (FK-aware joins) and a user function (signature help) as completion_meta returns them
+  forget_completion: () => null,
   completion_meta: (a: any) => a.id.split("::")[0] === "my" ? [{ schema: "shop", name: "orders", columns: [["id", "bigint"], ["status", "varchar"]] }] : [
     { schema: "public", name: "users", columns: [["id", "bigint"], ["user_name", "varchar"]] },
     { schema: "public", name: "orders", columns: [["id", "bigint"], ["user_id", "bigint"], ["status", "varchar"], ["amount", "numeric"], ["data", "jsonb"], ["reasons", "jsonb"]],

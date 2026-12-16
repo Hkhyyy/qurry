@@ -601,6 +601,9 @@ export interface DataPreview { format: DataFormat; columns: string[]; rows: (str
 /** columns: [file column index, table column]. create = new table (all columns text) */
 export interface ImportSpec { path: string; schema: string; table: string; create: boolean; columns: [number, string][] }
 
+/** The last forget_completion sent: a completion read waits for it, as Tauri may run two calls in either order (#270) */
+let forgot: Promise<unknown> = Promise.resolve();
+
 export const meta = {
   databases: (id: string) => invoke<string[]>("list_databases", { id }),
   schemas: (id: string) => invoke<SchemaInfo[]>("list_schemas", { id }),
@@ -610,7 +613,9 @@ export const meta = {
   structure: (id: string, schema: string, table: string) => invoke<TableStructure>("table_structure", { id, schema, table }),
   /** pgvector: SQL finding rows near this row (pk = [column, value]) */
   similarRowsSql: (id: string, schema: string, table: string, column: string, pk: [string, string | null][]) => invoke<string>("similar_rows_sql", { id, schema, table, column, pk }),
-  completion: (id: string) => invoke<CompletionTable[]>("completion_meta", { id }),
+  /** Kept per database by the core until forgetCompletion or a disconnect */
+  completion: (id: string) => forgot.then(() => invoke<CompletionTable[]>("completion_meta", { id })),
+  forgetCompletion: (id: string) => void (forgot = invoke<void>("forget_completion", { id }).catch(() => {})),
   /** Autocomplete value suggestions: column values · json keys (first rows only, most frequent first) */
   hints: (id: string, req: { schema: string; table: string; column: string; path: string[]; keys: boolean; pairs?: boolean }) => invoke<{ value: string; count: number }[]>("column_hints", { id, req }),
   ddl: (id: string, schema: string, name: string, kind: string) => invoke<string>("object_ddl", { id, schema, name, kind }),

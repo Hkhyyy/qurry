@@ -110,8 +110,9 @@ monaco.editor.onDidCreateModel((m) => {
     if (modelConn.has(uri)) scheduleMarks(uri);
   });
 });
-/** Drop metadata of a Data Source (and its DBs): on disconnect and refresh */
+/** Drop metadata of a Data Source (and its DBs), here and in the core: on disconnect, refresh and a schema change */
 export function invalidateCompletion(connId: string) {
+  meta.forgetCompletion(connId);
   for (const [k, p] of [...cache]) {
     if (k !== connId && !k.startsWith(connId + "::")) continue;
     cache.delete(k);

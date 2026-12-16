@@ -442,7 +442,7 @@ impl App {
                 if let Some(TabKind::Table(tt)) = a.tab_mut(id).map(|t| &mut t.kind) {
                     if order_by { tt.order = s } else { tt.where_ = s }
                 }
-                a.reload_table(id);
+                a.requery_table(id);
             };
             let grids = a.pending_grids(&[id]);
             if !a.ask_pending(grids, "reloading", None, apply.clone()) {

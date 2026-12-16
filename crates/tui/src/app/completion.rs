@@ -3,9 +3,10 @@ use super::*;
 impl App {
     // ───────── Autocomplete ─────────
 
-    /// Drop a Data Source's autocomplete metadata (disconnect·refresh)
+    /// Drop a Data Source's autocomplete metadata (disconnect·refresh·schema change), here and the one the core keeps for both apps
     pub fn forget_completion(&mut self, conn: &str) {
         self.completion.retain(|t, _| qurry_core::app::split_target(t).0 != conn);
+        self.state.forget_completion(conn);
     }
 
     pub fn load_completion(&mut self, target: String) {

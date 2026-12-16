@@ -63,6 +63,17 @@ impl App {
     }
 
     pub fn reload_table(&mut self, id: u64) {
+        self.load_table(id, true);
+    }
+
+    /// Its rows again after its sort or filter changed (#270): the columns, key and indexes read already are kept, unless they
+    /// couldn't be read
+    pub fn requery_table(&mut self, id: u64) {
+        self.load_table(id, false);
+    }
+
+    /// detail = read the table's columns, key and indexes too (TableDetail: three catalog statements)
+    fn load_table(&mut self, id: u64, detail: bool) {
         let kind = match self.tab_mut(id) {
             Some(t) => t.conn.clone(),
             None => return,
@@ -84,16 +95,20 @@ impl App {
         let order = tt.order.trim().to_string();
         let (session, schema, table) = (tt.session.clone(), tt.schema.clone(), tt.table.clone());
         let (t_target, t_schema, t_table) = (target.clone(), schema.clone(), table.clone());
+        let detail = detail || !matches!(self.table_cols.get(&(target.clone(), schema.clone(), table.clone())), Some(status_items::TableCols::Loaded(..)));
         let st = self.state.clone();
         let wait_target = target.clone();
         self.spawn_wait(
             &wait_target,
             super::WaitFor::Table(id),
             async move {
+                let read = async { if detail { Some(st.table_detail(target.clone(), schema, table).await) } else { None } };
                 // Send both together (if the connection fails, waiting on each would take twice as long)
-                let (cols, r) = tokio::join!(st.table_detail(target.clone(), schema, table), st.run_query(target, sqls, Some(500), Some(session)));
-                let cols = cols.map(|d| d.columns).unwrap_or_default();
-                let pk = cols.iter().filter(|c| c.is_pk).map(|c| c.name.clone()).collect::<Vec<_>>();
+                let (cols, r) = tokio::join!(read, st.run_query(target.clone(), sqls, Some(500), Some(session)));
+                let cols = cols.map(|c| c.map(|d| d.columns).unwrap_or_default());
+                // Not read: the tab's key stays
+                let pk = cols.as_ref().map(|cols| cols.iter().filter(|c| c.is_pk).map(|c| c.name.clone()).collect::<Vec<_>>());
+                let cols = cols.unwrap_or_default();
                 let names: Vec<(String, String)> = cols.iter().map(|c| (c.name.clone(), c.data_type.clone())).collect();
                 let loaded = (!cols.is_empty()).then(|| super::status_items::loaded(cols));
                 let r = r.map_err(app_err);
@@ -118,7 +133,9 @@ impl App {
                 let Some(t) = a.tab_mut(id) else { return };
                 let TabKind::Table(tt) = &mut t.kind else { return };
                 tt.running = false;
-                tt.pk = pk;
+                if let Some(pk) = pk {
+                    tt.pk = pk;
+                }
                 // The widths the tab has (also ones a failed save kept, until it closes) with the saved ones on top (the GUI's changes)
                 let mut widths = tt.grid.as_ref().map(|g| g.user_widths.clone()).unwrap_or_default();
                 widths.extend(saved);
@@ -211,7 +228,7 @@ impl App {
             if let Some(TabKind::Table(tt)) = a.tab_mut(id).map(|t| &mut t.kind) {
                 tt.order = order;
             }
-            a.reload_table(id);
+            a.requery_table(id);
         };
         let grids = self.pending_grids(&[id]);
         if !self.ask_pending(grids, "reloading", None, apply.clone()) {

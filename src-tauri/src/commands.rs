@@ -711,6 +711,12 @@ pub async fn completion_meta(state: State<'_, AppState>, id: String) -> AppResul
     state.completion_meta(id).await
 }
 
+/// Refresh and schema changes: the source's completion metadata is read again on its next use
+#[tauri::command]
+pub fn forget_completion(state: State<'_, AppState>, id: String) {
+    state.forget_completion(&id)
+}
+
 /// Autocomplete value suggestions: column values · json keys (from the first rows, most frequent first)
 #[tauri::command]
 pub async fn column_hints(state: State<'_, AppState>, id: String, req: qurry_core::hints::HintReq) -> AppResult<Vec<qurry_core::hints::Hint>> {
