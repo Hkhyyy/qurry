@@ -21,7 +21,7 @@ import { draftAt, toggleJsonLayout, type PanelDraft } from "../lib/valuePanel";
 import { ResultChart } from "./ResultChart";
 import { SqlBlock } from "./SqlBlock";
 import { ValuePanel } from "./ValuePanel";
-import { Button, CellEditor, CheckListPopover, FixSql, GridCell, GridHead, GridHeaderCell, GridHeaderRow, GridRow, IconButton, JsonText, Modal, RowCount, RowNumberCell, SearchField, Spacer, Text, ToolButton, Toolbar, ToolbarSep } from "../ui";
+import { Button, CellEditor, CheckListPopover, FixSql, GridCell, GridHead, GridHeaderCell, GridHeaderRow, GridRow, IconButton, JsonText, Modal, modArrow, RowCount, RowNumberCell, SearchField, Spacer, Text, ToolButton, Toolbar, ToolbarSep } from "../ui";
 import {
   IcChart, IcClock, IcExport, IcGear, IcMinus, IcPlus, IcPreview, IcReload, IcRevert, IcSearch, IcStop, IcSubmit, IcTranspose, IcView,
 } from "../ui/icons";
@@ -419,7 +419,7 @@ export function ResultGrid(p: Props) {
     }
     const move: Record<string, [number, number]> = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1], Tab: [0, e.shiftKey ? -1 : 1] };
     // An arrow with ⌃, ⌘ or ⌥ that is no grid command is the system's or a global key (⌃← ⌃→ switch the macOS Space): the cell stays (#293)
-    const m = e.key === "Tab" || !(e.metaKey || e.ctrlKey || e.altKey) ? move[e.key] : undefined;
+    const m = modArrow(e) ? undefined : move[e.key];
     if (m) {
       const r = Math.min(Math.max(cur.r + m[0], 0), rowCount - 1);
       const c = Math.min(Math.max(cur.c + m[1], 0), view.length - 1);
