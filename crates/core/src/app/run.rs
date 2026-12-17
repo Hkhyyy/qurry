@@ -597,7 +597,7 @@ impl AppState {
     }
 
     /// Whether a source's object lists go into the search cache on disk: not Redis keys, nothing of a temporary source
-    fn cached(&self, pool: &Pool, id: &str) -> bool {
+    pub(super) fn cached(&self, pool: &Pool, id: &str) -> bool {
         !matches!(pool, Pool::Redis(..)) && !self.store.is_temporary(split_target(id).0)
     }
 
@@ -608,6 +608,20 @@ impl AppState {
             crate::search_cache::save_objects(&self.store.dir(), &id, &r);
         }
         Ok(r)
+    }
+
+    /// object_index, answered from the search cache when it was saved within search_cache::FRESH (MCP's search_objects, #270:
+    /// it read the catalog on every call). The cache is the apps' own, filled by every object_index; a source hidden from MCP is
+    /// refused here as its pool would be
+    pub async fn object_index_cached(&self, id: String) -> AppResult<Vec<crate::meta::IndexEntry>> {
+        super::pools::refuse_hidden(self, &id)?;
+        let base = self.store.dir();
+        if crate::search_cache::is_fresh(&base, &id, crate::search_cache::FRESH)
+            && let Some(v) = crate::search_cache::load_objects(&base, &id)
+        {
+            return Ok(v);
+        }
+        self.object_index(id).await
     }
 
     /// On connect, immediately read (in the background) the objects and columns of the default DB and the DBs already open to fill the search cache.
@@ -629,7 +643,7 @@ impl AppState {
         let base = self.store.dir();
         for db in dbs {
             let t = crate::sql::target_id(&conn, Some(&db));
-            if crate::search_cache::is_fresh(&base, &t, std::time::Duration::from_secs(600)) {
+            if crate::search_cache::is_fresh(&base, &t, crate::search_cache::FRESH) {
                 continue;
             }
             let _ = self.object_index(t.clone()).await;
@@ -742,14 +756,6 @@ impl AppState {
     pub async fn object_ddl(&self, id: String, schema: String, name: String, kind: String) -> AppResult<String> {
         let (schema, name, kind) = (&schema, &name, &kind);
         with_pool(self, &id, |p| async move { crate::meta::object_ddl(&p, schema, name, kind).await }).await
-    }
-
-    pub async fn completion_meta(&self, id: String) -> AppResult<Vec<crate::meta::CompletionTable>> {
-        let (pool, r) = with_pool(self, &id, |p| async move { crate::meta::completion_meta(&p).await.map(|r| (p, r)) }).await?;
-        if self.cached(&pool, &id) {
-            crate::search_cache::save_columns(&self.store.dir(), &id, &r);
-        }
-        Ok(r)
     }
 }
 
@@ -1348,5 +1354,51 @@ mod tests {
             assert_eq!(first(&next), Some(10501), "run first: {run_first}: the new result goes on with its own rows");
             assert_eq!(st.sessions.read().await.len(), 1);
         }
+    }
+
+    /// object_index_cached (MCP's search_objects, #270): a list saved within search_cache::FRESH answers without connecting, each
+    /// source its own; an older one is read again (here: a server that refuses). A source hidden from MCP is refused, cache or
+    /// not; its server changing drops its cache
+    #[tokio::test]
+    async fn object_index_cached_answers_from_a_fresh_cache_only() {
+        use crate::meta::IndexEntry;
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = crate::open_state(Some(dir.path().to_path_buf())).unwrap();
+        st.mcp = true;
+        let shared = |id: &str| {
+            let mut c = silent_source(id, 1, None);
+            c.options.mcp = Some("read".into());
+            c
+        };
+        st.store.save(&shared("a")).unwrap();
+        st.store.save(&shared("b")).unwrap();
+        st.store.save(&ConnectionConfig { options: crate::store::ConnOptions { mcp: Some("off".into()), ..Default::default() }, ..silent_source("hidden", 1, None) }).unwrap();
+        let entry = |n: &str| IndexEntry { schema: "public".into(), name: n.into(), kind: "table".into() };
+        let base = st.store.dir();
+        for (t, n) in [("a::d", "orders"), ("b::d", "invoices"), ("hidden::d", "salaries")] {
+            crate::search_cache::save_objects(&base, t, &[entry(n)]);
+        }
+        let names = |r: AppResult<Vec<IndexEntry>>| r.map(|v| v.into_iter().map(|e| e.name).collect::<Vec<_>>()).map_err(|e| e.to_string());
+        assert_eq!(names(st.object_index_cached("a::d".into()).await), Ok(vec!["orders".to_string()]));
+        assert_eq!(names(st.object_index_cached("b::d".into()).await), Ok(vec!["invoices".to_string()]));
+        let e = names(st.object_index_cached("hidden::d".into()).await).unwrap_err();
+        assert!(e.contains("not shared with MCP"), "{e}");
+        // Saved before FRESH: read again
+        let old = std::time::SystemTime::now() - crate::search_cache::FRESH - std::time::Duration::from_secs(1);
+        for e in std::fs::read_dir(base.join("search-cache")).unwrap().flatten() {
+            std::fs::File::options().write(true).open(e.path()).unwrap().set_modified(old).unwrap();
+        }
+        // Older than FRESH, or none saved for that database: read from the server (that refuses; both at once, each takes the
+        // connect timeout)
+        let (stale, other) = tokio::join!(st.object_index_cached("a::d".into()), st.object_index_cached("a::other".into()));
+        assert!(names(stale).is_err() && names(other).is_err(), "a list older than FRESH is not used");
+        // Another server for b: its list goes
+        crate::search_cache::save_objects(&base, "b::d", &[entry("invoices")]);
+        st.save_connection(ConnectionConfig { host: "127.0.0.2".into(), ..shared("b") }, None, None).await.unwrap();
+        assert!(crate::search_cache::load_objects(&base, "b::d").is_none());
+        // The same server: kept
+        crate::search_cache::save_objects(&base, "a::d", &[entry("orders")]);
+        st.save_connection(ConnectionConfig { name: "renamed".into(), ..shared("a") }, None, None).await.unwrap();
+        assert!(crate::search_cache::load_objects(&base, "a::d").is_some());
     }
 }

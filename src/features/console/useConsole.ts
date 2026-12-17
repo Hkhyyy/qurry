@@ -174,7 +174,9 @@ export function useConsole({ conns, setStatus, refresh }: { conns: ConnectionVie
     const c = conns.find((x) => x.id === tab.connId);
     const kind = c?.kind ?? "postgres";
     // User parameters (:name, lib/params): asked once, then every check below, the run, History and Output see the final SQL (the
-    // editor keeps its text); Cancel runs nothing. The values are the console's, offered again next time
+    // editor keeps its text); Cancel runs nothing. The values are the console's, offered again next time. History also keeps a
+    // statement as written, for Save as Snippet (#288)
+    const written = stmts;
     const found = stmts.map((s) => findParams(s, kind));
     const names = [...new Set(found.flat().map((p) => p.name))];
     if (names.length) {
@@ -287,7 +289,7 @@ export function useConsole({ conns, setStatus, refresh }: { conns: ConnectionVie
         } else {
           r = ended(await api.runQuery(tab.target, sql, tabId))!;
         }
-        pushHistory({ connId: tab.connId, database: tab.database, sql: sql0 });
+        pushHistory({ connId: tab.connId, database: tab.database, sql: sql0, asWritten: found[i].length ? written[i] : undefined });
         updTab(tabId, (t) => ({ ...t, inTx: !!r.inTransaction, txIdle: undefined }));
         if (!r.inTransaction && !isRead(kind, sql0) && !dry) committed++;
         for (const n of noticeLines(r.notices)) log(tabId, n.level, n.text);

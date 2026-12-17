@@ -323,8 +323,9 @@ pub(crate) fn report_progress(app: &tauri::AppHandle, state: &AppState, job: &st
 // ───────── Query history·snippets (same files as the TUI) ─────────
 
 #[tauri::command]
-pub fn history_add(state: State<'_, AppState>, conn_id: String, database: Option<String>, sql: String) -> AppResult<()> {
-    state.history.add(&conn_id, database.as_deref(), &sql)
+/// as_written: the console statement with its `:name` parameters, when their values were put in for the run (#288)
+pub fn history_add(state: State<'_, AppState>, conn_id: String, database: Option<String>, sql: String, as_written: Option<String>) -> AppResult<()> {
+    state.history.add_written(&conn_id, database.as_deref(), &sql, as_written.as_deref())
 }
 
 #[tauri::command]
@@ -709,6 +710,12 @@ pub async fn object_ddl(state: State<'_, AppState>, id: String, schema: String, 
 #[tauri::command]
 pub async fn completion_meta(state: State<'_, AppState>, id: String) -> AppResult<Vec<crate::meta::CompletionTable>> {
     state.completion_meta(id).await
+}
+
+/// Refresh and schema changes: the source's completion metadata is read again on its next use
+#[tauri::command]
+pub fn forget_completion(state: State<'_, AppState>, id: String) {
+    state.forget_completion(&id)
 }
 
 /// Autocomplete value suggestions: column values · json keys (from the first rows, most frequent first)

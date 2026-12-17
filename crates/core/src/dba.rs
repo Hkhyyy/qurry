@@ -994,8 +994,10 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn mysql_report_time_limit() {
-        // SLEEP() / BENCHMARK() cut short return a value instead of an error; a long join fails like a report query would
-        let slow = "SELECT COUNT(*) FROM information_schema.COLUMNS a, information_schema.COLUMNS b, information_schema.COLUMNS c";
+        // SLEEP() / BENCHMARK() cut short return a value instead of an error; a long join fails like a report query would. COLLATIONS
+        // (about 220 rows, the same on every server) rather than COLUMNS: a join of COLUMNS reads every table's columns, and while
+        // another test of the run made or dropped many tables it ran for half an hour on MySQL 5.7 without the time limit stopping it
+        let slow = "SELECT COUNT(*) FROM information_schema.COLLATIONS a, information_schema.COLLATIONS b, information_schema.COLLATIONS c, information_schema.COLLATIONS d";
         report_time_limit(DbKind::Mysql, slow).await;
         stricter_server_limit_stays(DbKind::Mysql, slow).await;
     }

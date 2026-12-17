@@ -28,8 +28,9 @@ export interface EditorApi {
   focus: () => void;
   /** Highlight what a Statements popup option would run (none = clear); scrolls its start into view, the caret stays */
   preview: (ranges: { start: number; end: number }[]) => void;
-  /** Selected text, or the whole console if none */
-  text: () => string;
+  /** The selection, or the statement at the caret, as written (qurry_shared::sql::statement_at, as the TUI's): what Save as Snippet
+   * keeps */
+  snippetText: () => string;
 }
 
 interface Props {
@@ -53,6 +54,8 @@ interface Props {
   /** The text changed: its statements' texts before and after (once per change, only when they differ) */
   onStatements?: (before: string[], after: string[]) => void;
   registerApi: (tabId: string, api: EditorApi) => void;
+  /** Save as Snippet… in the context menu: hands over EditorApi.snippetText (none: no such entry) */
+  onSaveSnippet?: (sql: string) => void;
   readOnly?: boolean;
 }
 
@@ -78,7 +81,7 @@ const keysOf = (id: string) => bindings(id).map(monacoKey).filter((n): n is numb
 /** One character typed (or an auto-closed pair, or a newline with its indent) that can end a keyword: not a letter, digit, _ or $ */
 const TYPED_END = /^(?:[^\p{L}\p{N}_$]|[([{'"`][)\]}'"`]|\r?\n[ \t]*)$/u;
 
-export function ConsoleEditor({ tabId, connId, database, initialSql, language, kind, onChange, onRun, onMarkClick, split, onCaret, onStatements, registerApi, readOnly }: Props) {
+export function ConsoleEditor({ tabId, connId, database, initialSql, language, kind, onChange, onRun, onMarkClick, split, onCaret, onStatements, registerApi, onSaveSnippet, readOnly }: Props) {
   const modelUri = useRef<string | null>(null);
   useEffect(() => {
     if (modelUri.current) bindModel(modelUri.current, connId, database);
@@ -87,6 +90,8 @@ export function ConsoleEditor({ tabId, connId, database, initialSql, language, k
   onRunRef.current = onRun;
   const onMarkRef = useRef(onMarkClick);
   onMarkRef.current = onMarkClick;
+  const onSaveSnippetRef = useRef(onSaveSnippet);
+  onSaveSnippetRef.current = onSaveSnippet;
   const kindRef = useRef(kind);
   kindRef.current = kind;
   const follow = useRef({ split, onCaret, onStatements });
@@ -294,6 +299,14 @@ export function ConsoleEditor({ tabId, connId, database, initialSql, language, k
           const begun = (ranges: { start: number; end: number }[]) => (ed.getModel() === m && m.getAlternativeVersionId() === version ? begin(ranges) : undefined);
           onRunRef.current({ text: m.getValue(), offset: m.getOffsetAt(ed.getPosition()!), selection, begin: begun, explain });
         };
+        const snippetText = () => {
+          const m = ed.getModel();
+          const sel = ed.getSelection();
+          if (!m || !sel) return "";
+          if (!sel.isEmpty()) return m.getValueInRange(sel);
+          // Without the module (still loading, or it failed): the whole console, as before
+          return sharedReady() ? (shared().statementAt(m.getValue(), m.getOffsetAt(sel.getPosition()), kindRef.current) ?? "") : m.getValue();
+        };
         // ── DataGrip editor keymap (keys are editor.* in lib/shortcuts; re-registered on change) ──
         let registered: monaco.IDisposable[] = [];
         const act = (id: string, label: string, shortcut: string, fn: () => void) =>
@@ -304,6 +317,9 @@ export function ConsoleEditor({ tabId, connId, database, initialSql, language, k
           registered.push(ed.addAction({ id: "dbtool.run", label: "Execute", keybindings: keysOf("editor.run"), contextMenuGroupId: "navigation", contextMenuOrder: 0, run: () => run() }));
           registered.push(ed.addAction({ id: "dbtool.explain", label: "Explain Plan", keybindings: keysOf("editor.explain"), contextMenuGroupId: "navigation", contextMenuOrder: 1, run: () => run("plan") }));
           registered.push(ed.addAction({ id: "dbtool.explainAnalyse", label: "Explain Analyse", keybindings: keysOf("editor.explainAnalyze"), contextMenuGroupId: "navigation", contextMenuOrder: 2, run: () => run("analyze") }));
+          // ⌘k › Save Query as Snippet… too, in a group of its own under the runs (no key by default, as DataGrip's Save as Live Template; a key set in the keymap is shown)
+          if (onSaveSnippetRef.current)
+            registered.push(ed.addAction({ id: "dbtool.saveSnippet", label: "Save as Snippet…", keybindings: keysOf("snippet.save"), contextMenuGroupId: "0_snippet", run: () => onSaveSnippetRef.current?.(snippetText()) }));
           // The selection, or the statement at the caret (qurry_shared::format::reformat, as the TUI's ⌥⇧F): one undo step
           act("dbtool.reformat", "Reformat Code", "editor.reformat", () => {
             const m = ed.getModel();
@@ -366,12 +382,7 @@ export function ConsoleEditor({ tabId, connId, database, initialSql, language, k
             preview.set(ranges.map((r) => ({ range: range(r), options: { className: "stmt-preview" } })));
             if (ranges.length) ed.revealRangeInCenterIfOutsideViewport(range(ranges[0]).collapseToStart());
           },
-          text: () => {
-            const m = ed.getModel();
-            const sel = ed.getSelection();
-            if (!m) return "";
-            return sel && !sel.isEmpty() ? m.getValueInRange(sel) : m.getValue();
-          },
+          snippetText,
         });
         ed.focus();
       }}

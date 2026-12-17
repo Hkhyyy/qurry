@@ -9,6 +9,8 @@ import { initShared, shared, type Completion, type CompletionItem, type FilterSu
 /** Console (model URI) → its target (connection id, or "dataSource::db") and database name; target → its completion index */
 const modelConn = new Map<string, { connId: string; db: string }>();
 const cache = new Map<string, Promise<Completion>>();
+/** Loads dropped by invalidateCompletion */
+const forgotten = new WeakSet<Promise<Completion>>();
 let noConnection: Completion | undefined;
 let warned = false;
 
@@ -110,11 +112,13 @@ monaco.editor.onDidCreateModel((m) => {
     if (modelConn.has(uri)) scheduleMarks(uri);
   });
 });
-/** Drop metadata of a Data Source (and its DBs): on disconnect and refresh */
+/** Drop metadata of a Data Source (and its DBs), here and in the core: on disconnect, refresh and a schema change */
 export function invalidateCompletion(connId: string) {
+  meta.forgetCompletion(connId);
   for (const [k, p] of [...cache]) {
     if (k !== connId && !k.startsWith(connId + "::")) continue;
     cache.delete(k);
+    forgotten.add(p);
     // Free its WASM memory now: linear memory never shrinks, so waiting for GC raises the peak for good
     p.then((c) => c.free(), () => {});
   }
@@ -122,7 +126,12 @@ export function invalidateCompletion(connId: string) {
 
 async function indexFor(connId: string | undefined): Promise<Completion | undefined> {
   try {
-    if (connId) return await (cache.get(connId) ?? load(connId));
+    // A load forgotten while it ran (#287) has the old list and its index is freed: wait for the one read after the forget
+    while (connId) {
+      const p = cache.get(connId) ?? load(connId);
+      const c = await p;
+      if (!forgotten.has(p)) return c;
+    }
     await initShared();
     return (noConnection ??= shared().completionIndex([]));
   } catch (e) {

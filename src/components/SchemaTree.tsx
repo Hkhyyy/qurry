@@ -26,6 +26,8 @@ export interface RevealTarget { connId: string; db?: string; schema?: string; na
 let pendingReveal: RevealTarget | null = null;
 /** After running a structure-changing statement (DDL) in the console: reload the already-loaded parts of that database's tree */
 export function schemaChanged(connId: string, db: string) {
+  // Also when no tree of that database is open to hear it
+  invalidateCompletion(connId);
   window.dispatchEvent(new CustomEvent("dbtool-schema-changed", { detail: { connId, db } }));
 }
 /** Explorer Collapse All: collapse every Data Source · DB · schema · folder (connections stay) */
@@ -520,7 +522,6 @@ function DbNode({ conn, db, filter, showSystem, onActivate, onMenu, schemas, onR
     const h = (e: Event) => {
       const d = (e as CustomEvent<{ connId: string; db: string }>).detail;
       if (d.connId !== conn.id || d.db !== db) return;
-      invalidateCompletion(conn.id);
       for (const [schema, l] of Object.entries(latest.current.objects))
         if (l.state === "ok") meta.objects(target, schema).then((data) => setObjects((o) => ({ ...o, [schema]: { state: "ok", data } })), () => {});
       for (const [key, l] of Object.entries(latest.current.details)) {

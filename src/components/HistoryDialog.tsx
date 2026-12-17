@@ -22,9 +22,9 @@ export function migrateOldHistory() {
   }
 }
 
-/** Record a statement that was run (the backend masks passwords) */
-export function pushHistory(h: { connId: string; database?: string; sql: string }) {
-  history.add(h.connId, h.database, h.sql).catch(() => {});
+/** Record a statement that was run (the backend masks passwords); asWritten: with its :name parameters, when values were put in */
+export function pushHistory(h: { connId: string; database?: string; sql: string; asWritten?: string }) {
+  history.add(h.connId, h.database, h.sql, h.asWritten).catch(() => {});
 }
 
 /** Save the current console's query as a snippet (asks for a name), and whether to use it only in this Data Source */
@@ -37,7 +37,15 @@ export async function saveSnippet(sql: string, connId: string, connName: string)
   return r.text;
 }
 
-type Row = { id: string; title: string; sql: string; sub: string };
+/** Save as Snippet… from a console (its editor's context menu, ⌘k): `sql` is the selection, or the statement at the caret, as written */
+export async function saveConsoleSnippet(sql: string, c: { id: string; name: string } | undefined, setStatus: (s: string) => void) {
+  if (!c) return;
+  if (!sql.trim()) return setStatus("Nothing to save — write or select a query");
+  if (await saveSnippet(sql, c.id, c.name)) setStatus("Snippet saved (⌘k › Snippets…)");
+}
+
+/** written: a history entry's statement with its :name parameters (what Save as Snippet keeps) */
+type Row = { id: string; title: string; sql: string; written?: string; sub: string };
 
 export function HistoryDialog({ connId, kind, title, initialTab = "history", onPick, onClose }: { connId: string; kind: DbKind; title: string; initialTab?: "history" | "snippets"; onPick: (sql: string) => void; onClose: () => void }) {
   const [tab, setTab] = useState<"history" | "snippets">(initialTab);
@@ -54,7 +62,7 @@ export function HistoryDialog({ connId, kind, title, initialTab = "history", onP
   const fmt = (ts: number) => new Date(ts).toLocaleString();
   const list: Row[] = useMemo(() => {
     const f = q.toLowerCase();
-    if (tab === "history") return items.filter((h) => !f || h.sql.toLowerCase().includes(f)).map((h) => ({ id: h.id, title: h.sql.replace(/\s+/g, " ").slice(0, 120), sql: h.sql, sub: fmt(h.ts) }));
+    if (tab === "history") return items.filter((h) => !f || h.sql.toLowerCase().includes(f)).map((h) => ({ id: h.id, title: h.sql.replace(/\s+/g, " ").slice(0, 120), sql: h.sql, written: h.asWritten, sub: fmt(h.ts) }));
     return snips.filter((s) => !f || s.name.toLowerCase().includes(f) || s.sql.toLowerCase().includes(f)).map((s) => ({ id: s.id, title: s.name, sql: s.sql, sub: s.connId ? "this data source" : "everywhere" }));
   }, [tab, items, snips, q]);
   const cur = list[Math.min(idx, list.length - 1)];
@@ -64,7 +72,7 @@ export function HistoryDialog({ connId, kind, title, initialTab = "history", onP
     reload();
   };
   const toSnippet = async (r: Row) => {
-    if (await saveSnippet(r.sql, connId, title.replace(/ Query History$/, ""))) {
+    if (await saveSnippet(r.written ?? r.sql, connId, title.replace(/ Query History$/, ""))) {
       reload();
       setTab("snippets");
     }

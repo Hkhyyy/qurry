@@ -279,6 +279,13 @@ pub(super) fn popup_key(app: &mut App, k: KeyEvent) {
                 }
                 // The key of another popup: it opens in place of this one
                 _ if let Some(a) = app.keys.lookup(&k).filter(|a| opens_other_popup(*a, &p.title)) => return app.run_action(a),
+                // Query History: ⌃s saves the entry as a snippet, as written (#288)
+                KeyCode::Char('s')
+                    if k.modifiers.contains(KeyModifiers::CONTROL)
+                        && let Some(PAction::History { sql, written }) = App::palette_matches(&p).get(p.sel).map(|x| x.action.clone()) =>
+                {
+                    return app.ask_snippet_name(written.unwrap_or(sql));
+                }
                 // The Go to DDL key (⌃b): DDL of the selected object
                 _ if app.keys.lookup(&k) == Some(Action::Ddl) => {
                     if let Some(it) = App::palette_matches(&p).get(p.sel).map(|x| (*x).clone()) {

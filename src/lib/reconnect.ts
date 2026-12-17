@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { api, type Reconnecting } from "./api";
+import { sharedOr } from "./shared";
 
 /** After this long reconnecting the toast adds why it may take a while (qurry_shared::errors::RECONNECT_SLOW) */
 export const RECONNECT_SLOW_MS = 10_000;
@@ -26,7 +27,7 @@ export const useReconnect = create<{ toasts: ReconnectToast[] }>()(() => ({ toas
 
 /** A load waiting on a data source (by its call id): the source, and how to run it again (Retry) */
 const waits = new Map<string, { base: string; retry: () => void }>();
-/** The last reconnect seen for each source with a load waiting: the texts its failure and Cancel use */
+/** The last reconnect seen for each source with a load waiting: the text its Cancel uses */
 const seen = new Map<string, Reconnecting>();
 /** When the backend last listed each of those sources */
 const listedAt = new Map<string, number>();
@@ -60,15 +61,11 @@ async function tick() {
   }
 }
 
-/** The reason in a load's error when the core says it couldn't reconnect the source ("<failed>: <reason>", its tunnel didn't open
- *  again; qurry_shared::errors::reconnect_reason). Undefined for any other error: the load's own, also after a reconnect */
-const reconnectReason = (r: Reconnecting, e: string) => (e.startsWith(`${r.failed}: `) ? e.slice(r.failed.length + 2) : undefined);
-
 /**
  * Runs `call` (a table_detail or list_objects with its call id) on `target`, a load that a reconnecting tunnel may hold up: while the
- * backend says the source reconnects, the toast and the status bar say so, with Cancel. When the core then says it couldn't
- * reconnect, the toast keeps the reason and Retry (`retry`) and this throws ReconnectFailed with that text; after Cancel, one saying
- * it was cancelled. Any other error is the call's own
+ * backend says the source reconnects, the toast and the status bar say so, with Cancel. When the core says it couldn't reconnect
+ * (also before a poll saw it reconnect), the toast keeps the reason and Retry (`retry`) and this throws ReconnectFailed with that
+ * text; after Cancel, one saying it was cancelled. Any other error is the call's own
  */
 export async function waitOn<T>(target: string, call: (callId: string) => Promise<T>, retry: () => void): Promise<T> {
   const base = target.split("::")[0];
@@ -85,12 +82,13 @@ export async function waitOn<T>(target: string, call: (callId: string) => Promis
     return v;
   } catch (e) {
     if (e instanceof ReconnectFailed) throw e;
-    const r = seen.get(base);
-    if (cancelled.has(callId)) throw new ReconnectFailed(r?.cancelled ?? String(e));
-    const reason = r && reconnectReason(r, String(e));
-    if (!r || reason === undefined) throw e;
+    if (cancelled.has(callId)) throw new ReconnectFailed(seen.get(base)?.cancelled ?? String(e));
+    // Told by the error, not by a poll having seen the source reconnect: the core can fail before the first poll (#284)
+    const failure = sharedOr(undefined, (s) => s.reconnectFailure(String(e)));
+    if (!failure) throw e;
+    const [title, reason] = failure;
     retries.set(base, [...(retries.get(base) ?? []), retry]);
-    setToast(base, { phase: "failed", id: base, title: r.failed, reason });
+    setToast(base, { phase: "failed", id: base, title, reason });
     throw new ReconnectFailed(String(e));
   } finally {
     waits.delete(callId);

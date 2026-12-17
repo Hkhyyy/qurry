@@ -885,12 +885,14 @@ pub(crate) async fn scan_keys_page(m: &RedisConn, cursor: &str, pattern: &str, c
     let (mut node, mut cur) = parse_cursor(cursor, nodes.len())?;
     let mut keys: Vec<Vec<u8>> = Vec::new();
     let pattern = if pattern.trim().is_empty() { "*".to_string() } else { pattern.trim().to_string() };
-    // If the pattern matches only rare keys a single SCAN can come back empty, so repeat a few times
+    // If the pattern matches only rare keys a single SCAN can come back empty, so repeat a few times. Each step asks for at most
+    // REDIS_STRICT_MAX keys, so a big page is several short SCANs rather than one that blocks the server (#270)
+    let step = count.clamp(100, crate::guard::REDIS_STRICT_MAX as usize);
     for _ in 0..200 {
         let Some(n) = nodes.get(node) else { break };
         let mut mgr = n.clone();
         let mut c = redis::cmd("SCAN");
-        c.arg(cur).arg("MATCH").arg(&pattern).arg("COUNT").arg(count.max(100));
+        c.arg(cur).arg("MATCH").arg(&pattern).arg("COUNT").arg(step);
         if let Some(t) = type_filter.filter(|t| !t.is_empty()) {
             c.arg("TYPE").arg(t);
         }

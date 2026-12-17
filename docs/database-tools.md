@@ -111,6 +111,8 @@ The GUI and the TUI complete from one engine, so both list the same candidates i
 - **Functions**: built-in functions of the dialect and the database's own functions come with their signatures; inside a call's parentheses the GUI's signature help (TUI: the hint line above the caret) shows the function and highlights the parameter at the caret, every overload of a user function included.
 - **Unknown names**: a table or column the statement's scope doesn't have is underlined (the same scope as completion, each statement on its own). On it, `⌥↩` lists the closest names and picking one replaces it (TUI: `⌥↩` elsewhere still runs, as before). Nothing is marked when Qurry can't tell: CTEs, aliases, functions, catalogs (`pg_…`), another database or a schema it hasn't loaded, a source whose columns it can't read (a function in `from`), tables the console creates, SQL words that aren't names (`fetch next`, `window w`, `collate "C"`, `grouping sets`, MySQL's `with rollup`, `lock in share mode`, `straight_join` and the `sql_…` modifiers), index hints, a `select … into` target, PostgreSQL's system columns (`ctid`, `xmin` …), DDL, or before the metadata has loaded. The names come from when the data source's metadata loaded: after creating a table or column elsewhere, refresh the data source to stop the mark.
 
+A database's tables and columns are read once and shared by all consoles on it, in the GUI and the TUI, and by Search Everywhere. They are read again after Refresh on the data source, a reconnect, or a statement run in Qurry that changes the schema.
+
 With 2,000 tables loaded a request still answers in under 2 ms (p95; `cargo test --release -p qurry-shared --test complete_latency -- --ignored --nocapture`).
 
 ## Value suggestions in the console (PostgreSQL, MySQL)
@@ -132,6 +134,10 @@ A quote, parenthesis or bracket left open — or a closing one without an opener
 ## Query history & snippets
 
 Query history and snippets are kept in the config folder and shared by the GUI and the TUI (passwords in `PASSWORD '…'` / `IDENTIFIED BY '…'` are masked). GUI: `⌥⌘e` (History / Snippets tabs, Save as Snippet) · TUI: `⌃k` › Query History…, Snippets…, Save Query as Snippet….
+
+- History lists each statement as it ran, with any [user parameters](getting-started.md#user-parameters) filled in. Opening an entry puts that text in the console.
+- **Save as Snippet** from History saves the statement as written, with its `:name` parameters, so running the snippet asks for the values again. GUI: the **Save as Snippet…** button. TUI: `⌃s` in Query History.
+- Saving from the console saves the selection, or the statement at the caret if nothing is selected, as written. GUI: the editor's context menu › **Save as Snippet…** or `⌘k` › **Save Query as Snippet…**. TUI: `⌃k` › **Save Query as Snippet…**. Neither has a default key (DataGrip's Save as Live Template has none); you can set one in the keymap.
 
 ## Explain plan
 

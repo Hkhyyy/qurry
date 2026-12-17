@@ -43,11 +43,17 @@ impl App {
         self.popup = Some(Popup::Palette(Palette { title: title.into(), input: TextArea::default(), items, sel: 0, loading: 0, cache: Default::default() }));
     }
 
-    /// Recently run queries (this Data Source). Picking one puts it in the console
+    /// Recently run queries (this Data Source). Picking one puts what ran in the console; ⌃s saves it as a snippet, as written
     pub fn history_palette(&mut self) {
         let conn = self.snip_conn();
-        let items = self.state.history.list(conn.as_deref(), "", 1000).into_iter().map(|h| PItem { label: one_line(&h.sql, 160), hint: ago(h.ts), action: PAction::InsertSql(h.sql) }).collect();
-        self.chooser_sql("Query History (type to filter)", items, "No queries yet");
+        let items = self
+            .state
+            .history
+            .list(conn.as_deref(), "", 1000)
+            .into_iter()
+            .map(|h| PItem { label: one_line(&h.sql, 160), hint: ago(h.ts), action: PAction::History { sql: h.sql, written: h.as_written } })
+            .collect();
+        self.chooser_sql("Query History (type to filter · ⌃s saves as a snippet)", items, "No queries yet");
     }
 
     pub fn snippets_palette(&mut self) {
@@ -56,7 +62,7 @@ impl App {
         self.chooser_sql("Snippets (type to filter)", items, "No snippets yet — ⌃k › Save Query as Snippet");
     }
 
-    /// Save the selected text, or the statement at the cursor, under a name (visible only in this Data Source)
+    /// Save the selected text, or the statement at the cursor, as written, under a name (visible only in this Data Source)
     pub fn save_snippet(&mut self) {
         let Some(Tab { kind: TabKind::Console(c), conn, .. }) = self.tabs.get(self.active) else {
             self.status = "Open a query console first".into();
@@ -70,12 +76,17 @@ impl App {
                 qurry_core::sql::statement_at(&c.editor.lines().join("\n"), byte_offset(c.editor.lines(), row, col), kind).unwrap_or_default()
             }
         };
+        self.ask_snippet_name(sql)
+    }
+
+    /// Ask for a name and save `sql` as a snippet of the current tab's Data Source
+    pub fn ask_snippet_name(&mut self, sql: String) {
         if sql.trim().is_empty() {
             self.status = "Nothing to save — write or select a query".into();
             return;
         }
         // A temporary source's id is gone after this run: its snippet is usable everywhere
-        let conn = Some(conn.clone()).filter(|c| !self.state.store.is_temporary(c));
+        let conn = self.snip_conn().filter(|c| !self.state.store.is_temporary(c));
         self.input("Snippet name", &one_line(&sql, 40), move |a, name| {
             if name.trim().is_empty() {
                 return;

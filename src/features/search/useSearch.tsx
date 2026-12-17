@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, type Dispatch, type SetStateAction } from
 import { api, ConnectionView, defaultDbOf, meta, targetId } from "../../lib/api";
 import type { FtsRequest } from "../../lib/api";
 import { allThemes, getThemeSettings, setThemePick, SYSTEM } from "../../lib/theme";
-import { saveSnippet } from "../../components/HistoryDialog";
+import { saveConsoleSnippet } from "../../components/HistoryDialog";
 import { FindPanel, FindRun, FtsScope, FullTextSearchDialog } from "../../components/FullTextSearch";
 import { notSearchedLine } from "./notSearched";
 import { isRelation, NodeInfo, revealInTree } from "../../components/SchemaTree";
@@ -186,11 +186,7 @@ export function useSearch({
         name: "Save Query as Snippet…",
         ...cmd("snippet.save"),
         group: "Run",
-        run: async () => {
-          const c = t && conns.find((x) => x.id === t.connId);
-          const sql = t && editorApis.get(t.id)?.text();
-          if (c && sql && (await saveSnippet(sql, c.id, c.name))) setStatus("Snippet saved (⌘k › Snippets…)");
-        },
+        run: () => t && saveConsoleSnippet(editorApis.get(t.id)?.snippetText() ?? "", conns.find((x) => x.id === t.connId), setStatus),
         disabled: t?.kind !== "console",
       },
       { name: "Go to Database Object…", ...cmd("goto.object"), group: "Navigate", run: () => setTimeout(() => setSe("database")) },

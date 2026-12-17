@@ -181,6 +181,12 @@ impl AppState {
     pub(super) fn connecting(&self, base: &str) -> std::sync::Arc<Connecting> {
         self.connecting.lock().unwrap().entry(base.to_string()).or_default().clone()
     }
+
+    /// Tests (the TUI's, through testenv): the source's tunnel stopped, as the keep-alive finds it, so its next connect reconnects
+    #[cfg(any(test, feature = "testenv"))]
+    pub fn tunnel_stopped(&self, base: &str) {
+        self.connecting(base).dead.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// drop_pool, and close in the Production log the logged transactions of the consoles it closed (the server rolls them back): word =
@@ -258,6 +264,8 @@ async fn close_all(state: &AppState, id: &str, lost: Option<&str>, dead: bool) -
         crate::log!("[qurry] closed {id}{why}: {} pool(s), {} console session(s){}", removed.len(), tabs.len(), if tunnel { ", the tunnel" } else { "" });
     }
     state.last_ping.lock().unwrap().retain(|k, _| !belongs(k, id));
+    // Its schemas may change before it connects again
+    state.forget_completion(id);
     tabs
 }
 
@@ -371,6 +379,17 @@ pub fn touch(state: &AppState, id: &str) {
     state.last_used.lock().unwrap().insert(base, std::time::Instant::now());
 }
 
+/// MCP server: never connect to, or answer from the search cache of, hidden Data Sources (sources without a password · pools
+/// already open too)
+pub(super) fn refuse_hidden(state: &AppState, id: &str) -> AppResult<()> {
+    if state.mcp
+        && let Some(c) = state.store.get(split_target(id).0)?.filter(|c| c.mcp_access(false) == store::McpAccess::Off)
+    {
+        return Err(AppError::Msg(format!("Data source \"{}\" is not shared with MCP", c.name)));
+    }
+    Ok(())
+}
+
 /// The pool of a data source's database: the open one, or a new connect (through the source's tunnel when it has one). A connect
 /// through the tunnel that gets no answer opens the tunnel again and tries once more (open_pool)
 pub async fn ensure_pool(state: &AppState, id: &str) -> AppResult<Pool> {
@@ -382,12 +401,7 @@ pub async fn ensure_pool(state: &AppState, id: &str) -> AppResult<Pool> {
 /// opened again (shared_tunnel) for one more try, whose timeout is the error. stale = the generation whose tunnel timed out
 /// already (with_pool): no more tries then
 async fn open_pool(state: &AppState, id: &str, mut stale: Option<u64>) -> AppResult<Pool> {
-    // MCP server: never connect to hidden Data Sources (sources without a password · pools already open too)
-    if state.mcp
-        && let Some(c) = state.store.get(split_target(id).0)?.filter(|c| c.mcp_access(false) == store::McpAccess::Off)
-    {
-        return Err(AppError::Msg(format!("Data source \"{}\" is not shared with MCP", c.name)));
-    }
+    refuse_hidden(state, id)?;
     touch(state, id);
     let base = split_target(id).0;
     // After the Mac woke or a long idle: the tunnel and the pools' idle connections are checked first. It may close them. Whenever
@@ -510,7 +524,7 @@ async fn redis_db(state: &AppState, id: &str, stale: Option<u64>) -> AppResult<P
 /// The other id of the database `id` connects to: a PostgreSQL or MySQL source's default database is reached as `id` and as
 /// `id::<default>` (the tree, and a console or the search cache), which were two pools and two sets of logins (#268). Both ids
 /// hold the same pool (open_pool, keep_pool); a disconnect closes it under both (close_all takes the source's id)
-fn alias(cfg: &ConnectionConfig, id: &str) -> Option<String> {
+pub(super) fn alias(cfg: &ConnectionConfig, id: &str) -> Option<String> {
     if !matches!(cfg.kind, store::DbKind::Postgres | store::DbKind::Mysql) {
         return None;
     }

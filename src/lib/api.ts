@@ -454,7 +454,7 @@ export interface ImportRow { text: string; note: string; value: string; tone: "w
 /** What an import would do; importable 0 = a notice instead of the confirm (core import::ImportPlan) */
 export interface ImportPlan { title: string; message: string; rows: ImportRow[]; importable: number }
 
-export interface HistoryItem { id: string; connId: string; database?: string; sql: string; ts: number }
+export interface HistoryItem { id: string; connId: string; database?: string; sql: string; /** The statement with its :name parameters, when values were put in for the run */ asWritten?: string; ts: number }
 export interface Snippet { id: string; name: string; sql: string; connId?: string | null }
 /** Test data generation: fill method per column · sample rows · warnings */
 export interface FakePreview { plan: { name: string; dataType: string; how: string }[]; result: QueryResult; warnings: string[] }
@@ -494,7 +494,7 @@ export interface AuditEntry { id: string; ts: number; connId: string; connName: 
 export const auditLog = (connId: string | null, filter: string, limit = 500) => invoke<AuditEntry[]>("audit_log", { connId, filter, limit });
 /** Query history·snippets (config folder, shared with the TUI) */
 export const history = {
-  add: (connId: string, database: string | undefined, sql: string) => invoke<void>("history_add", { connId, database: database ?? null, sql }),
+  add: (connId: string, database: string | undefined, sql: string, asWritten?: string) => invoke<void>("history_add", { connId, database: database ?? null, sql, asWritten: asWritten ?? null }),
   list: (connId: string | null, filter: string, limit = 500) => invoke<HistoryItem[]>("history_list", { connId, filter, limit }),
   remove: (id: string) => invoke<void>("history_delete", { id }),
   import: (items: HistoryItem[]) => invoke<number>("history_import", { items }),
@@ -601,6 +601,9 @@ export interface DataPreview { format: DataFormat; columns: string[]; rows: (str
 /** columns: [file column index, table column]. create = new table (all columns text) */
 export interface ImportSpec { path: string; schema: string; table: string; create: boolean; columns: [number, string][] }
 
+/** The last forget_completion sent: a completion read waits for it, as Tauri may run two calls in either order (#270) */
+let forgot: Promise<unknown> = Promise.resolve();
+
 export const meta = {
   databases: (id: string) => invoke<string[]>("list_databases", { id }),
   schemas: (id: string) => invoke<SchemaInfo[]>("list_schemas", { id }),
@@ -610,7 +613,9 @@ export const meta = {
   structure: (id: string, schema: string, table: string) => invoke<TableStructure>("table_structure", { id, schema, table }),
   /** pgvector: SQL finding rows near this row (pk = [column, value]) */
   similarRowsSql: (id: string, schema: string, table: string, column: string, pk: [string, string | null][]) => invoke<string>("similar_rows_sql", { id, schema, table, column, pk }),
-  completion: (id: string) => invoke<CompletionTable[]>("completion_meta", { id }),
+  /** Kept per database by the core until forgetCompletion or a disconnect */
+  completion: (id: string) => forgot.then(() => invoke<CompletionTable[]>("completion_meta", { id })),
+  forgetCompletion: (id: string) => void (forgot = invoke<void>("forget_completion", { id }).catch(() => {})),
   /** Autocomplete value suggestions: column values · json keys (first rows only, most frequent first) */
   hints: (id: string, req: { schema: string; table: string; column: string; path: string[]; keys: boolean; pairs?: boolean }) => invoke<{ value: string; count: number }[]>("column_hints", { id, req }),
   ddl: (id: string, schema: string, name: string, kind: string) => invoke<string>("object_ddl", { id, schema, name, kind }),

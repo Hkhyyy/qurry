@@ -111,6 +111,8 @@ GUI 와 TUI 는 같은 엔진으로 자동완성하므로 같은 후보를 같�
 - **함수**: 해당 DB 의 내장 함수와 DB 에 만든 함수가 시그니처와 함께 나옵니다. 함수 괄호 안에서는 GUI 의 시그니처 도움말 (TUI 는 캐럿 위의 힌트 줄) 이 함수를 보여 주고 캐럿 위치의 매개변수를 강조합니다. 사용자 함수는 오버로드를 모두 보여 줍니다.
 - **모르는 이름**: 문장 스코프에 없는 테이블이나 컬럼에 밑줄을 긋습니다 (자동완성과 같은 스코프, 문장마다 따로). 그 위에서 `⌥↩` 를 누르면 가장 가까운 이름 목록이 나오고 고르면 바뀝니다 (TUI 에서 그 밖의 `⌥↩` 는 전처럼 실행입니다). 확실하지 않으면 표시하지 않습니다: CTE, 별칭, 함수, 카탈로그 (`pg_…`), 읽지 않은 다른 데이터베이스나 스키마, 컬럼을 알 수 없는 소스 (`from` 의 함수), 콘솔이 만드는 테이블, 이름이 아닌 SQL 단어 (`fetch next`, `window w`, `collate "C"`, `grouping sets`, MySQL 의 `with rollup`, `lock in share mode`, `straight_join` 과 `sql_…` 수식어), 인덱스 힌트, `select … into` 대상, PostgreSQL 시스템 컬럼 (`ctid`, `xmin` …), DDL, 메타데이터를 읽기 전. 이름은 Data Source 메타데이터를 읽은 때의 것이라, 다른 곳에서 테이블이나 컬럼을 만들었다면 Data Source 를 새로 고치면 표시가 사라집니다.
 
+데이터베이스의 테이블과 컬럼은 한 번 읽어서 그 데이터베이스의 모든 콘솔 (GUI · TUI) 과 Search Everywhere 가 같이 씁니다. 데이터 소스를 Refresh 하거나, 다시 연결되거나, Qurry 에서 스키마를 바꾸는 문장을 실행하면 다시 읽습니다.
+
 테이블 2,000 개를 읽어도 요청 하나는 2 ms 안에 답합니다 (p95; `cargo test --release -p qurry-shared --test complete_latency -- --ignored --nocapture`).
 
 ## 콘솔 값 추천 (PostgreSQL, MySQL)
@@ -132,6 +134,10 @@ GUI 와 TUI 는 같은 엔진으로 자동완성하므로 같은 후보를 같�
 ## 쿼리 히스토리 · 스니펫
 
 쿼리 히스토리와 스니펫은 설정 폴더에 저장되고 GUI · TUI 가 함께 씁니다 (`PASSWORD '…'` / `IDENTIFIED BY '…'` 의 비밀번호는 가립니다). GUI: `⌥⌘e` (History / Snippets 탭, Save as Snippet) · TUI: `⌃k` › Query History…, Snippets…, Save Query as Snippet….
+
+- 히스토리에는 실행된 문장이 그대로, [사용자 파라미터](getting-started.md#사용자-파라미터) 값이 들어간 채로 나옵니다. 항목을 열면 그 문장이 콘솔에 들어갑니다.
+- 히스토리에서 **Save as Snippet** 을 하면 `:name` 파라미터가 있는, 작성한 그대로의 문장을 저장합니다. 그래서 스니펫을 실행하면 값을 다시 묻습니다. GUI: **Save as Snippet…** 버튼. TUI: Query History 에서 `⌃s`.
+- 콘솔에서 저장하면 선택한 글을, 선택이 없으면 커서가 있는 문장을 작성한 그대로 저장합니다. GUI: 에디터 컨텍스트 메뉴 › **Save as Snippet…** 또는 `⌘k` › **Save Query as Snippet…**. TUI: `⌃k` › **Save Query as Snippet…**. 둘 다 기본 단축키는 없습니다 (DataGrip 의 Save as Live Template 도 없음). 키맵에서 지정할 수 있습니다.
 
 ## 실행 계획
 

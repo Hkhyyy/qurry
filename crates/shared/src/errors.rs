@@ -123,8 +123,10 @@ pub fn reconnect_slow(ssm: bool) -> String {
 
 /// The heading of a load that failed while its data source was reconnecting: the reason follows, then how to retry
 pub fn reconnect_failed(name: &str, ssm: bool) -> String {
-    format!("Couldn't reconnect {name} through {}", tunnel_way(ssm))
+    format!("{RECONNECT_FAILED} {name} through {}", tunnel_way(ssm))
 }
+
+const RECONNECT_FAILED: &str = "Couldn't reconnect";
 
 /// The error of a load whose data source couldn't be reconnected (the core: its tunnel didn't open again while the apps said it
 /// reconnects): reconnect_failed, then the reason
@@ -132,10 +134,17 @@ pub fn reconnect_failed_error(name: &str, ssm: bool, reason: &str) -> String {
     format!("{}: {reason}", reconnect_failed(name, ssm))
 }
 
-/// The reason in a load's error that says its data source couldn't be reconnected (reconnect_failed_error, `failed` its heading).
-/// None for any other error: the load's own, also after a reconnect (the GUI: reconnect.ts reconnectReason)
-pub fn reconnect_reason<'a>(failed: &str, e: &'a str) -> Option<&'a str> {
-    e.strip_prefix(failed)?.strip_prefix(": ")
+/// A load's error that says its data source couldn't be reconnected (reconnect_failed_error): its heading (reconnect_failed) and
+/// the reason. None for any other error: the load's own, also after a reconnect. Told by the error alone, not by whether the apps
+/// saw the source reconnecting: the core can fail before they look (#284; the GUI calls it through the wasm, reconnectFailure)
+pub fn reconnect_failure(e: &str) -> Option<(&str, &str)> {
+    let name = e.strip_prefix(RECONNECT_FAILED)?.strip_prefix(' ')?;
+    let end = [false, true].into_iter().filter_map(|ssm| {
+        let way = format!(" through {}: ", tunnel_way(ssm));
+        name.find(&way).map(|i| i + way.len())
+    });
+    let end = RECONNECT_FAILED.len() + 1 + end.min()?;
+    Some((&e[..end - 2], &e[end..]))
 }
 
 /// A load cancelled while its data source was reconnecting
@@ -332,9 +341,12 @@ mod tests {
         assert_eq!(reconnect_cancelled("stage", false), "Cancelled while reconnecting stage through SSH.");
         assert!(reconnect_slow(true).contains("the AWS SSM session") && reconnect_slow(false).contains("the SSH session"));
         let e = reconnect_failed_error("prod", true, "TargetNotConnected");
-        assert_eq!(reconnect_reason(&reconnect_failed("prod", true), &e), Some("TargetNotConnected"));
-        assert_eq!(reconnect_reason(&reconnect_failed("prod", true), "permission denied for schema x"), None);
-        assert_eq!(reconnect_reason(&reconnect_failed("prod", false), &e), None);
+        assert_eq!(reconnect_failure(&e), Some(("Couldn't reconnect prod through AWS SSM", "TargetNotConnected")));
+        // A name with a colon, and a reason that names the other way
+        let e = reconnect_failed_error("a: b", false, "x through AWS SSM: y");
+        assert_eq!(reconnect_failure(&e), Some(("Couldn't reconnect a: b through SSH", "x through AWS SSM: y")));
+        assert_eq!(reconnect_failure("permission denied for schema x"), None);
+        assert_eq!(reconnect_failure("Couldn't reconnect prod"), None);
     }
 
     #[test]

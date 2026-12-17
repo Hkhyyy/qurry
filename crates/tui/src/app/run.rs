@@ -484,7 +484,9 @@ impl App {
                 let ddl = out.iter().any(|(s, r, dry, _)| r.is_ok() && !dry && !explain && qurry_core::guard::is_ddl(s, kind));
                 for (i, (s, r, dry, at)) in out.into_iter().enumerate() {
                     if r.is_ok() && keep_history {
-                        let _ = hist.history.add(&hist_conn, Some(&hist_db), &s);
+                        // As written too when it differs (#288): the place planned over the editor has its `:name` parameters left in
+                        let written = places.get(i).map(|p| p.sql.as_str());
+                        let _ = hist.history.add_written(&hist_conn, Some(&hist_db), &s, written);
                     }
                     match r {
                         Ok(mut res) => {

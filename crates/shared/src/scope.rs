@@ -251,11 +251,11 @@ impl Scope {
         &self.text[self.toks[a].s..self.toks[b - 1].e]
     }
 
-    /// A token's name: a word as written, a quoted name without its quotes
+    /// A token's name: a word as written, a quoted name without its quotes. Past the last token, empty (like `t`)
     pub fn name(&self, i: usize) -> String {
         let s = self.t(i);
-        match self.toks[i].k {
-            K::Quoted => {
+        match self.toks.get(i).map(|t| t.k) {
+            Some(K::Quoted) => {
                 let q = &s[..1];
                 let inner = s.strip_prefix(q).unwrap_or(s);
                 inner.strip_suffix(q).unwrap_or(inner).replace(&format!("{q}{q}"), q)
@@ -272,7 +272,8 @@ impl Scope {
         self.toks.get(i).is_some_and(|t| t.k == K::Punct) && self.t(i) == p
     }
 
-    fn ident(&self, i: usize) -> bool {
+    /// A word or a quoted name
+    pub fn ident(&self, i: usize) -> bool {
         self.toks.get(i).is_some_and(|t| matches!(t.k, K::Word | K::Quoted))
     }
 

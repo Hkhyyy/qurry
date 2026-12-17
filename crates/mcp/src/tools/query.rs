@@ -175,6 +175,92 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// #270: a source that sets no auto-disconnect is disconnected after the MCP server's default unused time (2 s here, 15
+    /// minutes in qurry-mcp), and its connections close on the server; one with its own setting keeps it; the next call logs in
+    /// again. Through AWS SSM (`aws` the core tests' fake, on PATH: run on its own) the tunnel's processes end too.
+    /// QURRY_TEST_PG=host:port:user:db QURRY_TEST_MY=host:port:user:password:db cargo test -p qurry-mcp unused_ -- --ignored --test-threads=1
+    async fn unused_source_disconnects(server: Option<qurry_core::testenv::Server>, ssm: Option<&std::path::Path>) {
+        use qurry_core::store::DbKind;
+        let Some(server) = server else { return };
+        let (srv, dir) = crate::tools::tests::server_with(&[]);
+        let mut srv = srv;
+        let st = Arc::get_mut(&mut srv.state).unwrap();
+        (st.mcp, st.default_auto_disconnect) = (true, Some(std::time::Duration::from_secs(2)));
+        let pg = server.cfg.kind == DbKind::Postgres;
+        let save = async |id: &str, name: &str, own: Option<u32>| {
+            let mut c = server.cfg.clone();
+            (c.id, c.name, c.options.mcp, c.options.auto_disconnect_secs) = (id.into(), name.into(), Some("read".into()), own);
+            if ssm.is_some() && id == "idle" {
+                c.ssm = Some(qurry_core::store::SsmConfig { enabled: true, profile: "dev".into(), region: "ap-northeast-2".into(), target: "i-0123456789abcdef0".into() });
+            }
+            srv.state.save_connection(c, server.password.clone(), None).await.unwrap();
+        };
+        save("idle", "Idle", None).await;
+        save("own", "Own", Some(3600)).await;
+        let query = async |name: &str, sql: &str| srv.call("query", &json!({ "data_source": name, "sql": sql })).await.unwrap()["rows"][0][0].clone();
+        assert_eq!(query("Own", "select 1 as one").await, json!(1));
+        // "Idle"'s own server connection, which must close: other tests of the run open and close connections on the same server
+        let id = query("Idle", if pg { "select pg_backend_pid()" } else { "select connection_id()" }).await;
+        let alive = if pg { format!("select count(*) from pg_stat_activity where pid = {id}") } else { format!("select count(*) from information_schema.processlist where id = {id}") };
+        // The probe: one console session on "own" (which stays)
+        let count = async || qurry_core::guard::impact_count(&srv.state.run_query("own".into(), alive.clone(), None, Some("probe".into())).await.unwrap()).unwrap();
+        let connected = async || srv.state.list_connections().await.unwrap().into_iter().map(|c| (c.config.id, c.connected)).collect::<std::collections::BTreeMap<_, _>>();
+        assert!(qurry_core::app::housekeeping(&srv.state).await.is_empty(), "not unused for long enough yet");
+        let before = count().await;
+        tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
+        assert_eq!(qurry_core::app::housekeeping(&srv.state).await, vec![("idle".to_string(), "Disconnected (idle): Idle".to_string())]);
+        let after = count().await;
+        assert_eq!((before, after), (1, 0), "Idle's connection {id} on the server: {before} before, {after} after");
+        assert_eq!(connected().await, [("idle".to_string(), false), ("own".to_string(), true)].into());
+        if let Some(bin) = ssm {
+            assert_eq!(qurry_core::app::tunnel_port(&srv.state, "idle").await, None);
+            let pids = std::fs::read_to_string(bin.join("pids")).unwrap();
+            let alive = |pid: &str| std::process::Command::new("ps").args(["-o", "stat=", "-p", pid]).output().is_ok_and(|o| !o.stdout.is_empty() && !o.stdout.starts_with(b"Z"));
+            for _ in 0..50 {
+                if !pids.split_whitespace().any(alive) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            assert!(!pids.split_whitespace().any(alive), "the tunnel's processes still run: {pids}");
+        }
+        assert_eq!(query("Idle", "select 1 as one").await, json!(1), "the next call logs in again");
+        for id in ["idle", "own"] {
+            srv.state.disconnect(id.into()).await.unwrap();
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn pg_unused_source_disconnects() {
+        unused_source_disconnects(qurry_core::testenv::pg(), None).await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn mysql_unused_source_disconnects() {
+        unused_source_disconnects(qurry_core::testenv::my(), None).await;
+    }
+
+    /// Changes PATH: run on its own. QURRY_TEST_PG=host:port:user:db cargo test -p qurry-mcp pg_unused_ssm_source -- --ignored
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore]
+    async fn pg_unused_ssm_source_disconnects() {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = std::env::temp_dir().join(format!("qurry-mcp-idle-ssm-{}-{}", std::process::id(), std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()));
+        std::fs::create_dir_all(&bin).unwrap();
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let python = std::env::split_paths(&path).map(|d| d.join("python3")).find(|p| p.is_file()).expect("python3 on PATH");
+        let fake = include_str!("../../../core/tests/fake_aws.py").replace("@MODE@", "ok").replacen("/usr/bin/env python3", &python.to_string_lossy(), 1);
+        std::fs::write(bin.join("aws"), fake).unwrap();
+        std::fs::set_permissions(bin.join("aws"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        unsafe { std::env::set_var("PATH", std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(&path))).unwrap()) };
+        unused_source_disconnects(qurry_core::testenv::pg(), Some(&bin)).await;
+        let _ = std::fs::remove_dir_all(bin);
+    }
+
     #[test]
     fn plan_analysis_shape() {
         let p = qurry_core::plan::parse_pg(r#"[{"Plan": {"Node Type": "Hash Join", "Total Cost": 200, "Plan Rows": 1, "Join Type": "Inner", "Hash Cond": "(a.id = b.id)",

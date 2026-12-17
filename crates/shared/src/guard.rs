@@ -616,6 +616,10 @@ fn dml_words(toks: &[Tok]) -> impl Iterator<Item = usize> + '_ {
 
 /// Number of elements a single Redis command may return in MCP
 pub const REDIS_STRICT_MAX: i64 = 1000;
+/// Number of elements a single Redis command may walk on the server in MCP without returning them (MEMORY USAGE … SAMPLES,
+/// LPOS … MAXLEN, the smallest set of SINTERCARD, a GEOSEARCH without ANY), and the size up to which MCP's byte budget measures a
+/// collection exactly (#270: 200,000 elements walked block the server for 2–25 ms)
+pub const REDIS_WALK_MAX: i64 = 10_000;
 
 /// Options of the Redis reads the MCP limits check: how many leading arguments (key · range …) come first, and each option with
 /// how many values it takes
@@ -630,6 +634,7 @@ fn redis_opt_spec(cmd: &str) -> (usize, &'static [(&'static str, usize)]) {
         "GEOSEARCH" => (1, &[("FROMMEMBER", 1), ("FROMLONLAT", 2), ("BYRADIUS", 2), ("BYBOX", 3), ("ASC", 0), ("DESC", 0), ("COUNT", 1), ("ANY", 0),
             ("WITHCOORD", 0), ("WITHDIST", 0), ("WITHHASH", 0)]),
         "XINFO" => (2, &[("FULL", 0), ("COUNT", 1)]),
+        "MEMORY" => (2, &[("SAMPLES", 1)]),
         _ => (3, &[]),
     }
 }
@@ -696,6 +701,26 @@ pub fn redis_size_check(cmd: &str, args: &[String]) -> Option<RedisSizeCheck> {
     }
 }
 
+/// Whether a Redis read walks a collection on the server without returning it, so MCP runs it only when the collection it walks
+/// (the smallest of `keys`, counted with `count`) has at most REDIS_WALK_MAX elements, otherwise suggests `instead`. LPOS without
+/// MAXLEN compares the whole list; SINTERCARD walks its smallest set, LIMIT or not (it stops early only when members match);
+/// GEOSEARCH without ANY sorts every member in the area before COUNT. args as in redis_strict_violation
+pub fn redis_walk_check(cmd: &str, args: &[String]) -> Option<RedisSizeCheck> {
+    let opt = |name: &str| redis_opt(cmd, args, name);
+    let one = |count, instead| Some(RedisSizeCheck { count, keys: vec![0], instead });
+    match cmd {
+        _ if args.is_empty() => None,
+        "LPOS" if opt("MAXLEN").is_none() => one("LLEN", "MAXLEN up to that, which searches only that many elements"),
+        "GEOSEARCH" if opt("ANY").is_none() => one("ZCARD", "ANY, which returns the first COUNT members found in the area rather than the nearest"),
+        "SINTERCARD" => {
+            let n = args[0].parse::<usize>().ok()?;
+            let keys = (1..args.len().min(n.saturating_add(1))).collect();
+            Some(RedisSizeCheck { count: "SCARD", keys, instead: "SSCAN on the smallest set with SMISMEMBER on the others" })
+        }
+        _ => None,
+    }
+}
+
 /// A read of part of a collection key: `elements` of the key at `key` (counted with `count`), so MCP can estimate its bytes from the
 /// key's memory before it runs (qurry_core's byte budget). Whole-key reads are redis_size_check's
 #[derive(Debug, PartialEq)]
@@ -749,8 +774,10 @@ pub fn redis_part_read(cmd: &str, args: &[String]) -> Option<RedisPartRead> {
 
 /// Read commands additionally blocked in Redis read-only (MCP): ones that expose config · passwords (CONFIG GET) or can stall the server (KEYS),
 /// reads of more than REDIS_STRICT_MAX elements (with millions of elements the server stalls and MCP runs out of memory), commands
-/// with more than REDIS_STRICT_MAX arguments (MGET, EXISTS, HMGET of thousands of keys or fields) and Qurry's own DBTOOL.VIEW.
-/// Whole-key reads (HGETALL, LRANGE 0 -1, XRANGE without COUNT …) pass here: they also need redis_size_check at run time. args = arguments after the command (not uppercased)
+/// with more than REDIS_STRICT_MAX arguments (MGET, EXISTS, HMGET of thousands of keys or fields), walks of more than
+/// REDIS_WALK_MAX elements that the arguments alone show (MEMORY USAGE … SAMPLES 0, LPOS … MAXLEN 0) and Qurry's own DBTOOL.VIEW.
+/// Whole-key reads (HGETALL, LRANGE 0 -1, XRANGE without COUNT …) and other walks (LPOS without MAXLEN, SINTERCARD) pass here: they
+/// also need redis_size_check or redis_walk_check at run time. args = arguments after the command (not uppercased)
 pub fn redis_strict_violation(cmd: &str, args: &[String]) -> Option<String> {
     if cmd == "DBTOOL.VIEW" {
         return Some("DBTOOL.VIEW is the Qurry app's value viewer, not a Redis command — use redis_get".into());
@@ -762,6 +789,7 @@ pub fn redis_strict_violation(cmd: &str, args: &[String]) -> Option<String> {
     let opt = |name: &str| redis_opt(cmd, args, name);
     // LIMIT · COUNT must be 1 or more (some commands treat 0 · negative as "all")
     let too_many = |n: Option<i64>| n.is_none_or(|n| n <= 0 || n > REDIS_STRICT_MAX);
+    let too_many_walked = |n: Option<i64>| n.is_none_or(|n| n <= 0 || n > REDIS_WALK_MAX);
     // Unbounded ranges (0 -1) are left to the size check
     let range = |start: Option<i64>, stop: Option<i64>| match (start, stop) {
         (Some(a), Some(b)) => redis_range_len(a, b).is_some_and(|n| n > REDIS_STRICT_MAX),
@@ -788,6 +816,21 @@ pub fn redis_strict_violation(cmd: &str, args: &[String]) -> Option<String> {
         "LPOS" if opt("COUNT").is_some_and(|i| too_many(num(i + 1))) => need_limit("COUNT"),
         "GEOSEARCH" if opt("COUNT").is_none_or(|i| too_many(num(i + 1))) => need_limit("COUNT"),
         "XINFO" if opt("FULL").is_some() && opt("COUNT").is_some_and(|i| too_many(num(i + 1))) => need_limit("COUNT"),
+        // XPENDING key group [[IDLE ms] start end count [consumer]]: the extended form returns count entries
+        "XPENDING" if args.len() > 2 && {
+            let count = if args[2].eq_ignore_ascii_case("IDLE") { 6 } else { 4 };
+            args.len() > count && too_many(num(count))
+        } =>
+        {
+            need_limit("a count")
+        }
+        // Walks: SAMPLES 0 is every element; LPOS MAXLEN 0 the whole list (without MAXLEN: redis_walk_check)
+        "MEMORY" if opt("SAMPLES").is_some_and(|i| too_many_walked(num(i + 1))) => {
+            Some(format!("MEMORY USAGE needs SAMPLES from 1 to {REDIS_WALK_MAX} in read-only mode (SAMPLES 0 walks every element; up to {REDIS_WALK_MAX} it is exact for a key that small)"))
+        }
+        "LPOS" if opt("MAXLEN").is_some_and(|i| too_many_walked(num(i + 1))) => Some(format!("LPOS needs MAXLEN from 1 to {REDIS_WALK_MAX} in read-only mode (MAXLEN 0 compares the whole list)")),
+        // Its drawing options take up to 50 ms of the server; the plain form is the version line
+        "LOLWUT" if !args.is_empty() => Some("LOLWUT runs without options in read-only mode".into()),
         _ => None,
     }
 }
@@ -2031,8 +2074,45 @@ mod tests {
         for bad in ["ZRANGE z -inf +inf BYSCORE LIMIT 0 -5", "ZRANGEBYLEX z - + LIMIT 0 -1", "LPOS l x COUNT 0 MAXLEN 0", "SSCAN s 0 COUNT 99999999", "ZRANGE z [a [z BYLEX REV LIMIT 0 -1"] {
             assert!(v(bad).is_some(), "{bad}");
         }
-        // MAXLEN 0 only scans the whole list; COUNT still caps what comes back
-        assert!(v("LPOS l x COUNT 5 MAXLEN 0").is_none());
+        // MAXLEN 0 compares the whole list (#270)
+        assert!(v("LPOS l x COUNT 5 MAXLEN 0").is_some());
+    }
+
+    /// #270: reads that walk a collection without returning it — SAMPLES and MAXLEN from 1 to REDIS_WALK_MAX, the rest counted at
+    /// run time (the smallest set of SINTERCARD), XPENDING's count and LOLWUT's options
+    #[test]
+    fn redis_walks_are_bounded() {
+        let split = |line: &str| {
+            let mut w = line.split_whitespace();
+            (w.next().unwrap().to_uppercase(), w.map(String::from).collect::<Vec<_>>())
+        };
+        let v = |line: &str| {
+            let (cmd, a) = split(line);
+            redis_strict_violation(&cmd, &a)
+        };
+        for bad in ["MEMORY USAGE h SAMPLES 0", "MEMORY USAGE h SAMPLES 10001", "MEMORY USAGE h samples -1", "MEMORY USAGE h SAMPLES x", "MEMORY USAGE h SAMPLES 5 SAMPLES 0",
+            "LPOS l x MAXLEN 0", "LPOS l x MAXLEN 10001", "LPOS l x RANK -1 MAXLEN 0", "XPENDING s g - + 1001", "XPENDING s g - + 0", "XPENDING s g IDLE 10 - + 5000",
+            "XPENDING s g IDLE 10 - + 5000 c1", "LOLWUT VERSION 6 1000 1000", "LOLWUT 5"] {
+            assert!(v(bad).is_some(), "{bad}");
+        }
+        assert!(v("MEMORY USAGE h SAMPLES 0").unwrap().starts_with("MEMORY USAGE needs SAMPLES from 1 to 10000"));
+        for ok in ["MEMORY USAGE h", "MEMORY USAGE h SAMPLES 1", "MEMORY USAGE h SAMPLES 10000", "MEMORY USAGE SAMPLES", "MEMORY STATS", "LPOS l x MAXLEN 10000",
+            "LPOS l x COUNT 5 MAXLEN 10", "XPENDING s g", "XPENDING s g - + 1000", "XPENDING s g IDLE 10 - + 1000 c1", "XPENDING s g - + 10 IDLE", "LOLWUT"] {
+            assert!(v(ok).is_none(), "{ok}: {:?}", v(ok));
+        }
+        let walk = |line: &str| {
+            let (cmd, a) = split(line);
+            redis_walk_check(&cmd, &a).map(|c| (c.count, c.keys.iter().map(|&i| a[i].clone()).collect::<Vec<_>>()))
+        };
+        let keys = |k: &[&str]| k.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for (line, count, k) in [("LPOS l x", "LLEN", keys(&["l"])), ("LPOS l x COUNT 5 RANK 2", "LLEN", keys(&["l"])), ("LPOS MAXLEN x", "LLEN", keys(&["MAXLEN"])),
+            ("SINTERCARD 2 a b", "SCARD", keys(&["a", "b"])), ("SINTERCARD 2 a b LIMIT 10", "SCARD", keys(&["a", "b"])), ("SINTERCARD 3 a b", "SCARD", keys(&["a", "b"])),
+            ("GEOSEARCH g FROMLONLAT 0 0 BYRADIUS 9 km COUNT 10", "ZCARD", keys(&["g"])), ("GEOSEARCH g FROMMEMBER m BYBOX 1 1 km ASC COUNT 3 WITHDIST", "ZCARD", keys(&["g"]))] {
+            assert_eq!(walk(line), Some((count, k)), "{line}");
+        }
+        for line in ["LPOS l x MAXLEN 100", "GEOSEARCH g FROMLONLAT 0 0 BYRADIUS 9 km COUNT 10 ANY", "SINTERCARD x a b", "SINTER a b", "LPOS", "MEMORY USAGE h"] {
+            assert_eq!(walk(line), None, "{line}");
+        }
     }
 
     #[test]
