@@ -138,6 +138,7 @@ Query history and snippets are kept in the config folder and shared by the GUI a
 - History lists each statement as it ran, with any [user parameters](getting-started.md#user-parameters) filled in. Opening an entry puts that text in the console.
 - **Save as Snippet** from History saves the statement as written, with its `:name` parameters, so running the snippet asks for the values again. GUI: the **Save as Snippet…** button. TUI: `⌃s` in Query History.
 - Saving from the console saves the selection, or the statement at the caret if nothing is selected, as written. GUI: the editor's context menu › **Save as Snippet…** or `⌘k` › **Save Query as Snippet…**. TUI: `⌃k` › **Save Query as Snippet…**. Neither has a default key (DataGrip's Save as Live Template has none); you can set one in the keymap.
+- Deleting a snippet asks first (`Delete snippet "…"?`). GUI: `⌦` or `⌘⌫` in the Snippets tab. TUI: `Delete` in Snippets…; the list comes back after the answer.
 
 ## Explain plan
 

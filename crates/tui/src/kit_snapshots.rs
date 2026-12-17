@@ -718,6 +718,17 @@ fn screens(h: &mut Harness, scenes: &mut Vec<Value>) {
     h.key("Enter");
     scenes.push(app_scene(h, "Production log · note", "Production Log › ↩ on COMMIT outcome unknown: the note, wrapped, over the log (Esc goes back to the same entry)", 70, 22));
     h.app.popup = None;
+    // Snippets…: Enter inserts, Delete asks, then deletes (the list comes back after either answer)
+    for (name, sql) in [("user orders", "select * from orders where user_id = :user_id"), ("paid today", "select count(*) from payment where status = 'paid' and created_at >= current_date")] {
+        h.app.state.history.save_snippet(qurry_core::history::Snippet { id: String::new(), name: name.into(), sql: sql.into(), conn_id: None }).unwrap();
+    }
+    h.app.snippets_palette();
+    h.key("Down");
+    scenes.push(app_scene(h, "Snippets", "⌃k › Snippets…: Enter inserts the snippet into the console, Delete deletes it after asking", 120, 22));
+    h.key("Delete");
+    scenes.push(app_scene(h, "Snippets · delete", "Delete in Snippets…: the GUI's question; y deletes it and the list comes back on the next row, n / Esc go back to the list", 120, 22));
+    h.app.popup = None;
+    h.app.waiting.clear();
     // Table designer (modify)
     let col = |n: &str, t: &str, null: bool| ColumnDef { name: n.into(), orig: Some(n.into()), data_type: t.into(), nullable: null, ..Default::default() };
     let before = TableDef {

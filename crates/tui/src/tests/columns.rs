@@ -321,6 +321,25 @@ async fn cursor_column_shows_when_pinned_ones_fill_the_grid() {
     assert!(header(&s).contains("memo") && header(&s).contains("║"), "pinned again on a pinned column:\n{s}");
 }
 
+/// ⌃, ⌥ or ⌘ with an arrow (macOS ⌃← ⌃→ switch the Space; an MX mouse gesture sends them) leaves the cell where it is (#293).
+/// A plain arrow moves, ⇧ extends, ⌘←/→ are Home/End and ⌥←/→ still switch tabs
+#[tokio::test]
+async fn modifier_arrows_do_not_move_the_cell() {
+    let mut h = Harness::new().await;
+    wide_orders(&mut h);
+    h.key("Right");
+    h.key("Down");
+    assert_eq!((grid(&h).row, grid(&h).col), (1, 1));
+    for k in ["Ctrl+Right", "Ctrl+Left", "Ctrl+Up", "Ctrl+Down", "Cmd+Up", "Cmd+Down"] {
+        h.key(k);
+        assert_eq!((grid(&h).row, grid(&h).col), (1, 1), "{k} moved the cell");
+    }
+    h.key("Shift+Right");
+    assert_eq!((grid(&h).col, grid(&h).anchor.map(|a| a.1)), (2, Some(1)), "⇧→ extends");
+    h.key("Cmd+Left");
+    assert_eq!(grid(&h).col, 0, "⌘← is Home");
+}
+
 /// A cell range or marked rows never make P and H act on several columns (#216): the TUI has no column selection (the GUI's
 /// header clicks), so they act on the cursor's column
 #[tokio::test]

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { List, ListItem, Overlay, Popover, TextInput } from "../ui";
+import { List, ListItem, modArrow, Overlay, Popover, TextInput } from "../ui";
 
 export interface SwitchItem {
   key: string;
@@ -80,6 +80,7 @@ export function RecentFiles({ items, onPick, onClose, title = "Recent Files", st
             }}
             onKeyDown={(e) => {
               e.stopPropagation();
+              if (modArrow(e)) return;
               if (e.key === "ArrowDown") setI((x) => Math.min(x + 1, shown.length - 1));
               else if (e.key === "ArrowUp") setI((x) => Math.max(x - 1, 0));
               else if (e.key === "Enter" && shown[sel]) onPick(shown[sel].key);

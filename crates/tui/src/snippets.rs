@@ -4,6 +4,10 @@ use crate::app::{App, PAction, PItem, Palette, Popup, Tab, TabKind, byte_offset,
 use qurry_core::history::Snippet;
 use tui_textarea::TextArea;
 
+/// ⌃K › Snippets…'s title (its hint line and Delete key go by it)
+pub const SNIPPETS: &str = "Snippets (type to filter)";
+const NO_SNIPPETS: &str = "No snippets yet — ⌃k › Save Query as Snippet";
+
 /// On one line, only the beginning if long
 fn one_line(s: &str, n: usize) -> String {
     let t: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -56,10 +60,39 @@ impl App {
         self.chooser_sql("Query History (type to filter · ⌃s saves as a snippet)", items, "No queries yet");
     }
 
-    pub fn snippets_palette(&mut self) {
+    fn snippet_items(&self) -> Vec<PItem> {
         let conn = self.snip_conn();
-        let items = self.state.history.snippets(conn.as_deref()).into_iter().map(|s| PItem { label: s.name, hint: one_line(&s.sql, 80), action: PAction::InsertSql(s.sql) }).collect();
-        self.chooser_sql("Snippets (type to filter)", items, "No snippets yet — ⌃k › Save Query as Snippet");
+        self.state.history.snippets(conn.as_deref()).into_iter().map(|s| PItem { label: s.name, hint: one_line(&s.sql, 80), action: PAction::Snippet { id: s.id, sql: s.sql } }).collect()
+    }
+
+    pub fn snippets_palette(&mut self) {
+        let items = self.snippet_items();
+        self.chooser_sql(SNIPPETS, items, NO_SNIPPETS);
+    }
+
+    /// Delete in Snippets…: asks as the GUI does, then deletes it. The list waits under the question (App::waiting), so either answer
+    /// comes back to it: after a yes without the snippet, on the row that took its place (the one above when it was the last)
+    pub fn ask_delete_snippet(&mut self, list: Palette, it: PItem) {
+        let PAction::Snippet { id, .. } = it.action else { return };
+        let (name, text) = (it.label.clone(), format!("Delete snippet \"{}\"?", it.label));
+        self.waiting.insert(0, Popup::Palette(list));
+        let on_yes = move |a: &mut App| {
+            if let Err(e) = a.state.history.delete_snippet(&id) {
+                a.status = e.to_string();
+                return;
+            }
+            a.status = format!("Snippet \"{name}\" deleted");
+            let items = a.snippet_items();
+            let Some(i) = a.waiting.iter().position(|p| matches!(p, Popup::Palette(p) if p.title == SNIPPETS)) else { return };
+            if items.is_empty() {
+                a.waiting.remove(i);
+                a.status = NO_SNIPPETS.into();
+            } else if let Popup::Palette(p) = &mut a.waiting[i] {
+                p.items = items;
+                p.sel = p.sel.min(App::palette_matches(p).len().saturating_sub(1));
+            }
+        };
+        self.popup = Some(Popup::Confirm { opened: None, sql: None, text, on_yes: Box::new(on_yes) });
     }
 
     /// Save the selected text, or the statement at the cursor, as written, under a name (visible only in this Data Source)
@@ -163,5 +196,80 @@ impl App {
             self.focus = crate::app::Focus::Editor;
             self.update_assist();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit::Harness;
+
+    fn add(h: &Harness, name: &str) {
+        h.app.state.history.save_snippet(Snippet { id: String::new(), name: name.into(), sql: format!("select '{name}'"), conn_id: None }).unwrap();
+    }
+
+    fn names(h: &Harness) -> Vec<String> {
+        h.app.state.history.snippets(None).into_iter().map(|s| s.name).collect()
+    }
+
+    /// The list that is open: its rows and the selected one
+    fn list(h: &Harness) -> (Vec<String>, String) {
+        let Some(Popup::Palette(p)) = &h.app.popup else { panic!("no list: {}", h.app.status) };
+        (p.items.iter().map(|i| i.label.clone()).collect(), App::palette_matches(p)[p.sel].label.clone())
+    }
+
+    /// #292: Delete in Snippets… asks as the GUI does; yes deletes it from the file and the list (the next row selected, the one
+    /// above for the last), n / Esc keep it and go back to the list; deleting the last one closes the list with the empty text
+    #[tokio::test]
+    async fn delete_asks_then_removes() {
+        let mut h = Harness::new().await;
+        for n in ["a", "b", "c"] {
+            add(&h, n);
+        }
+        h.console_tab();
+        h.app.snippets_palette();
+        assert!(h.screen(120, 30).contains("Enter insert · Delete delete · Esc"));
+        h.key("Down");
+        h.key("Delete");
+        let Some(Popup::Confirm { text, .. }) = &h.app.popup else { panic!("no confirm") };
+        assert_eq!(text, "Delete snippet \"b\"?");
+        // Esc: nothing changes, the list is back on the same row
+        h.key("Esc");
+        assert_eq!(names(&h), ["a", "b", "c"]);
+        assert_eq!(list(&h), (vec!["a".into(), "b".into(), "c".into()], "b".into()));
+        // y: gone from the file and the list, the next row selected
+        h.key("Delete");
+        h.key("y");
+        assert_eq!(names(&h), ["a", "c"]);
+        assert_eq!(list(&h), (vec!["a".into(), "c".into()], "c".into()));
+        assert_eq!(h.app.status, "Snippet \"b\" deleted");
+        // The last row: the one above it is selected
+        h.key("Delete");
+        h.key("Enter");
+        assert_eq!(list(&h), (vec!["a".into()], "a".into()));
+        // The last snippet: the list closes and says there are none
+        h.key("Delete");
+        h.key("y");
+        assert!(names(&h).is_empty() && h.app.popup.is_none());
+        assert_eq!(h.app.status, NO_SNIPPETS);
+    }
+
+    /// Delete with a filter typed: the filter stays, and the list shows what is left of its matches
+    #[tokio::test]
+    async fn delete_keeps_the_filter() {
+        let mut h = Harness::new().await;
+        for n in ["orders", "order items", "users"] {
+            add(&h, n);
+        }
+        h.console_tab();
+        h.app.snippets_palette();
+        h.type_str("order");
+        let (_, first) = list(&h);
+        h.key("Delete");
+        h.key("y");
+        assert!(!names(&h).contains(&first));
+        let Some(Popup::Palette(p)) = &h.app.popup else { panic!("no list") };
+        assert_eq!(p.input.lines().concat(), "order");
+        assert_eq!(App::palette_matches(p).len(), 1);
     }
 }

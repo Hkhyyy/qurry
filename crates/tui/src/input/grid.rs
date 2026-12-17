@@ -19,6 +19,9 @@ pub(super) fn grid_key(app: &mut App, k: KeyEvent) {
         return app.run_action(a);
     }
     let Some(k) = plain(k) else { return };
+    if sys_arrow(&k) {
+        return;
+    }
     // i: the Details of the error the pane shows (#240)
     if k.code == KeyCode::Char('i')
         && let Some((e, sql)) = app.shown_error()

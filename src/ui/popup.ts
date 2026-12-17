@@ -15,8 +15,18 @@ export function matchOptions(options: string[], query: string): string[] {
     .map(([, o]) => o);
 }
 
-/** A key in a list popup of `count` rows: the new highlighted row (↑↓ PgUp PgDn), "pick" (↩), "close" (⎋), or null when it isn't the list's */
-export function listKey(key: string, active: number, count: number): number | "pick" | "close" | null {
+/** The keys of a keydown that the checks below read */
+export type KeyLike = { key: string; ctrlKey: boolean; metaKey: boolean; altKey: boolean };
+
+/** An arrow with ⌃, ⌘ or ⌥: the system's or another command's key (⌃← ⌃→ switch the macOS Space, a mouse gesture may send them), not a
+ *  step in a list, tree or picker. Such a key is left alone there: no move, no preventDefault, no stopPropagation (#291) */
+export const modArrow = (e: KeyLike) => e.key.startsWith("Arrow") && (e.ctrlKey || e.metaKey || e.altKey);
+
+/** A key in a list popup of `count` rows: the new highlighted row (↑↓ PgUp PgDn), "pick" (↩), "close" (⎋), or null when it isn't the
+ *  list's (an arrow with ⌃ ⌘ ⌥ among them) */
+export function listKey(e: KeyLike, active: number, count: number): number | "pick" | "close" | null {
+  if (modArrow(e)) return null;
+  const key = e.key;
   const step = ({ ArrowDown: 1, ArrowUp: -1, PageDown: 10, PageUp: -10 } as Record<string, number>)[key];
   if (step) return Math.max(0, Math.min(count - 1, active + step));
   if (key === "Enter") return count ? "pick" : null;

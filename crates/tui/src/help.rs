@@ -97,6 +97,7 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("type", "Filter (palettes)"),
         ("↑ ↓ / PgUp PgDn", "Move / scroll"),
         ("Enter", "Run / confirm"),
+        ("Delete", "Delete the selected snippet (Snippets…; asks first)"),
         ("y / n", "Answer confirmations"),
         ("Esc", "Close"),
     ]),

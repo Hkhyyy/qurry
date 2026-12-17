@@ -69,6 +69,25 @@ async fn tree_expands_and_collapses() {
     assert_eq!(rows(&h).len(), 6);
 }
 
+/// ⌃← ⌃→ ⌃↑ (macOS Space and Mission Control keys; MX mouse gestures send them) neither move nor expand (#293); ⌃↓ stays Edit Data
+#[tokio::test]
+async fn ctrl_arrows_leave_the_tree_alone() {
+    let mut h = explorer().await;
+    for k in ["Ctrl+Right", "Alt+Right", "Ctrl+Up"] {
+        h.key(k);
+        h.settle().await;
+        assert_eq!(rows(&h), ["local pg"], "{k} expanded");
+    }
+    h.key("Right");
+    h.settle().await;
+    h.key("Right");
+    h.key("Ctrl+Left");
+    assert_eq!(h.app.tree.selected().unwrap().label, "shop", "⌃← stepped out");
+    h.key("Left");
+    h.key("Left");
+    assert_eq!(rows(&h), ["local pg"]);
+}
+
 /// Enter on a table opens its data tab; F4 / ⌃l on the Data Source opens a query console for it
 #[tokio::test]
 async fn tree_opens_table_and_console() {

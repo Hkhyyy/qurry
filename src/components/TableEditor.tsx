@@ -226,7 +226,7 @@ function FilterField(p: { icon: ReactNode; kw: "WHERE" | "ORDER BY"; value: stri
               return;
             }
             if (open) {
-              const k = e.key === "Tab" ? "pick" : listKey(e.key, active, list.items.length);
+              const k = e.key === "Tab" ? "pick" : listKey(e, active, list.items.length);
               if (k === "pick") pick(list.items[active]);
               else if (k === "close") close();
               else if (typeof k === "number") setActive(k);

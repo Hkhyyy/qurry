@@ -204,6 +204,12 @@ fn list_key(cmp: &mut crate::app::Completion, code: KeyCode) -> Option<ListKey> 
     Some(ListKey::Moved)
 }
 
+/// ⌃, ⌥ or ⌘ with an arrow that no command took: not a move in a grid or list. macOS takes ⌃← ⌃→ to switch the Space (an MX
+/// mouse gesture sends them), and the cell must stay (#293). Call after plain (⌘←/→ are Home/End)
+fn sys_arrow(k: &KeyEvent) -> bool {
+    matches!(k.code, KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down) && k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+}
+
 /// For screens with single-letter commands (a add row, d delete …): ⌘←/→ are Home/End (terminals may send them as ⌃A/⌃E), ⌘C is y (copy),
 /// other letters pressed with ⌃/⌥/⌘ are not taken as commands (fixes ⌘← arriving as ⌃A and adding a row)
 fn plain(k: KeyEvent) -> Option<KeyEvent> {

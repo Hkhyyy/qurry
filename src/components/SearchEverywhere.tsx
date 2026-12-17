@@ -6,7 +6,7 @@ import { fuzzyScore } from "../lib/fuzzy";
 import { useSharedReady } from "../lib/shared";
 import { objectIcon } from "../ui/icons";
 import { bindable, cmd, eventSpec, hit } from "../lib/shortcuts";
-import { InfoTip, Kbd, KeyHints, List, ListGroup, ListItem, Overlay, Popover, Row, SearchField, Select, Spacer, Tabs } from "../ui";
+import { InfoTip, Kbd, KeyHints, List, ListGroup, ListItem, modArrow, Overlay, Popover, Row, SearchField, Select, Spacer, Tabs } from "../ui";
 import { ErrorText } from "./ErrorText";
 
 /** First key of a command, for the key hints */
@@ -272,7 +272,6 @@ export function SearchEverywhere(p: Props) {
 
   const onKey = (e: React.KeyboardEvent) => {
     e.stopPropagation();
-    const mod = e.metaKey || e.ctrlKey;
     const go = (fn: () => void) => {
       e.preventDefault();
       fn();
@@ -289,7 +288,9 @@ export function SearchEverywhere(p: Props) {
     if (hit(spec, "tree.ddl")) return go(() => run(cur, "ddl"));
     if (hit(spec, "selectIn")) return go(() => run(cur, "select"));
     if (hit(spec, "tree.quickDoc")) return go(() => run(cur, "doc"));
-    if (e.key === "ArrowDown" && !mod) return go(() => setSel((x) => Math.min(x + 1, rows.length - 1)));
+    // An arrow with ⌃ ⌘ ⌥ that no command above took stays the system's (⌃← ⌃→ switch the macOS Space) (#291)
+    if (modArrow(e)) return;
+    if (e.key === "ArrowDown") return go(() => setSel((x) => Math.min(x + 1, rows.length - 1)));
     if (e.key === "ArrowUp") return go(() => setSel((x) => Math.max(x - 1, 0)));
     if (e.key === "PageDown") return go(() => setSel((x) => Math.min(x + 10, rows.length - 1)));
     if (e.key === "PageUp") return go(() => setSel((x) => Math.max(x - 10, 0)));
