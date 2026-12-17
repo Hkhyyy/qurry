@@ -9,7 +9,7 @@ import { api, openExternal, secretKey, setUpdateCheckEnabled, UpdateInfo, update
 import type { FontFamily, UpdateChannel } from "../../lib/api";
 import { KeymapEditor } from "../../components/KeymapEditor";
 import { ErrorBoundary } from "../../components/ErrorBoundary";
-import { Button, Checkbox, cx, Field, Modal, Select, Text, TextInput, TreeRow } from "../../ui";
+import { Button, Checkbox, cx, Field, Modal, modArrow, Select, Text, TextInput, TreeRow } from "../../ui";
 import { IcGitHub } from "../../ui/icons";
 import { allThemes, currentTheme, setThemePick, setThemeSync, SYSTEM, useThemeState, type ThemeDef } from "../../lib/theme";
 import { askDiscardColors, ThemeEditor } from "./ThemeEditor";
@@ -528,6 +528,7 @@ export function SettingsDialog({ onClose, onUpdate, onChannel, initialPage }: { 
   /** DataGrip's tree keys: ↑↓ the previous / next row, → opens a parent then goes to its first page, ← closes it or goes to the parent,
    *  Home / End the first / last row. The Modal doesn't see them */
   const treeKeys = (e: React.KeyboardEvent) => {
+    if (modArrow(e)) return;
     const i = visible.findIndex((p) => p.id === shown);
     const cur = visible[i];
     let to: SettingsPage | null = null;

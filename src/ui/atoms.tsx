@@ -2,7 +2,7 @@
  * Atoms: pieces that can't be split further — text · code · shortcuts · buttons · inputs · badges · dividers · color swatches · row layout.
  * Screen code uses these instead of bare HTML like <span className="muted">. Spec in README.md
  */
-import { ButtonHTMLAttributes, CSSProperties, forwardRef, HTMLAttributes, InputHTMLAttributes, ReactNode, SelectHTMLAttributes, TextareaHTMLAttributes } from "react";
+import { ButtonHTMLAttributes, CSSProperties, forwardRef, HTMLAttributes, InputHTMLAttributes, ReactNode, SelectHTMLAttributes, TextareaHTMLAttributes, useImperativeHandle, useLayoutEffect, useRef } from "react";
 import { cx } from "./cx";
 
 // ───────── Text ─────────
@@ -158,7 +158,18 @@ export function Badge({ children, tone = "neutral", color, title, onClick, class
  */
 export const textAssistOff = (prose?: boolean) => ({ autoComplete: "off", autoCorrect: "off", autoCapitalize: "off", spellCheck: !!prose, writingsuggestions: "false" });
 export const TextInput = forwardRef<HTMLInputElement, InputHTMLAttributes<HTMLInputElement> & { full?: boolean; grow?: boolean; prose?: boolean }>(function TextInput({ className, full, grow, prose, ...rest }, ref) {
-  return <input ref={ref} className={cx("ui-input", full && "full", grow && "grow", className)} {...textAssistOff(prose)} {...rest} />;
+  const own = useRef<HTMLInputElement>(null);
+  useImperativeHandle(ref, () => own.current!, []);
+  // While a password field has the focus, WebKit holds macOS Secure Event Input, which stops other apps' key taps (mouse gestures, text
+  // expanders). Taken out of the page with the focus (a dialog closed by ⎋, or by a click on a button, which WebKit doesn't focus),
+  // WebKit fires no blur: the field gives up the focus first (#291)
+  useLayoutEffect(() => {
+    const el = own.current;
+    return () => {
+      if (el?.type === "password" && el === document.activeElement) el.blur();
+    };
+  }, []);
+  return <input ref={own} className={cx("ui-input", full && "full", grow && "grow", className)} {...textAssistOff(prose)} {...rest} />;
 });
 export function Select({ className, full, ...rest }: SelectHTMLAttributes<HTMLSelectElement> & { full?: boolean }) {
   return <select className={cx("ui-select", full && "full", className)} {...rest} />;

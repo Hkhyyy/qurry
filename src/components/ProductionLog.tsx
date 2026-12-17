@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { AuditEntry, auditLog, DbKind } from "../lib/api";
 import { shared } from "../lib/shared";
-import { Badge, Button, List, ListItem, Modal, Named, Notice, SearchField, SectionTitle, Text } from "../ui";
+import { Badge, Button, List, ListItem, Modal, modArrow, Named, Notice, SearchField, SectionTitle, Text } from "../ui";
 import { SqlBlock } from "./SqlBlock";
 import { ErrorText } from "./ErrorText";
 
@@ -65,6 +65,7 @@ export function ProductionLog({ connId, kindOf, onOpenUndo, onClose }: { connId:
       fixed
       onClose={onClose}
       onKeyDown={(e) => {
+        if (modArrow(e)) return;
         if (e.key === "ArrowDown") setIdx((i) => Math.min(i + 1, list.length - 1));
         else if (e.key === "ArrowUp") setIdx((i) => Math.max(i - 1, 0));
         else if (e.key === "Enter" && cur?.undo && !(e.target as HTMLElement).closest("button")) onOpenUndo(cur);

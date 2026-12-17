@@ -8,7 +8,7 @@ import { Avatar, Badge, Button, hlNodes, HlSpan, IconButton, Kbd, Radio, Swatch,
 import { cx } from "./cx";
 import { ErrorLine } from "./errorLine";
 import { Chevron, IcInfo, IcStop } from "./icons";
-import { placePopup } from "./popup";
+import { modArrow, placePopup } from "./popup";
 
 // ───────── About (ⓘ) ─────────
 /** The open ⓘ's close: opening another one closes it (one explanation at a time) */
@@ -161,7 +161,7 @@ export function ColorPicker({ value, options, onChange, custom }: { value: strin
   const name = useId();
   const key = (e: KeyboardEvent<HTMLDivElement>) => {
     const r = e.target as HTMLInputElement;
-    if (r.type !== "radio") return;
+    if (r.type !== "radio" || modArrow(e)) return;
     const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
     if (e.key === "Enter") {
       // Not the dialog's Enter (OK)
@@ -277,6 +277,7 @@ export const HighlightInput = forwardRef<HTMLInputElement, InputHTMLAttributes<H
 export function Tabs<T extends string>({ items, value, onChange, size, label }: { items: { id: T; label: ReactNode; disabled?: boolean; title?: string }[]; value: T; onChange: (id: T) => void; size?: "sm"; label?: string }) {
   // ←/→ (and Home/End) select the previous/next tab and move focus with it, as in the ARIA tab pattern (skipping disabled ones)
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (modArrow(e)) return;
     const i = items.findIndex((t) => t.id === value);
     const on = items.map((t, j) => (t.disabled ? -1 : j)).filter((j) => j >= 0);
     const n = { ArrowLeft: on.filter((j) => j < i).pop(), ArrowRight: on.find((j) => j > i), Home: on[0], End: on[on.length - 1] }[e.key];

@@ -16,7 +16,7 @@ import { explainSql } from "../lib/explain";
 import { IcClock, IcGear, IcReload, IcStop } from "../ui/icons";
 import { ThemeBackground } from "../features/settings/ThemeImages";
 import { ErrorText } from "./ErrorText";
-import { EmptyState, IconButton, Select, Spacer, TabItem, TabStrip, Table, Td, Th, ToolButton, Toolbar, ToolbarSep, TxPending } from "../ui";
+import { EmptyState, IconButton, modArrow, Select, Spacer, TabItem, TabStrip, Table, Td, Th, ToolButton, Toolbar, ToolbarSep, TxPending } from "../ui";
 
 const SETTINGS_KEY = "dbtool.execSettings";
 export function loadExecSettings(): ExecSettings {
@@ -467,15 +467,17 @@ export function ConsolePane(p: Props) {
                 }}
               />
               {chooser && (
-                // A menu: it has the keys while open (↑↓ Enter; any other key, Esc included, closes it and does nothing else),
-                // and focus leaving it (a click outside, another tab) closes it without running
+                // A menu: it has the keys while open (↑↓ Enter; any other key, Esc included, closes it and does nothing else; a modifier
+                // alone or an arrow with ⌃ ⌘ ⌥, ⌃← ⌃→ switching the macOS Space, is left alone #291), and focus leaving it (a click
+                // outside, another tab) closes it without running
                 <div className="stmt-chooser" role="menu" tabIndex={-1} ref={(el) => el?.focus()} onBlur={(e) => !e.currentTarget.contains(e.relatedTarget) && setChooser(null)} onKeyDown={(e) => {
+                  if (["Shift", "Control", "Alt", "Meta"].includes(e.key) || modArrow(e)) return;
                   e.preventDefault();
                   e.stopPropagation();
                   if (e.key === "ArrowDown") setChooser({ ...chooser, idx: Math.min(chooser.idx + 1, chooser.options.length - 1) });
                   else if (e.key === "ArrowUp") setChooser({ ...chooser, idx: Math.max(chooser.idx - 1, 0) });
                   else if (e.key === "Enter") pickChoice(chooser.idx);
-                  else if (!["Shift", "Control", "Alt", "Meta"].includes(e.key)) { setChooser(null); api?.focus(); }
+                  else { setChooser(null); api?.focus(); }
                 }}>
                   <div className="sc-title">Statements</div>
                   {chooser.options.map((o, i) => (

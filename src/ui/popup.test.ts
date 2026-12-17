@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { clampDrag, listKey, matchOptions, menuKey, placePopup, topOf } from "./popup";
+import { clampDrag, listKey as listKeyOf, matchOptions, menuKey, modArrow, placePopup, topOf } from "./popup";
+
+const ev = (key: string, mods: { ctrlKey?: boolean; metaKey?: boolean; altKey?: boolean; shiftKey?: boolean } = {}) => ({ key, ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, ...mods });
+const listKey = (key: string, active: number, count: number) => listKeyOf(ev(key), active, count);
 
 const TYPES = ["integer", "bigint", "smallint", "numeric(10,2)", "text", "timestamp", "timestamptz", "time", "interval", "text[]"];
 
@@ -33,6 +36,23 @@ describe("listKey: the keyboard of a list popup", () => {
   it("other keys aren't handled", () => {
     expect(listKey("a", 0, 5)).toBeNull();
     expect(listKey("Tab", 0, 5)).toBeNull();
+  });
+  it("an arrow with ⌃ ⌘ ⌥ isn't the list's: it stays for the system (⌃← ⌃→ switch the macOS Space); ⇧ still moves", () => {
+    for (const m of ["ctrlKey", "metaKey", "altKey"]) for (const k of ["ArrowDown", "ArrowUp"]) expect(listKeyOf(ev(k, { [m]: true }), 2, 5)).toBeNull();
+    expect(listKeyOf(ev("ArrowDown", { shiftKey: true }), 2, 5)).toBe(3);
+    expect(listKeyOf(ev("Enter", { metaKey: true }), 2, 5)).toBe("pick");
+  });
+});
+
+describe("modArrow: an arrow with ⌃ ⌘ ⌥", () => {
+  it("is one with any of them, on any arrow", () => {
+    for (const k of ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"]) for (const m of ["ctrlKey", "metaKey", "altKey"]) expect(modArrow(ev(k, { [m]: true }))).toBe(true);
+  });
+  it("isn't a plain or ⇧ arrow, or another key with a modifier", () => {
+    expect(modArrow(ev("ArrowRight"))).toBe(false);
+    expect(modArrow(ev("ArrowRight", { shiftKey: true }))).toBe(false);
+    expect(modArrow(ev("Tab", { ctrlKey: true }))).toBe(false);
+    expect(modArrow(ev("a", { metaKey: true }))).toBe(false);
   });
 });
 

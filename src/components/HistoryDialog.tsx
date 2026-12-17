@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { ask, askTextChoice } from "../lib/dialogs";
-import { Button, List, ListItem, Modal, SearchField, Tabs } from "../ui";
+import { Button, List, ListItem, Modal, modArrow, SearchField, Tabs } from "../ui";
 import { DbKind, history, HistoryItem, Snippet } from "../lib/api";
 import { SqlBlock } from "./SqlBlock";
 
@@ -87,6 +87,7 @@ export function HistoryDialog({ connId, kind, title, initialTab = "history", onP
       bodyClassName="fill"
       onClose={onClose}
       onKeyDown={(e) => {
+        if (modArrow(e)) return;
         if (e.key === "ArrowDown") setIdx((i) => Math.min(i + 1, list.length - 1));
         else if (e.key === "ArrowUp") setIdx((i) => Math.max(i - 1, 0));
         else if (e.key === "Enter" && cur && !(e.target as HTMLElement).closest("button")) onPick(cur.sql);
