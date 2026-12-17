@@ -138,6 +138,7 @@ GUI 와 TUI 는 같은 엔진으로 자동완성하므로 같은 후보를 같�
 - 히스토리에는 실행된 문장이 그대로, [사용자 파라미터](getting-started.md#사용자-파라미터) 값이 들어간 채로 나옵니다. 항목을 열면 그 문장이 콘솔에 들어갑니다.
 - 히스토리에서 **Save as Snippet** 을 하면 `:name` 파라미터가 있는, 작성한 그대로의 문장을 저장합니다. 그래서 스니펫을 실행하면 값을 다시 묻습니다. GUI: **Save as Snippet…** 버튼. TUI: Query History 에서 `⌃s`.
 - 콘솔에서 저장하면 선택한 글을, 선택이 없으면 커서가 있는 문장을 작성한 그대로 저장합니다. GUI: 에디터 컨텍스트 메뉴 › **Save as Snippet…** 또는 `⌘k` › **Save Query as Snippet…**. TUI: `⌃k` › **Save Query as Snippet…**. 둘 다 기본 단축키는 없습니다 (DataGrip 의 Save as Live Template 도 없음). 키맵에서 지정할 수 있습니다.
+- 스니펫을 지우기 전에 묻습니다 (`Delete snippet "…"?`). GUI: Snippets 탭에서 `⌦` 나 `⌘⌫`. TUI: Snippets… 에서 `Delete`. 답한 뒤에는 목록으로 돌아옵니다.
 
 ## 실행 계획
 

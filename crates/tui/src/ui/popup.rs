@@ -173,6 +173,8 @@ pub(super) fn draw_popup(f: &mut Frame, app: &mut App) {
                 format!(" Enter open · {ddl} DDL · {again} scope · Esc ")
             } else if p.title == crate::app::COLUMNS {
                 " ↑↓ move · Space show/hide · ⇥ pin · Esc close ".into()
+            } else if p.title == crate::snippets::SNIPPETS {
+                " Enter insert · Delete delete · Esc ".into()
             } else if check {
                 " ↑↓ move · Space toggle · Esc close ".into()
             } else {
