@@ -347,6 +347,26 @@ test("a grid key whose command is disabled now still belongs to the grid (⌘r w
   await expect.poll(() => page.evaluate(() => (window as any).__reloadKey)).toBe(true);
 });
 
+test("an arrow with ⌃, ⌥ or ⌘ is left to the system (⌃← ⌃→ switch the macOS Space): the cell stays; → moves and ⇧→ extends (#293)", async ({ page, browserName }) => {
+  const cell = (name: string) => work(page).getByRole("gridcell", { name, exact: true });
+  await cell("user_2").click();
+  await expect(cell("user_2")).toHaveClass(/\bactive\b/);
+  // Read after the event has gone through the app's handlers
+  await page.evaluate(() => window.addEventListener("keydown", (e) => e.key.startsWith("Arrow") && setTimeout(() => ((window as any).__arrowStopped = e.defaultPrevented)), true));
+  // Playwright's WebKit goes back in its history on ⌃← (the app's WebView has none to go back to)
+  const ctrlLeft = browserName === "webkit" ? [] : ["Control+ArrowLeft"];
+  for (const key of ["Control+ArrowRight", ...ctrlLeft, "Control+ArrowUp", "Control+ArrowDown", "Alt+ArrowRight", "Alt+ArrowLeft", "Meta+ArrowRight"]) {
+    await page.evaluate(() => ((window as any).__arrowStopped = undefined));
+    await page.keyboard.press(key);
+    await expect(cell("user_2"), key).toHaveClass(/\bactive\b/);
+    await expect.poll(() => page.evaluate(() => (window as any).__arrowStopped), key).toBe(false);
+  }
+  await page.keyboard.press("ArrowRight");
+  await expect(cell("1234.50")).toHaveClass(/\bactive\b/);
+  await page.keyboard.press("Shift+ArrowRight");
+  await expect(work(page).locator(".grid-row .cell.sel")).toHaveCount(2);
+});
+
 test("grid keys work in Transpose and Chart too (find, back to Table)", async ({ page }) => {
   await work(page).getByRole("button", { name: "View as" }).click();
   await menuItem(page, "Transpose").click();

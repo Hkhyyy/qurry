@@ -38,6 +38,7 @@ pub(super) fn tree_key(app: &mut App, k: KeyEvent) {
     match k.code {
         // Ctrl+↓ (⌘↓ Edit Data / Jump to Source): the marked nodes too
         KeyCode::Down if k.modifiers.contains(KeyModifiers::CONTROL) => app.run_action(Action::EditData),
+        _ if sys_arrow(&k) => {}
         KeyCode::Down | KeyCode::Char('j') => app.tree.sel = (app.tree.sel + 1).min(n.saturating_sub(1)),
         KeyCode::Up | KeyCode::Char('k') => app.tree.sel = app.tree.sel.saturating_sub(1),
         KeyCode::PageDown => app.tree.sel = (app.tree.sel + 20).min(n.saturating_sub(1)),

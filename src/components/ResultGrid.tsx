@@ -418,7 +418,8 @@ export function ResultGrid(p: Props) {
       return;
     }
     const move: Record<string, [number, number]> = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1], Tab: [0, e.shiftKey ? -1 : 1] };
-    const m = move[e.key];
+    // An arrow with ⌃, ⌘ or ⌥ that is no grid command is the system's or a global key (⌃← ⌃→ switch the macOS Space): the cell stays (#293)
+    const m = e.key === "Tab" || !(e.metaKey || e.ctrlKey || e.altKey) ? move[e.key] : undefined;
     if (m) {
       const r = Math.min(Math.max(cur.r + m[0], 0), rowCount - 1);
       const c = Math.min(Math.max(cur.c + m[1], 0), view.length - 1);
