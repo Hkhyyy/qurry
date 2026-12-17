@@ -328,6 +328,7 @@ The per-screen keys in the tables after the commands stay fixed: they move, open
 | `type` | Filter (palettes) |
 | `↑ ↓ / PgUp PgDn` | Move / scroll |
 | `Enter` | Run / confirm |
+| `Delete` | Delete the selected snippet (Snippets…; asks first) |
 | `y / n` | Answer confirmations |
 | `Esc` | Close |
 

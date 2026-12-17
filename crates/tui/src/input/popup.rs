@@ -286,6 +286,10 @@ pub(super) fn popup_key(app: &mut App, k: KeyEvent) {
                 {
                     return app.ask_snippet_name(written.unwrap_or(sql));
                 }
+                // Snippets…: Delete deletes the selected snippet, after asking (the GUI's ⌦)
+                KeyCode::Delete if let Some(it) = App::palette_matches(&p).get(p.sel).filter(|x| matches!(x.action, PAction::Snippet { .. })).map(|x| (*x).clone()) => {
+                    return app.ask_delete_snippet(p, it);
+                }
                 // The Go to DDL key (⌃b): DDL of the selected object
                 _ if app.keys.lookup(&k) == Some(Action::Ddl) => {
                     if let Some(it) = App::palette_matches(&p).get(p.sel).map(|x| (*x).clone()) {
