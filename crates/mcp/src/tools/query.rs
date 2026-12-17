@@ -197,18 +197,20 @@ mod tests {
         };
         save("idle", "Idle", None).await;
         save("own", "Own", Some(3600)).await;
-        // The probe: one console session on "own" (which stays), counting the other connections on the server
-        let others = if pg { "select count(*) from pg_stat_activity where backend_type = 'client backend' and pid <> pg_backend_pid()" } else { "select count(*) from information_schema.processlist where id <> connection_id() and user <> 'event_scheduler'" };
-        let count = async || qurry_core::guard::impact_count(&srv.state.run_query("own".into(), others.into(), None, Some("probe".into())).await.unwrap()).unwrap();
-        let query = async |name: &str| srv.call("query", &json!({ "data_source": name, "sql": "select 1 as one" })).await.unwrap()["rows"][0][0].clone();
-        assert_eq!((query("Own").await, query("Idle").await), (json!(1), json!(1)));
+        let query = async |name: &str, sql: &str| srv.call("query", &json!({ "data_source": name, "sql": sql })).await.unwrap()["rows"][0][0].clone();
+        assert_eq!(query("Own", "select 1 as one").await, json!(1));
+        // "Idle"'s own server connection, which must close: other tests of the run open and close connections on the same server
+        let id = query("Idle", if pg { "select pg_backend_pid()" } else { "select connection_id()" }).await;
+        let alive = if pg { format!("select count(*) from pg_stat_activity where pid = {id}") } else { format!("select count(*) from information_schema.processlist where id = {id}") };
+        // The probe: one console session on "own" (which stays)
+        let count = async || qurry_core::guard::impact_count(&srv.state.run_query("own".into(), alive.clone(), None, Some("probe".into())).await.unwrap()).unwrap();
         let connected = async || srv.state.list_connections().await.unwrap().into_iter().map(|c| (c.config.id, c.connected)).collect::<std::collections::BTreeMap<_, _>>();
         assert!(qurry_core::app::housekeeping(&srv.state).await.is_empty(), "not unused for long enough yet");
         let before = count().await;
         tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
         assert_eq!(qurry_core::app::housekeeping(&srv.state).await, vec![("idle".to_string(), "Disconnected (idle): Idle".to_string())]);
         let after = count().await;
-        assert!(after < before, "connections on the server: {before} before, {after} after");
+        assert_eq!((before, after), (1, 0), "Idle's connection {id} on the server: {before} before, {after} after");
         assert_eq!(connected().await, [("idle".to_string(), false), ("own".to_string(), true)].into());
         if let Some(bin) = ssm {
             assert_eq!(qurry_core::app::tunnel_port(&srv.state, "idle").await, None);
@@ -222,8 +224,7 @@ mod tests {
             }
             assert!(!pids.split_whitespace().any(alive), "the tunnel's processes still run: {pids}");
         }
-        println!("{:?}: connections on the server {before} → {after} after the default auto-disconnect", server.cfg.kind);
-        assert_eq!(query("Idle").await, json!(1), "the next call logs in again");
+        assert_eq!(query("Idle", "select 1 as one").await, json!(1), "the next call logs in again");
         for id in ["idle", "own"] {
             srv.state.disconnect(id.into()).await.unwrap();
         }
