@@ -12,7 +12,7 @@ import { useRedisLoad } from "../features/redis/useRedisLoad";
 import { ThemeBackground } from "../features/settings/ThemeImages";
 import { FolderIcon } from "../ui/icons";
 import { fmtBytes, LoadFailed, RedisLoadState, Running, StopButton, ValuePreview } from "./RedisLoad";
-import { Badge, Button, EmptyState, FormGrid, IconButton, Modal, Named, Notice, Select, Spacer, Table, Tabs, Td, Text, TextArea, TextInput, Th, ToolButton, Toolbar, TreeRow } from "../ui";
+import { Badge, Button, EmptyState, FormGrid, IconButton, Modal, modArrow, Named, Notice, Select, Spacer, Table, Tabs, Td, Text, TextArea, TextInput, Th, ToolButton, Toolbar, TreeRow } from "../ui";
 import { ErrorText } from "./ErrorText";
 
 const isMacOS = navigator.platform.toLowerCase().includes("mac");
@@ -248,6 +248,7 @@ export function RedisBrowser(p: Props) {
                 <span>TTL</span>
               </div>
               <div className="rd-keys-list" ref={listRef} tabIndex={0} onKeyDown={(e) => {
+                if (modArrow(e)) return;
                 const i = rows.findIndex((r) => (cur ? r.kind === "folder" && r.path === cur : r.kind === "key" && r.item.key === sel));
                 const r = rows[i];
                 const go = (j: number) => {
@@ -985,6 +986,8 @@ function Terminal({ target, connId, connName, database, readOnly, production, pr
             onBlur={() => setClosed(true)}
             onKeyDown={(e) => {
               e.stopPropagation();
+              // ⌥← ⌘← move the caret; no arrow with ⌃ ⌘ ⌥ steps the list or the history (#291)
+              if (modArrow(e)) return;
               const open = choices.length > 0;
               if (open && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
                 e.preventDefault();

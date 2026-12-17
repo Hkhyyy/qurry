@@ -3,7 +3,7 @@ import { ConnectionView, Scope } from "../lib/api";
 import { ColorSwatches } from "./ConnectionDialog";
 import { collapseTree, NodeInfo, SchemaTree, TreeSelection } from "./SchemaTree";
 import { IcCollapseAll, IcMoreV, IcPlus, IcReload } from "../ui/icons";
-import { IconButton, Menu as UiMenu, MenuEntry, SearchField, Text } from "../ui";
+import { IconButton, Menu as UiMenu, MenuEntry, modArrow, SearchField, Text } from "../ui";
 import { cmd, eventSpec, keyTitle, runById, runKey } from "../lib/shortcuts";
 import { clickSelect, NO_SEL, ONE_NODE, withoutNode, type ClickHow, type TreeSel } from "../features/explorer/selection";
 
@@ -116,7 +116,7 @@ export function Explorer(p: Props) {
     const cur = lead >= 0 ? lead : list.findIndex((el) => el.classList.contains("selected"));
     const el = list[cur];
     const matchesSpeed = (s: string) => list.filter((x) => (x.querySelector(".node-name")?.textContent ?? "").toLowerCase().includes(s.toLowerCase()));
-    if (speed && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+    if (speed && !modArrow(e) && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
       // During speed search, next/previous match
       const m = matchesSpeed(speed);
       const i = m.findIndex((x) => x === el);

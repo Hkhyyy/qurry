@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import type { CustomFont, FontFamily } from "../../lib/api";
 import { ask, notice } from "../../lib/dialogs";
 import { addCustomFont, DEFAULT_FONT_LABEL, fontOptions, fontStack, removeCustomFont, useCustomFonts } from "../../lib/prefs";
-import { Button, Checkbox, IconButton, ListItem, listKey, PopupList, SearchField } from "../../ui";
+import { Button, Checkbox, IconButton, ListItem, listKey, modArrow, PopupList, SearchField } from "../../ui";
 import { Chevron, IcMinus } from "../../ui/icons";
 
 /** Popup height: the same whatever the search matches, so it doesn't jump while typing */
@@ -72,7 +72,7 @@ export function FontPicker({ label, value, installed, onOpen, onPick }: { label:
   const onKey = (e: KeyboardEvent) => {
     // ↩ on a button reached with ⇥ (Add Font File…, a remove button) presses it
     if (e.key === "Enter" && (e.target as HTMLElement).tagName === "BUTTON") return;
-    const k = listKey(e.key, active, rows.length);
+    const k = listKey(e, active, rows.length);
     if (k === null) return;
     if (k === "pick") pick(rows[active].family);
     else if (k === "close") close(true);
@@ -93,7 +93,7 @@ export function FontPicker({ label, value, installed, onOpen, onPick }: { label:
         aria-expanded={open}
         onClick={() => (open ? close(true) : setQuery(""))}
         onKeyDown={(e) => {
-          if (["ArrowDown", "ArrowUp", "Enter", " "].includes(e.key)) setQuery("");
+          if (["ArrowDown", "ArrowUp", "Enter", " "].includes(e.key) && !modArrow(e)) setQuery("");
           else if (e.key.length === 1 && !e.metaKey && !e.ctrlKey && !e.altKey) setQuery(e.key);
           else return;
           e.preventDefault();

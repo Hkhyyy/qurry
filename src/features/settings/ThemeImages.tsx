@@ -3,7 +3,7 @@ import { sharedOr, useSharedReady } from "../../lib/shared";
 import { TOKENS, useThemeState, type Palette, type ThemeWarning } from "../../lib/theme";
 import { api } from "../../lib/api";
 import { ANCHORS, backdropStyle, motionPaused, PLAYS, type Play, CORNERS, FILLS, holdImage, mayMove, newBackgroundSlot, newCornerSlot, opacityCap, releaseImage, SIZE_MAX, SIZE_MIN, SPANS, stickerStyle, stillFrame, warningsOver, type BackgroundSlot, type CornerSlot, type Fill, type Span, type ThemeImages } from "../../lib/themeImages";
-import { Button, cx, Named, Select } from "../../ui";
+import { Button, cx, modArrow, Named, Select } from "../../ui";
 
 // Settings › Appearance › Theme › Edit Colors… › Images (#202, a mockup until it goes into the editor): two slots, each optional with
 // its own image, both can be on. Background (ThemeBackdrop): faint behind the SQL editor and the result grid, drawn as it is
@@ -118,6 +118,7 @@ function PositionPicker<T extends string>({ label, options, cols, value, onChang
   const ref = useRef<HTMLDivElement>(null);
   const rows = options.length / cols;
   const key = (e: KeyboardEvent) => {
+    if (modArrow(e)) return;
     const i = options.indexOf(value);
     const [r, c] = [Math.floor(i / cols), i % cols];
     const to = { ArrowLeft: [r, c - 1], ArrowRight: [r, c + 1], ArrowUp: [r - 1, c], ArrowDown: [r + 1, c] }[e.key];

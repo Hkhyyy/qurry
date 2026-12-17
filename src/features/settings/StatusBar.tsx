@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { cx, Spacer, StatusItem, Text } from "../../ui";
+import { cx, modArrow, Spacer, StatusItem, Text } from "../../ui";
 import { cellText, holdFocusWidgets, loadStatusItems, resetStatusItems, setStatusItem, setStatusNote, useStatusItems, useStatusWidgets, type FocusWidgets } from "../../lib/statusbar";
 import { shared, useSharedReady, type StatusItemId, type StatusPart, type StatusSegment } from "../../lib/shared";
 import { TransferBar, type TransferJob } from "../../components/Transfer";
@@ -169,6 +169,7 @@ function StatusItemsMenu({ at, onClose }: { at: { x: number; barTop: number }; o
       onMouseDown={(e) => e.stopPropagation()}
       onContextMenu={(e) => (e.preventDefault(), e.stopPropagation())}
       onKeyDown={(e) => {
+        if (modArrow(e)) return;
         if (e.key === "Escape" || e.key === "Tab") onClose();
         else if (e.key === "Home") setAct(0);
         else if (e.key === "End") setAct(rows - 1);

@@ -7,7 +7,7 @@ import { flushSync } from "react-dom";
 import { Button, Checkbox, IconButton, Spacer, TextInput } from "./atoms";
 import { cx } from "./cx";
 import { DetailRow, EmptyState, ListItem, MenuItem, MenuLabel, MenuSeparator, SearchField, SectionTitle } from "./molecules";
-import { clampDrag, listKey, matchOptions, menuKey, placePopup, topOf } from "./popup";
+import { clampDrag, listKey, matchOptions, menuKey, modArrow, placePopup, topOf } from "./popup";
 
 // ───────── Toolbar ─────────
 export function Toolbar({ children, className, ...rest }: HTMLAttributes<HTMLDivElement>) {
@@ -258,7 +258,7 @@ export function CheckListPopover({ title, items, onToggle, action, onClose }: {
             onChange={(e) => (setQ(e.target.value), setActive(0))}
             onKeyDown={(e) => {
               e.stopPropagation();
-              const k = listKey(e.key, at, shown.length);
+              const k = listKey(e, at, shown.length);
               if (k === null || k === "close") return;
               e.preventDefault();
               if (k === "pick") toggle(shown[at]);
@@ -385,7 +385,7 @@ export function ComboBox({ value, options, onChange, onKeyDown, onBlur, onClick,
         onClick={(e) => (!open && show(""), onClick?.(e))}
         onBlur={(e) => (setQuery(null), onBlur?.(e))}
         onKeyDown={(e) => {
-          const k = open ? listKey(e.key, active, rows.length) : e.key === "ArrowDown" ? 0 : null;
+          const k = open ? listKey(e, active, rows.length) : e.key === "ArrowDown" && !modArrow(e) ? 0 : null;
           if (open && e.key === "Tab") pick(rows[active]);
           else if (k === null) return onKeyDown?.(e);
           else if (!open) show("");
