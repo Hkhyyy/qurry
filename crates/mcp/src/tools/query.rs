@@ -209,7 +209,15 @@ mod tests {
         let before = count().await;
         tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
         assert_eq!(qurry_core::app::housekeeping(&srv.state).await, vec![("idle".to_string(), "Disconnected (idle): Idle".to_string())]);
-        let after = count().await;
+        // The server ends the backend when it reads the close, which through a tunnel's forwarder comes a moment later
+        let mut after = count().await;
+        for _ in 0..50 {
+            if after == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            after = count().await;
+        }
         assert_eq!((before, after), (1, 0), "Idle's connection {id} on the server: {before} before, {after} after");
         assert_eq!(connected().await, [("idle".to_string(), false), ("own".to_string(), true)].into());
         if let Some(bin) = ssm {
