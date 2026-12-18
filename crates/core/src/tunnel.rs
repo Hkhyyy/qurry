@@ -162,7 +162,8 @@ pub(crate) fn expand_home(path: &str) -> String {
 /// Whether a new connection through a tunnel's local port gets the database's first bytes `within`: false when the tunnel
 /// accepts but forwards nothing (its session died while the aws CLI or the SSH accept loop runs on). It authenticates nothing:
 /// PostgreSQL answers an SSLRequest with one byte, MySQL greets first, Redis answers a PING (with PONG, or -NOAUTH: any byte
-/// counts). Redis with TLS (it would want a TLS handshake first) and plugin drivers have no such step and count as answering
+/// counts), Redis with TLS answers a TLS ClientHello (with its ServerHello, or an alert). Plugin drivers have no such step and
+/// count as answering
 pub(crate) async fn answers(local_port: u16, cfg: &crate::store::ConnectionConfig, within: std::time::Duration) -> bool {
     use crate::store::DbKind;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -171,6 +172,7 @@ pub(crate) async fn answers(local_port: u16, cfg: &crate::store::ConnectionConfi
         DbKind::Postgres => &[0, 0, 0, 8, 4, 210, 22, 47],
         DbKind::Mysql => &[],
         DbKind::Redis if cfg.active_ssl().is_none() => b"PING\r\n",
+        DbKind::Redis => &TLS_CLIENT_HELLO,
         _ => return true,
     };
     let probe = async {
@@ -181,6 +183,22 @@ pub(crate) async fn answers(local_port: u16, cfg: &crate::store::ConnectionConfi
     };
     matches!(tokio::time::timeout(within, probe).await, Ok(Some(())))
 }
+
+/// A TLS 1.2 ClientHello (no SNI, no session): ECDHE/RSA AES-GCM suites, groups x25519 and P-256, the usual signature schemes.
+/// A server that takes it sends its ServerHello, one that doesn't an alert: either is a byte back
+const TLS_CLIENT_HELLO: [u8; 100] = [
+    0x16, 0x03, 0x01, 0x00, 0x5f, // record: handshake, TLS 1.0 (as clients send), 95 bytes
+    0x01, 0x00, 0x00, 0x5b, // ClientHello, 91 bytes
+    0x03, 0x03, // TLS 1.2
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // random
+    0x00, // session id
+    0x00, 0x0c, 0xc0, 0x2f, 0xc0, 0x2b, 0xc0, 0x30, 0xc0, 0x2c, 0x00, 0x9c, 0x00, 0x9d, // cipher suites
+    0x01, 0x00, // compression: none
+    0x00, 0x26, // extensions, 38 bytes
+    0x00, 0x0a, 0x00, 0x06, 0x00, 0x04, 0x00, 0x1d, 0x00, 0x17, // supported groups
+    0x00, 0x0b, 0x00, 0x02, 0x01, 0x00, // EC point formats: uncompressed
+    0x00, 0x0d, 0x00, 0x12, 0x00, 0x10, 0x04, 0x03, 0x08, 0x04, 0x04, 0x01, 0x05, 0x03, 0x08, 0x05, 0x05, 0x01, 0x08, 0x06, 0x06, 0x01, // signature algorithms
+];
 
 /// The SSH session to the data source's SSH host, and the ProxyJump sessions it runs through (they live as long as it does)
 struct Session {
@@ -469,21 +487,22 @@ mod tests {
         let of = |kind: &str, ssl: bool| -> crate::store::ConnectionConfig {
             serde_json::from_value(serde_json::json!({ "name": "a", "kind": kind, "host": "db", "port": 1, "user": "u", "ssl": { "enabled": ssl } })).unwrap()
         };
-        let (pg, my, redis) = (of("postgres", false), of("mysql", false), of("redis", false));
+        let (pg, my, redis, redis_tls) = (of("postgres", false), of("mysql", false), of("redis", false), of("redis", true));
         assert_eq!(redis.kind, DbKind::Redis);
         assert!(answers(serve(false).await, &pg, TWO).await);
         assert!(answers(serve(true).await, &my, TWO).await);
-        // Redis answers the PING (here like PostgreSQL's server: it reads, then answers)
+        // Redis answers the PING, Redis with TLS the ClientHello (here like PostgreSQL's server: it reads, then answers)
         assert!(answers(serve(false).await, &redis, TWO).await);
+        assert!(answers(serve(false).await, &redis_tls, TWO).await);
         let t = std::time::Instant::now();
         assert!(!answers(silent, &pg, TWO).await);
         assert!(!answers(silent, &my, TWO).await);
         assert!(!answers(silent, &redis, TWO).await);
-        assert!(t.elapsed() < std::time::Duration::from_secs(8), "2s each: {:?}", t.elapsed());
+        assert!(!answers(silent, &redis_tls, TWO).await);
+        assert!(t.elapsed() < std::time::Duration::from_secs(10), "2s each: {:?}", t.elapsed());
         let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
         assert!(!answers(closed, &pg, TWO).await);
         assert!(answers(silent, &of("mssql", false), TWO).await);
-        assert!(answers(silent, &of("redis", true), TWO).await, "Redis with TLS isn't probed");
     }
 
     /// A real Redis answers the tunnel check's PING (PONG, or -NOAUTH with a password: any byte counts).
@@ -497,6 +516,33 @@ mod tests {
         let t = std::time::Instant::now();
         assert!(answers(port, &cfg, std::time::Duration::from_secs(2)).await);
         assert!(t.elapsed() < std::time::Duration::from_secs(1), "{:?}", t.elapsed());
+    }
+
+    /// A real Redis with TLS answers the tunnel check's ClientHello, through a plain TCP forward to it as a tunnel is, and a port
+    /// that accepts and forwards nothing (a dead tunnel) doesn't.
+    /// Run: QURRY_TEST_REDIS_TLS=127.0.0.1:16380:pw cargo test -p qurry-core real_redis_tls_answers_the_tunnel_check -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn real_redis_tls_answers_the_tunnel_check() {
+        let Some(v) = crate::testenv::var("QURRY_TEST_REDIS_TLS") else { return };
+        let mut p = v.splitn(3, ':');
+        let target = format!("{}:{}", p.next().unwrap(), p.next().expect("port"));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut a, _)) = l.accept().await {
+                let target = target.clone();
+                tokio::spawn(async move {
+                    let mut b = tokio::net::TcpStream::connect(target).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
+                });
+            }
+        });
+        let cfg: crate::store::ConnectionConfig = serde_json::from_value(serde_json::json!({ "name": "r", "kind": "redis", "host": "127.0.0.1", "port": port, "user": "", "ssl": { "enabled": true, "mode": "require" } })).unwrap();
+        let t = std::time::Instant::now();
+        assert!(answers(port, &cfg, std::time::Duration::from_secs(2)).await);
+        assert!(t.elapsed() < std::time::Duration::from_secs(1), "{:?}", t.elapsed());
+        assert!(!answers(crate::app::tests::silent_server().await, &cfg, std::time::Duration::from_secs(2)).await);
     }
 
     /// If a different key arrives after the fingerprint was shown (MITM), it isn't added

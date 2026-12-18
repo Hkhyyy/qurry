@@ -1801,6 +1801,62 @@ pub(crate) mod tests {
         ssm_tunnel_is_kept_open(crate::store::DbKind::Mysql).await;
     }
 
+    /// Redis with TLS through a session that stops forwarding (#295): the keep-open ping gets no answer, and neither does the
+    /// tunnel check's ClientHello, so the tunnel is closed and the next use opens a new one; a live one is kept. A console that
+    /// sat unused checks its session and the tunnel first and runs in a new session through a new tunnel. Run on its own (PATH):
+    /// QURRY_TEST_REDIS_TLS=127.0.0.1:16390:pw cargo test -p qurry-core dead_ssm_tunnel_of_redis_tls -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn dead_ssm_tunnel_of_redis_tls_is_replaced() {
+        use crate::app::{SSM_KEEP_OPEN, housekeeping, tests::idle_source};
+        let Some(v) = crate::testenv::var("QURRY_TEST_REDIS_TLS") else { return };
+        let mut p = v.splitn(3, ':');
+        let (host, port, password) = (p.next().unwrap(), p.next().expect("port").parse::<u16>().expect("port"), p.next().unwrap_or(""));
+        let fake = fake_aws_on_path();
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::open_state(Some(dir.path().to_path_buf())).unwrap();
+        let mut c: crate::store::ConnectionConfig = serde_json::from_value(serde_json::json!({ "name": "ssm-redis-tls", "kind": "redis", "host": host, "port": port, "user": "", "database": "0", "ssl": { "enabled": true, "mode": "require" } })).unwrap();
+        c.ssm = Some(cfg());
+        let id = st.save_connection(c, Some(password.to_string()), None).await.unwrap().id;
+        let starts = || std::fs::read_to_string(fake.path().join("starts")).unwrap().lines().count();
+        let ping = || st.run_read_only(id.clone(), "PING".into(), 1);
+        ping().await.expect("connects");
+        assert_eq!(starts(), 1);
+
+        // The keep-open ping through a dead session: the tunnel is closed, the next use opens a new one
+        stop_forwarding(fake.path());
+        let t = Instant::now();
+        let mut dropped = Vec::new();
+        while dropped.is_empty() && t.elapsed() < Duration::from_secs(20) {
+            idle_source(&st, &id, SSM_KEEP_OPEN);
+            dropped = housekeeping(&st).await;
+        }
+        println!("closed after {:?}", t.elapsed());
+        assert_eq!(dropped, vec![(id.clone(), "Disconnected: the AWS SSM tunnel of ssm-redis-tls stopped answering — the next query opens a new one".to_string())]);
+        assert_eq!(crate::app::tunnel_port(&st, &id).await, None);
+        ping().await.expect("a new tunnel");
+        assert_eq!(starts(), 2);
+
+        // A live tunnel answers: housekeeping keeps it
+        idle_source(&st, &id, SSM_KEEP_OPEN);
+        assert_eq!(housekeeping(&st).await, vec![]);
+        assert_eq!(starts(), 2);
+
+        // A console that sat unused, through a dead session: its check gets no answer, nor does the tunnel's, so the run goes on
+        // in a new session through a new tunnel
+        let run = || st.run_query(id.clone(), "PING".into(), None, Some("rd-tab".into()));
+        run().await.expect("a console session");
+        stop_forwarding(fake.path());
+        crate::app::tests::age_session(&st, "rd-tab").await;
+        let t = Instant::now();
+        run().await.expect("recovers in the same run");
+        println!("recovered in {:?}", t.elapsed());
+        assert!(t.elapsed() < Duration::from_secs(12), "a 5s check, a 2s tunnel check, a new session: {:?}", t.elapsed());
+        assert_eq!(starts(), 3);
+        st.disconnect(id).await.unwrap();
+        gone(fake.path()).await;
+    }
+
     /// The keep-open ping (#235) logs in to nothing: it runs on a connection the pool holds idle (SSM_POOL_IDLE outlasts
     /// SSM_KEEP_OPEN), so no new backend starts, and an expired password command token (an RDS IAM token after 15 minutes) never
     /// meets a login. With no idle connection left it logs in once, with the command's new output. Run on its own (PATH):
