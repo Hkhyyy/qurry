@@ -34,8 +34,9 @@ regex = "1"
 minisign-verify = "0.3"
 # Order of releases and betas (0.3.1-beta.2 < 0.3.1), the same rules as the GUI updater
 semver = "1"
-# For keeping the password file's master key in the OS keychain (enabled in settings). Linux uses a pure-Rust Secret Service (no libdbus)
-keyring = { version = "3", features = ["apple-native", "windows-native", "async-secret-service", "tokio", "crypto-rust"] }
+# For keeping the password file's master key in the OS keychain (enabled in settings), with one store per OS below. They read and
+# write the same entries as keyring 3, which Qurry used up to 0.3.7-beta.7 (its zbus 4 has RUSTSEC-2026-0724)
+keyring-core = "1"
 sha2 = "0.11"
 # Import Data Sources: DataGrip / IntelliJ dataSources.xml (no DTD or external entities: crate::import)
 quick-xml = "0.42"
@@ -51,6 +52,16 @@ url = "2.5"
 percent-encoding = "2.3"
 # Password command (#177): split the field into a program and its arguments, never through a shell. Already in the tree through cc
 shlex = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1", features = ["keychain"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-native-keyring-store = "1"
+
+# Pure-Rust Secret Service (no libdbus)
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+zbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
 
 # AWS SSM tunnel: stop the aws CLI and the Session Manager plugin it starts together (process group)
 [target.'cfg(unix)'.dependencies]

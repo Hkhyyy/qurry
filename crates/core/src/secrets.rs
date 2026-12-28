@@ -50,23 +50,33 @@ fn off_runtime<T: Send>(f: impl FnOnce() -> T + Send) -> T {
     std::thread::scope(|s| s.spawn(f).join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
 }
 
+/// The key's entry in this OS's store. The store is opened on every call: one kept for the process would also keep a failed or
+/// dropped connection to the Linux Secret Service until a restart
+fn keychain_entry(account: &str) -> keyring_core::Result<keyring_core::Entry> {
+    use keyring_core::api::CredentialStoreApi;
+    #[cfg(target_os = "macos")]
+    let store = apple_native_keyring_store::keychain::Store::new()?;
+    #[cfg(windows)]
+    let store = windows_native_keyring_store::Store::new()?;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let store = zbus_secret_service_keyring_store::Store::new()?;
+    store.build(KEYCHAIN_SERVICE, account, None)
+}
+
 impl KeyVault for OsKeychain {
     fn get(&self, account: &str) -> AppResult<Option<Vec<u8>>> {
-        off_runtime(|| {
-            let e = keyring::Entry::new(KEYCHAIN_SERVICE, account).map_err(|e| AppError::Msg(format!("System keychain: {e}")))?;
-            match e.get_secret() {
-                Ok(k) => Ok(Some(k)),
-                Err(keyring::Error::NoEntry) => Ok(None),
-                Err(e) => Err(AppError::Msg(format!("System keychain: {e}"))),
-            }
+        off_runtime(|| match keychain_entry(account).and_then(|e| e.get_secret()) {
+            Ok(k) => Ok(Some(k)),
+            Err(keyring_core::Error::NoEntry) => Ok(None),
+            Err(e) => Err(AppError::Msg(format!("System keychain: {e}"))),
         })
     }
     fn set(&self, account: &str, key: &[u8]) -> AppResult<()> {
-        off_runtime(|| keyring::Entry::new(KEYCHAIN_SERVICE, account).and_then(|e| e.set_secret(key)).map_err(|e| AppError::Msg(format!("System keychain: {e}"))))
+        off_runtime(|| keychain_entry(account).and_then(|e| e.set_secret(key)).map_err(|e| AppError::Msg(format!("System keychain: {e}"))))
     }
     fn delete(&self, account: &str) -> AppResult<()> {
-        off_runtime(|| match keyring::Entry::new(KEYCHAIN_SERVICE, account).and_then(|e| e.delete_credential()) {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        off_runtime(|| match keychain_entry(account).and_then(|e| e.delete_credential()) {
+            Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
             Err(e) => Err(AppError::Msg(format!("System keychain: {e}"))),
         })
     }
