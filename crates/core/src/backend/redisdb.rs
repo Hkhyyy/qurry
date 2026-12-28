@@ -1676,6 +1676,18 @@ mod tests {
         assert!(crate::redisdb::run(m0, "EXISTS rank", 1).await.unwrap().rows[0][0] == 0);
     }
 
+    /// A Redis TLS connect to a server that hangs up is an error, not a panic: rustls panics on choosing its crypto provider when
+    /// crates in the tree turn on both ring (sqlx, the updater) and aws-lc-rs (ureq 3.6 does)
+    #[tokio::test]
+    async fn redis_tls_picks_a_crypto_provider() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut c = cfg("0");
+        (c.host, c.port) = ("127.0.0.1".into(), l.local_addr().unwrap().port());
+        c.ssl = Some(crate::store::SslConfig { enabled: true, mode: "require".into(), ..Default::default() });
+        tokio::spawn(async move { while l.accept().await.is_ok() {} });
+        assert!(crate::db::connect(&c, None).await.is_err());
+    }
+
     fn tls_dir() -> String {
         std::env::var("QURRY_TEST_TLS_DIR").unwrap_or_else(|_| "/tmp/dbtool-tls".into())
     }

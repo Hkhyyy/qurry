@@ -20,14 +20,14 @@ thiserror = "2.0.21"
 futures = "0.3.34"
 # PostgreSQL notices: sqlx reports them only as tracing events (crate::notice). Already in the tree through sqlx
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
-russh = "0.65.1"
+russh = "0.66.1"
 aes-gcm = "0.11"
 base64 = "0.23"
 rand = "0.10"
 redis = { version = "1.7.1", features = ["tokio-comp", "connection-manager", "tokio-rustls-comp", "tls-rustls", "tls-rustls-insecure", "cluster-async"] }
 dirs = "7"
 csv = "1"
-calamine = "=0.39.0"
+calamine = "=0.40.0"
 # Export to Excel (.xlsx): typed cells, rows streamed to temporary files (constant_memory). Its zip is calamine's
 rust_xlsxwriter = { version = "=0.105.0", features = ["constant_memory"] }
 regex = "1"
@@ -42,8 +42,10 @@ quick-xml = "0.42"
 qurry-driver = { workspace = true }
 # DbKind, SQL lexer and splitting, guard, Redis command parsing (re-exported as qurry_core::store::DbKind, sql, guard, redisdb)
 qurry-shared = { path = "../shared" }
-# RAG embeddings (OpenAI · Ollama). Same HTTP client as the drivers
-ureq = { version = "3", default-features = false, features = ["rustls", "gzip", "json"] }
+# RAG embeddings (OpenAI · Ollama). Same HTTP client as the drivers.
+# Not 3.5.2 or later yet: its 10 MB body limit counts decompressed bytes, so a large gzipped page (Qdrant or Chroma vectors) fails to
+# read, and 3.6 turns on rustls's aws-lc-rs next to sqlx's ring, which makes a Redis TLS connect panic
+ureq = { version = "=3.5.1", default-features = false, features = ["rustls", "gzip", "json"] }
 # qurry-tui postgres://… (dsn.rs): the same URL parser the drivers already use
 url = "2.5"
 percent-encoding = "2.3"
