@@ -410,6 +410,41 @@ mod tests {
         sqlx::query("drop schema dbtool_meta_test cascade").execute(p).await.unwrap();
     }
 
+    /// A function dropped while the lists are read: its row is in the statement's snapshot, but pg_get_function_*() finds it gone
+    /// and returns NULL. The rest of the list is still read.
+    /// Real DB: QURRY_TEST_PG=… cargo test -p qurry-core pg_function_dropped -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn pg_function_dropped_while_the_lists_are_read() {
+        let Some(s) = crate::testenv::pg() else { return };
+        let pool = crate::db::connect(&s.cfg, s.password.as_deref()).await.unwrap();
+        let Pool::Pg(p) = &pool else { unreachable!() };
+        sqlx::raw_sql(
+            "drop schema if exists qurry_fn_drop cascade; create schema qurry_fn_drop;
+             create function qurry_fn_drop.kept(x int) returns int language sql as 'select x'",
+        )
+        .execute(p)
+        .await
+        .unwrap();
+        let read = async {
+            for _ in 0..150 {
+                let comp = completion_meta(&pool).await.unwrap();
+                assert!(comp.iter().any(|t| t.schema == "qurry_fn_drop" && t.name == "kept"));
+                let objects = list_objects(&pool, "qurry_fn_drop").await.unwrap();
+                assert!(objects.routines.iter().any(|r| r.name == "kept"));
+            }
+        };
+        let drops = async {
+            loop {
+                for sql in ["create function qurry_fn_drop.f%s(x int) returns int language sql as $f$select x$f$", "drop function qurry_fn_drop.f%s(int)"] {
+                    sqlx::raw_sql(&format!("do $$ begin for i in 1..200 loop execute format('{sql}', i); end loop; end $$")).execute(p).await.unwrap();
+                }
+            }
+        };
+        tokio::select! { _ = read => {}, () = drops => {} }
+        sqlx::raw_sql("drop schema qurry_fn_drop cascade").execute(p).await.unwrap();
+    }
+
     /// Real DB: QURRY_TEST_PG=… cargo test -p qurry-core table_structure -- --ignored
     #[tokio::test]
     #[ignore]
