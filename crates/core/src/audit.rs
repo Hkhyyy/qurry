@@ -1411,6 +1411,9 @@ mod tests {
     #[ignore]
     async fn mysql_cancelled_snapshot_keeps_the_open_transaction() {
         let Some(st) = prod_state(DbKind::Mysql).await else { return };
+        for sql in crate::testenv::MY_SEE_TX {
+            st.run_query("d".into(), sql.into(), None, None).await.unwrap();
+        }
         let s = "audit_followups_keep";
         followup_table(&st, DbKind::Mysql, s).await;
         let run = |tab: &str, sql: String| st.run_query("d".into(), sql, None, Some(tab.into()));
@@ -1419,8 +1422,7 @@ mod tests {
         st.set_tx_mode("d".into(), "c".into(), true).await.unwrap();
         let open_trx = || async {
             let pid = st.sessions.read().await.get("c").unwrap().pid;
-            let r = st.run_query("d".into(), format!("select count(*) from information_schema.innodb_trx where trx_mysql_thread_id = {pid}"), None, None).await.unwrap();
-            serde_json::to_string(&r.rows).unwrap()
+            st.run_query("d".into(), crate::testenv::my_open_tx(pid), None, None).await.unwrap().rows
         };
         // The snapshot locks row 2, then waits for row 3 until it's cancelled
         let cancelled = || async {
@@ -1443,9 +1445,11 @@ mod tests {
                 // Logged as not committed yet, so its Roll back is logged too
                 assert!(st.audit_log(None, String::new(), 1)[0].in_tx);
             }
+            let opened = open_trx().await;
+            assert_eq!(opened.len(), 1, "{first}");
             cancelled().await;
             assert!(st.tx_state("c".into()).await, "{first}");
-            assert_eq!(open_trx().await, "[[1]]", "{first}");
+            assert_eq!(open_trx().await, opened, "{first}");
             let seen = run("c", format!("select id from {s}.t order by id")).await.unwrap();
             let want = if first.starts_with("with") { "[[2],[3]]" } else { "[[1],[2],[3]]" };
             assert_eq!(serde_json::to_string(&seen.rows).unwrap(), want, "{first}");

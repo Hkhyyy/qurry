@@ -1255,7 +1255,8 @@ async fn production_submit_in_manual_tx(st: &AppState, s: &str, kind: DbKind, re
             "select (select count(*) from pg_stat_activity where pid = {pid} and state like 'idle in transaction%') + (select count(*) from pg_locks where pid = {pid} and relation = '{s}.users'::regclass)"
         ),
         _ => format!(
-            "select (select count(*) from information_schema.innodb_trx where trx_mysql_thread_id = {pid}) + (select count(*) from performance_schema.metadata_locks m join performance_schema.threads t on t.thread_id = m.owner_thread_id where t.processlist_id = {pid} and m.object_schema = '{s}' and m.object_name = 'users')"
+            "select (select count(*) from ({}) tx) + (select count(*) from performance_schema.metadata_locks m join performance_schema.threads t on t.thread_id = m.owner_thread_id where t.processlist_id = {pid} and m.object_schema = '{s}' and m.object_name = 'users')",
+            qurry_core::testenv::my_open_tx(pid)
         ),
     };
     assert_eq!(one_value(st, &held).await.to_string(), "0", "the read holds nothing on the server");

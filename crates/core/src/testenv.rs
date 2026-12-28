@@ -68,6 +68,19 @@ pub async fn my_conn(s: &Server) -> sqlx::MySqlConnection {
     }
 }
 
+/// Turns on what my_open_tx reads (MySQL 5.7 has it off by default). Run them before the transaction begins
+pub const MY_SEE_TX: [&str; 2] = [
+    "update performance_schema.setup_instruments set enabled = 'YES' where name = 'transaction'",
+    "update performance_schema.setup_consumers set enabled = 'YES' where name = 'events_transactions_current'",
+];
+
+/// The transaction MySQL connection `pid` has open: one row, its number in that connection (the next transaction has another), or
+/// no row. Not information_schema.innodb_trx: InnoDB refreshes it only after 100 ms without a read, server-wide, so while other
+/// tests read it, it misses a transaction that is open and still lists one that ended
+pub fn my_open_tx(pid: i64) -> String {
+    format!("select e.event_id from performance_schema.events_transactions_current e join performance_schema.threads t on t.thread_id = e.thread_id where t.processlist_id = {pid} and e.state = 'ACTIVE'")
+}
+
 /// Whether the server is MySQL older than `min` (MariaDB counts its versions differently and is never older here):
 /// for tests whose statements need a newer MySQL than the one under test (the compat job runs 5.7)
 pub async fn mysql_older_than(c: &mut sqlx::MySqlConnection, min: [u32; 3]) -> bool {

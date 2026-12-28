@@ -271,6 +271,23 @@ mod tests {
         }
     }
 
+    /// A pool like `p` with one connection, and that connection held: whoever asks the pool for one waits until it is dropped
+    async fn one_held(p: &Pool) -> (Pool, Box<dyn std::any::Any>) {
+        match p {
+            Pool::Pg(p) => {
+                let one = p.options().clone().max_connections(1).connect_lazy_with((*p.connect_options()).clone());
+                let held = one.acquire().await.unwrap();
+                (Pool::Pg(one), Box::new(held))
+            }
+            Pool::My(p) => {
+                let one = p.options().clone().max_connections(1).connect_lazy_with((*p.connect_options()).clone());
+                let held = one.acquire().await.unwrap();
+                (Pool::My(one), Box::new(held))
+            }
+            _ => unreachable!(),
+        }
+    }
+
     /// A result's count on PostgreSQL and MySQL (5.7 too: no WITH RECURSIVE): a table tab's with its filter, a console result's in
     /// the schema it ran in, the console session and its cursor left as they were, the refusals, and ■ stopping it on the server.
     /// QURRY_TEST_PG=127.0.0.1:55433:postgres:postgres:postgres QURRY_TEST_MY=127.0.0.1:13306:root:dbtool:shop cargo test -p qurry-core count_rows -- --ignored
@@ -331,25 +348,36 @@ mod tests {
         // condition (without one MySQL 8 counts a join by multiplying the tables' row counts). While it runs it is a job on the
         // source, so the idle disconnect leaves it alone
         let probe = match my {
-            true => "select count(*) from information_schema.processlist where info like 'SELECT count(*) FROM (%'",
-            false => "select count(*) from pg_stat_activity where state = 'active' and query like 'SELECT count(*) FROM (%'",
+            true => "select count(*) from information_schema.processlist where info like 'SELECT count(*) FROM (%qurry_count.t a%'",
+            false => "select count(*) from pg_stat_activity where state = 'active' and query like 'SELECT count(*) FROM (%qurry_count.t a%'",
         };
         let running = || async {
             let r = st.run_query("d".into(), probe.into(), Some(1), None).await.unwrap();
             r.rows[0][0].as_i64().or_else(|| r.rows[0][0].as_str().and_then(|s| s.parse().ok())).unwrap()
         };
+        let pool = st.pools.read().await.get("d").unwrap().clone();
         for how in ["stop", "setup", "just started", "run again", "disconnect"] {
             assert!(q("select a.n from qurry_count.t a, qurry_count.t b, qurry_count.t c where a.n + b.n > c.n", "x").await.unwrap().truncated);
+            let mut held = None;
+            if how == "setup" {
+                let (one, conn) = one_held(&pool).await;
+                st.pools.write().await.insert("d".into(), one);
+                held = Some(conn);
+            }
             let counting = tokio::spawn({
                 let st = st.clone();
                 async move { st.count_rows("x".into(), None, None).await }
             });
             match how {
-                // The count task runs up to its first wait (getting a connection), before its setup is done and `started` is called
+                // It waits for the connection held above, before its setup is done and `started` is called, until the cancel is through
                 "setup" => {
-                    tokio::task::yield_now().await;
+                    while !st.counting.lock().unwrap().contains_key("x") && !counting.is_finished() {
+                        tokio::task::yield_now().await;
+                    }
                     assert!(st.counting.lock().unwrap().get("x").is_some_and(|c| c.pid.is_none()), "in its setup");
                     assert!(st.cancel_count("x".into()).await.unwrap());
+                    assert!(!counting.is_finished(), "still waiting");
+                    drop(held.take());
                 }
                 // The moment it has the id the server cancels it by: the count is on its way, so the cancel stops it (sent while
                 // the connection still sets the schema or opens the transaction, it would be lost and the count run on)
@@ -371,6 +399,9 @@ mod tests {
             }
             let e = tokio::time::timeout(std::time::Duration::from_secs(10), counting).await.expect("the server stopped it").unwrap().unwrap_err().to_string();
             assert_eq!(e, COUNT_CANCELLED, "{how}");
+            if how == "setup" {
+                st.pools.write().await.insert("d".into(), pool.clone());
+            }
             assert!(!st.cancel_count("x".into()).await.unwrap(), "{how}: nothing left to cancel");
             assert!(!in_use(&st, "d").await, "{how}: the job ended");
             let mut left = running().await;
