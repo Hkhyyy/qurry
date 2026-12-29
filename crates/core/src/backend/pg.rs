@@ -110,7 +110,7 @@ impl Backend for PgPool {
         .fetch_all(self)
         .await?;
         let routines: Vec<(String, String, Option<String>, String)> = sqlx::query_as(
-            "select p.proname::text, pg_get_function_identity_arguments(p.oid), pg_get_function_result(p.oid), p.prokind::text \
+            "select p.proname::text, coalesce(pg_get_function_identity_arguments(p.oid), ''), pg_get_function_result(p.oid), p.prokind::text \
              from pg_proc p join pg_namespace n on n.oid = p.pronamespace \
              where n.nspname = $1 order by p.proname",
         )
@@ -399,7 +399,7 @@ impl Backend for PgPool {
         }
         // User functions (not an extension's) with their signatures, for completion and signature help
         let fns: Vec<(String, String, String, String)> = sqlx::query_as(&format!(
-            "select n.nspname::text, p.proname::text, pg_get_function_arguments(p.oid), coalesce(pg_get_function_result(p.oid), '') \
+            "select n.nspname::text, p.proname::text, coalesce(pg_get_function_arguments(p.oid), ''), coalesce(pg_get_function_result(p.oid), '') \
              from pg_proc p join pg_namespace n on n.oid = p.pronamespace \
              where p.prokind in ('f','a','w') and {USER_NS} and n.nspname not like 'pg_temp%' \
                and not exists (select 1 from pg_depend d where d.classid = 'pg_proc'::regclass and d.objid = p.oid and d.deptype = 'e') \

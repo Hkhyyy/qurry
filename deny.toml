@@ -12,4 +12,6 @@ unmaintained = "workspace"
 ignore = [
   # rsa: no fixed release exists
   { id = "RUSTSEC-2023-0071", reason = "rsa (russh, sqlx-mysql): no fixed version. Qurry signs with the user's SSH key and encrypts a MySQL password with the server's public key; it never decrypts with a private key for a network peer" },
+  # zbus: fixed in the locked version, which the advisory doesn't list yet
+  { id = "RUSTSEC-2026-0724", reason = "zbus (Linux only: the Secret Service store for the password key, and tauri-plugin-opener, which needs zbus 5): Cargo.lock has only 5.19.1, which has the fix (its changelog names this advisory), but the advisory lists only >= 6.9.0 as patched. Don't lock an older zbus. Remove once 5.19.1 is listed (rustsec/advisory-db#3841)" },
 ]

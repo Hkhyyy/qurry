@@ -1104,6 +1104,11 @@ mod tests {
         let st = crate::open_state(Some(dir.path().to_path_buf())).unwrap();
         st.save_connection(ConnectionConfig { id: "d".into(), name: "dev".into(), ..cfg }, password, None).await.unwrap();
         let q = |sql: &str, tab: &str| st.run_query("d".into(), sql.into(), None, Some(tab.into()));
+        if my {
+            for sql in crate::testenv::MY_SEE_TX {
+                st.run_query("d".into(), sql.into(), None, None).await.unwrap();
+            }
+        }
         for sql in ["drop table if exists qurry_manual_read", "create table qurry_manual_read (id int primary key, t varchar(20))", &rows_sql("qurry_manual_read", 600)] {
             q(sql, "setup").await.unwrap();
         }
@@ -1113,19 +1118,19 @@ mod tests {
         let r = q(read, "m").await.unwrap();
         assert!(r.truncated && !r.in_transaction && !st.tx_state("m".into()).await, "a read leaves nothing pending");
         let pid = st.sessions.read().await.get("m").unwrap().pid;
-        // What the server holds for the console: a transaction (its snapshot)
+        // What the server holds for the console: a transaction (its snapshot), told apart from a later one, or no row
         let held_sql = match my {
-            true => format!("select count(*) from information_schema.innodb_trx where trx_mysql_thread_id = {pid}"),
-            false => format!("select count(*) from pg_stat_activity where pid = {pid} and (state like 'idle in transaction%' or backend_xmin is not null)"),
+            true => crate::testenv::my_open_tx(pid),
+            false => format!("select xact_start::text from pg_stat_activity where pid = {pid} and (state like 'idle in transaction%' or backend_xmin is not null)"),
         };
-        let held = async || st.run_query("d".into(), held_sql.clone(), None, None).await.unwrap().rows[0][0].to_string().trim_matches('"').to_string();
+        let held = async || st.run_query("d".into(), held_sql.clone(), None, None).await.unwrap().rows;
         // PostgreSQL's cursor is open for a minute, as in Auto; then housekeeping closes it with its transaction
         let idle = async || {
             st.sessions.read().await.get("m").unwrap().session.lock().await.age_cursor(session::CURSOR_IDLE + std::time::Duration::from_secs(1));
             housekeeping(&st).await;
         };
         idle().await;
-        assert_eq!(held().await, "0", "no transaction, no snapshot");
+        assert!(held().await.is_empty(), "no transaction, no snapshot");
         // An ALTER TABLE gets its lock at once
         q(if my { "set session lock_wait_timeout = 3" } else { "set lock_timeout = '3s'" }, "ddl").await.unwrap();
         q("alter table qurry_manual_read add column c int", "ddl").await.expect("the read holds no lock on the table");
@@ -1134,8 +1139,10 @@ mod tests {
         q("begin", "m").await.unwrap();
         let r = q(read, "m").await.unwrap();
         assert!(r.in_transaction && st.tx_state("m".into()).await);
+        let opened = held().await;
+        assert_eq!(opened.len(), 1, "the user's transaction is open");
         idle().await;
-        assert_eq!(held().await, "1", "the transaction the user opened is kept");
+        assert_eq!(held().await, opened, "the transaction the user opened is kept");
         st.rollback_tx("m".into()).await.unwrap();
         assert!(q("update qurry_manual_read set t = 'y' where id = 1", "m").await.unwrap().in_transaction, "a change opens it");
         st.rollback_tx("m".into()).await.unwrap();
